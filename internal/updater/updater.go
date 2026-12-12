@@ -401,6 +401,16 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		logger.Info("updater: filesystem snapshot taken", "id", snapID, "target", opts.SnapshotTarget)
 	}
 
+	// An auto-inferred target is checked once more right before a rollback
+	// restores it: a container started since the snapshot may now share the
+	// dataset, and restoring would revert its data while it runs.
+	var restoreGuard func(context.Context) error
+	if opts.SnapshotInferred {
+		restoreGuard = func(ctx context.Context) error {
+			return u.recheckInferredTarget(ctx, insp, opts.SnapshotTarget)
+		}
+	}
+
 	// --- 3. Stop the old container -----------------------------------------
 	logger.Info("updater: stopping old container", "container", originalName, "id", insp.ID)
 	if err := u.Docker.StopContainer(ctx, insp.ID, u.StopTimeoutSec); err != nil {
@@ -425,13 +435,13 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		createCfg, err = docker.WithoutLabels(createCfg, opts.DropLabels)
 	}
 	if err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, fmt.Errorf("build create config: %w", err), rbErr)
 		return res
 	}
 	newID, err := u.Docker.CreateContainer(ctx, originalName, createCfg)
 	if err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, fmt.Errorf("create new: %w", err), rbErr)
 		return res
 	}
@@ -439,7 +449,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 
 	// --- 6. Start the new container ----------------------------------------
 	if err := u.Docker.StartContainer(ctx, newID); err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, fmt.Errorf("start new: %w", err), rbErr)
 		return res
 	}
@@ -458,7 +468,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		if healthErr != nil {
 			cause = fmt.Errorf("health: %w", healthErr)
 		}
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, cause, rbErr)
 		return res
 	}
@@ -685,7 +695,10 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 //     under it or starting a second instance on the same data is worse
 //     than leaving the service down for a human.
 //  2. Restore the data snapshot (if taken), on a deadline of its own
-//     (restoreTimeout), before the old container can see the data.
+//     (restoreTimeout), before the old container can see the data. For an
+//     auto-inferred target, restoreGuard first re-runs the shared-dataset
+//     check; a refusal skips the restore and leaves the old container
+//     stopped, like a failed restore.
 //  3. Rename the old container back to its original name.
 //  4. Start the old container and confirm it runs, but ONLY if its data
 //     was restored (or no snapshot was involved). An old container is never
@@ -697,7 +710,7 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 //
 // Every phase runs on a fresh context, never the caller's: rollback must
 // complete even when the update's own context was cancelled.
-func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, snapshotID string, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
+func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, snapshotID string, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
 	logger.Warn("updater: rolling back", "old_id", oldID, "new_id", newID, "snapshot", snapshotID)
 
 	var rbErrs []error
@@ -737,8 +750,17 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 		if u.Snapshots != nil && snapshotID != "" && newID == "" {
 			destroyUnused = true
 		} else if u.Snapshots != nil && snapshotID != "" {
+			var guardErr error
+			if restoreGuard != nil {
+				gctx, gcancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+				guardErr = restoreGuard(gctx)
+				gcancel()
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), u.restoreTimeout())
-			if err := u.Snapshots.Restore(ctx, snapshotID); err != nil {
+			if guardErr != nil {
+				dataOK = false
+				fail("restore snapshot refused: %w", guardErr)
+			} else if err := u.Snapshots.Restore(ctx, snapshotID); err != nil {
 				dataOK = false
 				fail("restore snapshot: %w", err)
 			} else {
