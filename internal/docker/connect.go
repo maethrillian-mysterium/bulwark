@@ -166,7 +166,16 @@ func ResolveEndpoint(opts ConnectOptions) (Endpoint, error) {
 		if ok {
 			ep = cep
 		} else {
+			// The CLI's default context: env TLS applies here too, so a
+			// leftover DOCKER_TLS_VERIFY is refused by checkHost rather
+			// than silently ignored.
 			ep = Endpoint{Host: "unix://" + DefaultSocketPath, Source: SourceDefault}
+			tf, err := defaultCtxTLS()
+			if err != nil {
+				return Endpoint{}, err
+			}
+			ep.TLS = tf
+			ep.tlsFrom = "DOCKER_TLS_VERIFY"
 		}
 	}
 	if opts.TLS != nil {

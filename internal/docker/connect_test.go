@@ -715,3 +715,19 @@ func TestResolve_OddHostsRefusedWithoutEcho(t *testing.T) {
 		}
 	}
 }
+
+func TestResolve_LeftoverTLSEnvOnDefaultSocketRefused(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ca.pem"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(t.TempDir(), "nohome")
+	for _, e := range []map[string]string{
+		{"HOME": home, "DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": dir},
+		{"HOME": home, "DOCKER_TLS": "1"},
+	} {
+		if _, err := ResolveEndpoint(ConnectOptions{Getenv: env(e)}); err == nil {
+			t.Errorf("env %v on the default socket accepted", e)
+		}
+	}
+}
