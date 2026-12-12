@@ -165,7 +165,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 	}
 	var candidates []applyCandidate
 	for _, r := range ordered {
-		if r.Skipped && r.Container.State == scanner.StateRestarting {
+		if r.SkippedRestarting() {
 			// Skipped because it is crash-looping (docker.include_restarting
 			// is false): its state is unknown, so like a held update it
 			// holds its compose project and its depends-on dependents.
@@ -680,7 +680,7 @@ func carryPeers(subset, all []scanner.Result, st *store.Store, gate *verify.Gate
 		if in[r.Container.Name] {
 			continue
 		}
-		if r.Skipped && r.Container.State == scanner.StateRestarting {
+		if r.SkippedRestarting() {
 			out = append(out, r) // a restarting container holds its stack
 			continue
 		}

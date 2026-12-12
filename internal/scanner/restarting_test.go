@@ -72,3 +72,28 @@ func TestScan_RestartingManagedWhenIncluded(t *testing.T) {
 		t.Fatalf("include_restarting=true: crashy skipped=%v reason=%q assessment=%v", crashy.Skipped, crashy.SkipReason, crashy.Assessment)
 	}
 }
+
+// An excluded restarting container is skipped for THAT reason
+// (and so does not count as a restarting hold).
+func TestScan_RestartingExcludedKeepsItsOwnSkipReason(t *testing.T) {
+	fd, fr := restartingFixture()
+	s := newScanner(t, fd, fr, nil)
+	s.Config = config.Defaults()
+	s.Config.Exclude.Containers = []string{"crashy"}
+	rs, err := s.Scan(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crashy := resultByName(t, rs, "crashy")
+	if !crashy.Skipped || !strings.Contains(crashy.SkipReason, "excluded by config") || crashy.SkippedRestarting() {
+		t.Fatalf("crashy = skipped=%v reason=%q restarting=%v", crashy.Skipped, crashy.SkipReason, crashy.SkippedRestarting())
+	}
+	// A plain restarting container is still the restarting hold.
+	fd2, fr2 := restartingFixture()
+	s2 := newScanner(t, fd2, fr2, nil)
+	s2.Config = config.Defaults()
+	rs2, _ := s2.Scan(context.Background(), false)
+	if !resultByName(t, rs2, "crashy").SkippedRestarting() {
+		t.Fatal("a plain restarting container must report SkippedRestarting")
+	}
+}

@@ -21,6 +21,7 @@ type peerSpec struct {
 	labels   map[string]string
 	state    string
 	noUpdate bool // registry digest equals the running one
+	exclude  bool // listed in exclude.containers
 }
 
 // runPeers scans the given containers (each on registry.example.com/acme/<name>:1),
@@ -52,6 +53,11 @@ func runPeers(t *testing.T, specs []peerSpec, only *api.ScanFilter) (pulled []st
 	upd := &updater.Updater{Docker: stub, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
 	cfg := config.Defaults()
 	cfg.Snapshots.Backend = "none"
+	for _, s := range specs {
+		if s.exclude {
+			cfg.Exclude.Containers = append(cfg.Exclude.Containers, s.name)
+		}
+	}
 	cfg.Snapshots.AllowApplyWithoutBackend = true
 	res, err := runScanCycle(context.Background(), scanCycleConfig{
 		Scanner:   &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg},
@@ -159,4 +165,19 @@ func TestRestartingDependencyHoldsDependent(t *testing.T) {
 		{name: "db", labels: map[string]string{}, state: scanner.StateRestarting},
 	}, nil)
 	wantSkipped(t, pulled, res, "app", "db")
+}
+
+// An excluded restarting peer is skipped for its exclusion, not for restarting,
+// so it must NOT hold its stack.
+func TestExcludedRestartingPeerDoesNotHoldProject(t *testing.T) {
+	pulled, res := runPeers(t, []peerSpec{
+		{name: "app", labels: proj(nil)},
+		{name: "db", labels: proj(nil), state: scanner.StateRestarting, exclude: true},
+	}, nil)
+	if oc := res.Applies["app"]; oc.StackSkipped {
+		t.Fatalf("app must not be stack-skipped behind an excluded peer: %+v", oc)
+	}
+	if len(pulled) == 0 {
+		t.Fatal("app should have been applied")
+	}
 }
