@@ -72,8 +72,12 @@ type scanCycleResult struct {
 	// filter blocked the apply phase. Surfaced so callers can render a
 	// clear "outside window" message instead of "nothing eligible".
 	ApplyGated bool
-	StartedAt  time.Time
-	FinishedAt time.Time
+	// OutsideWindow is true when a maintenance window is configured and the
+	// cycle ran outside it (whether it applied urgent updates or nothing).
+	// Such a cycle never prunes retained snapshots.
+	OutsideWindow bool
+	StartedAt     time.Time
+	FinishedAt    time.Time
 }
 
 // runScanCycle executes one full pipeline iteration: scan → events → dedup
@@ -115,6 +119,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		// pending work even outside the window.
 		applyResults := results
 		if len(cfg.MaintenanceWindows) > 0 && !scheduler.AnyActive(now(), cfg.MaintenanceWindows) {
+			res.OutsideWindow = true
 			// Outside the window we normally skip all mutation. Exception:
 			// with AutoApplyUrgentSafe, security-urgent SAFE updates (those
 			// closing CRITICAL CVEs) may apply on this tighter schedule —
@@ -208,6 +213,8 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		ScanID: scanID,
 		Detail: scanCompletionDetail(res),
 	})
+
+	pruneRetainedSnapshots(ctx, cfg, res, logger)
 
 	return res, nil
 }

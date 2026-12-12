@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/ranklancer/bulwark/internal/scheduler"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
@@ -58,6 +60,8 @@ type HealthSettings struct {
 	Interval    time.Duration
 	Threshold   int
 	GracePeriod time.Duration
+	// StabilityWindow: see HealthConfig.StabilityWindow.
+	StabilityWindow time.Duration
 }
 
 // Bounds for the post-update health wait live in pkg/types (shared leaf).
@@ -69,9 +73,14 @@ const (
 // Built-in health defaults used by validation when a value is unset (these
 // equal the updater's own defaults and Defaults()).
 const (
-	defaultHealthTimeout  = 60 * time.Second
+	defaultHealthTimeout  = 120 * time.Second
 	defaultHealthInterval = 2 * time.Second
 	DefaultHealthGrace    = 5 * time.Second
+	// DefaultStabilityWindow is how long a container without a HEALTHCHECK
+	// must stay Running with no restart to count as healthy.
+	DefaultStabilityWindow = 60 * time.Second
+	// DefaultSnapshotRetention is snapshots.retention when unset.
+	DefaultSnapshotRetention = 24 * time.Hour
 )
 
 func parsePositiveDuration(key, v string) (time.Duration, error) {
@@ -106,6 +115,12 @@ func (c *Config) HealthSettings() (HealthSettings, error) {
 	if hs.GracePeriod, err = parsePositiveDuration("health.grace_period", c.Health.GracePeriod); err != nil {
 		return hs, err
 	}
+	if hs.StabilityWindow, err = parsePositiveDuration("health.stability_window", c.Health.StabilityWindow); err != nil {
+		return hs, err
+	}
+	if hs.StabilityWindow == 0 {
+		hs.StabilityWindow = DefaultStabilityWindow // unset or "" = the default
+	}
 	if c.Health.Threshold < 0 {
 		return hs, fmt.Errorf("health.threshold %d must not be negative", c.Health.Threshold)
 	}
@@ -120,7 +135,26 @@ func (c *Config) validateHealth() error {
 	}
 	// Config-only validation checks the grace period only when it is set
 	// explicitly; the built-in default is checked on resolved values at startup.
-	return checkHealth(hs, false)
+	if err := checkHealth(hs, false); err != nil {
+		return err
+	}
+	// The stability window is a no-HEALTHCHECK concept and must never brick an
+	// existing config, so only an EXPLICIT window that cannot fit the
+	// config's own timeout is refused here. The built-in default window is
+	// clamped to the timeout at run time (with a warning) instead.
+	if strings.TrimSpace(c.Health.StabilityWindow) != "" {
+		timeout, interval := hs.Timeout, hs.Interval
+		if timeout == 0 {
+			timeout = defaultHealthTimeout
+		}
+		if interval == 0 {
+			interval = defaultHealthInterval
+		}
+		if timeout <= hs.StabilityWindow+2*interval {
+			return fmt.Errorf("health.stability_window (%s) plus two health.intervals (%s each) must be shorter than health.timeout (%s), otherwise every update of a container without a HEALTHCHECK would be rolled back; raise health.timeout or lower health.stability_window", hs.StabilityWindow, interval, timeout)
+		}
+	}
+	return nil
 }
 
 // CheckHealthCombination cross-checks resolved health values (zero = the
@@ -151,6 +185,37 @@ func checkHealth(hs HealthSettings, defaultGrace bool) error {
 		return fmt.Errorf("health.grace_period (%s) must be shorter than health.timeout (%s), otherwise every update would be rolled back", grace, timeout)
 	}
 	return nil
+}
+
+// RetentionValue is the snapshots.retention setting: a duration string. It
+// is its own type so the pre-U10k map form is refused with a migration hint
+// instead of a generic YAML type error.
+type RetentionValue string
+
+// UnmarshalYAML accepts only a scalar.
+func (r *RetentionValue) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind != yaml.ScalarNode {
+		return fmt.Errorf("line %d: snapshots.retention must be a duration string such as \"24h\" (\"0s\" = destroy at the next successful scan cycle), not a map or list; the old keep_last form was never implemented", n.Line)
+	}
+	*r = RetentionValue(n.Value)
+	return nil
+}
+
+// SnapshotRetention parses snapshots.retention: empty means the 24h default,
+// "0s" is valid (destroy at the next successful cycle), negative is refused.
+func (c *Config) SnapshotRetention() (time.Duration, error) {
+	v := strings.TrimSpace(string(c.Snapshots.Retention))
+	if v == "" {
+		return DefaultSnapshotRetention, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("snapshots.retention %q: %w (use a duration such as \"24h\")", v, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("snapshots.retention %q must not be negative", v)
+	}
+	return d, nil
 }
 
 // Logging levels and formats accepted by logging.level / logging.format.

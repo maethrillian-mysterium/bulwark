@@ -130,6 +130,12 @@ func NewProxmox(cfg ProxmoxConfig) (*ProxmoxBackend, error) {
 
 func (p *ProxmoxBackend) Name() string { return "proxmox" }
 
+// Identity names the guest the backend snapshots (node/kind/vmid). It never
+// includes the URL or the token.
+func (p *ProxmoxBackend) Identity() string {
+	return fmt.Sprintf("%s/%s/%d", p.cfg.Node, p.cfg.Kind, p.cfg.VMID)
+}
+
 // Available probes the API by hitting /version. We deliberately don't
 // require the token to verify (some installs scope the token tightly
 // enough that /version is not authorised); a 401 from this path is
@@ -156,14 +162,7 @@ func (p *ProxmoxBackend) Available(ctx context.Context) bool {
 // VMID is the subject. Returns the snapshot name as the opaque id so
 // Restore/Destroy can address it later.
 func (p *ProxmoxBackend) Snapshot(ctx context.Context, target, label string) (string, error) {
-	name := snapshotName(label, p.cfg.Now())
-	// Proxmox snapshot names are constrained: ASCII letters/digits/
-	// underscores/hyphens, max 40 chars. Convert any dots from
-	// sanitizeLabel into underscores and truncate.
-	pvName := strings.ReplaceAll(name, ".", "_")
-	if len(pvName) > 40 {
-		pvName = pvName[:40]
-	}
+	pvName := proxmoxSnapshotName(label, p.cfg.Now())
 
 	body := url.Values{}
 	body.Set("snapname", pvName)
@@ -174,6 +173,30 @@ func (p *ProxmoxBackend) Snapshot(ctx context.Context, target, label string) (st
 		return "", fmt.Errorf("proxmox: snapshot: %w", err)
 	}
 	return pvName, nil
+}
+
+// proxmoxMaxSnapName is Proxmox's snapshot name limit (40 characters; the
+// name must start with a letter and use only [A-Za-z0-9_-]).
+const proxmoxMaxSnapName = 40
+
+// proxmoxSnapshotName builds bulwark-<label>-<timestamp> for Proxmox. The
+// timestamp is always kept in full (it is what makes each name unique, and
+// retained snapshots live on, so a reused name would be checked only inside
+// Proxmox's async task and Snapshot would return the name of an older
+// snapshot). Only the sanitized label is truncated, to fit the limit; when
+// nothing of it remains the name is bulwark-<timestamp>.
+func proxmoxSnapshotName(label string, when time.Time) string {
+	ts := when.UTC().Format("20060102T150405Z")
+	clean := strings.ReplaceAll(sanitizeLabel(label), ".", "_")
+	room := proxmoxMaxSnapName - len(labelPrefix) - 1 - len(ts) - 1 // "-label" part is "-"+label
+	if len(clean) > room {
+		clean = clean[:room]
+	}
+	clean = strings.TrimRight(clean, "-_")
+	if clean == "" {
+		return labelPrefix + "-" + ts
+	}
+	return labelPrefix + "-" + clean + "-" + ts
 }
 
 // ErrManualRestore is returned by ProxmoxBackend.Restore. The backend
