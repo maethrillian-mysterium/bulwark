@@ -417,6 +417,16 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		logger.Info("updater: filesystem snapshot taken", "id", snapID, "target", opts.SnapshotTarget)
 	}
 
+	// An auto-inferred target is checked once more right before a rollback
+	// restores it: a container started since the snapshot may now share the
+	// dataset, and restoring would revert its data while it runs.
+	var restoreGuard func(context.Context) error
+	if opts.SnapshotInferred {
+		restoreGuard = func(ctx context.Context) error {
+			return u.recheckInferredTarget(ctx, insp, opts.SnapshotTarget)
+		}
+	}
+
 	// --- 3. Stop the old container -----------------------------------------
 	logger.Info("updater: stopping old container", "container", originalName, "id", insp.ID)
 	if err := u.Docker.StopContainer(ctx, insp.ID, u.StopTimeoutSec); err != nil {
@@ -438,7 +448,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// --- 5. Create the new container ---------------------------------------
 	newID, err := u.Docker.CreateContainer(ctx, originalName, createCfg)
 	if err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, fmt.Errorf("create new: %w", err), rbErr)
 		return res
 	}
@@ -446,7 +456,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 
 	// --- 6. Start the new container ----------------------------------------
 	if err := u.Docker.StartContainer(ctx, newID); err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, fmt.Errorf("start new: %w", err), rbErr)
 		return res
 	}
@@ -465,7 +475,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		if healthErr != nil {
 			cause = fmt.Errorf("health: %w", healthErr)
 		}
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, cause, rbErr)
 		return res
 	}
@@ -604,18 +614,23 @@ func (u *Updater) stopSettleWindow(old *docker.ContainerInspect) time.Duration {
 	if u.stopSettle > 0 {
 		return u.stopSettle
 	}
-	grace := 10
-	if u.StopTimeoutSec > grace {
-		grace = u.StopTimeoutSec
+	return u.stopGrace(old) + 15*time.Second
+}
+
+// stopGrace is the longest the engine may take to stop c: the larger of
+// the configured stop timeout and the grace the container itself asks for
+// (docker.StopGrace: its StopTimeout, else the engine default, with
+// wait-forever bounded). c may be nil.
+func (u *Updater) stopGrace(c *docker.ContainerInspect) time.Duration {
+	var cfg json.RawMessage
+	if c != nil {
+		cfg = c.Config
 	}
-	var cfg struct {
-		StopTimeout *int `json:"StopTimeout"`
+	grace := docker.StopGrace(cfg, 0)
+	if configured := docker.StopGrace(nil, u.StopTimeoutSec); u.StopTimeoutSec > 0 && configured > grace {
+		grace = configured
 	}
-	if old != nil && len(old.Config) > 0 && json.Unmarshal(old.Config, &cfg) == nil &&
-		cfg.StopTimeout != nil && *cfg.StopTimeout > grace {
-		grace = *cfg.StopTimeout
-	}
-	return time.Duration(grace)*time.Second + 15*time.Second
+	return grace
 }
 
 // ensureName renames the container back to name when the daemon applied a
@@ -651,9 +666,9 @@ func (u *Updater) startAndConfirm(ctx context.Context, id string) error {
 	return nil
 }
 
-// recoveryTimeout is the per-phase bound for recovery container steps. It
-// covers the stop grace period on top of the fixed budget, so a stop of
-// the new container is not cut short by its own deadline.
+// recoveryTimeout is the per-phase bound for recovery container steps: the
+// fixed budget plus the configured stop timeout. The rollback's stop of the
+// new container sizes its own context from the container's grace period.
 func (u *Updater) recoveryTimeout() time.Duration {
 	if u.StopTimeoutSec > 0 {
 		return recoveryTimeout + time.Duration(u.StopTimeoutSec)*time.Second
@@ -709,7 +724,12 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 //     under it or starting a second instance on the same data is worse
 //     than leaving the service down for a human.
 //  2. Restore the data snapshot (if taken), on a deadline of its own
-//     (restoreTimeout), before the old container can see the data.
+//     (restoreTimeout), before the old container can see the data. For an
+//     auto-inferred target, restoreGuard first re-runs the shared-dataset
+//     check; a refusal skips the restore and leaves the old container
+//     stopped, like a failed restore. The check narrows the window in
+//     which a newly started container can share the dataset; it cannot
+//     close it, since one may still start between the check and Restore.
 //  3. Rename the old container back to its original name.
 //  4. Start the old container and confirm it runs, but ONLY if its data
 //     was restored (or no snapshot was involved). An old container is never
@@ -721,7 +741,7 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 //
 // Every phase runs on a fresh context, never the caller's: rollback must
 // complete even when the update's own context was cancelled.
-func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, snapshotID string, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
+func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, snapshotID string, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
 	logger.Warn("updater: rolling back", "old_id", oldID, "new_id", newID, "snapshot", snapshotID)
 
 	var rbErrs []error
@@ -734,11 +754,26 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 	newGone := true
 	destroyUnused := false
 	if newID != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+		// The new container inherited the old one's stop_grace_period; a
+		// stop cut short of it is a SIGKILL partway through a clean
+		// shutdown (a database), so the context covers that grace.
+		ctx, cancel := context.WithTimeout(context.Background(), recoveryTimeout)
+		newInsp, err := u.Docker.InspectContainer(ctx, newID)
+		cancel()
+		grace := u.stopGrace(newInsp)
+		if err != nil {
+			grace = docker.MaxStopGrace // grace unknown: do not cut a clean shutdown short
+		}
+		ctx, cancel = context.WithTimeout(context.Background(), recoveryTimeout+grace)
 		if err := u.Docker.StopContainer(ctx, newID, u.StopTimeoutSec); err != nil {
 			// Not fatal on its own: a forced remove kills it anyway.
 			logger.Warn("updater: rollback: stop new failed; forcing removal", "new_id", newID, "err", err)
 		}
+		cancel()
+		// The forced remove gets its own deadline: a stop that waited out a
+		// grace period longer than the recovery budget must not leave the
+		// remove with an expired context.
+		ctx, cancel = context.WithTimeout(context.Background(), recoveryTimeout)
 		if err := u.Docker.RemoveContainer(ctx, newID, true); err != nil {
 			newGone = false
 			fail("remove new: %w", err)
@@ -751,6 +786,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 		fail("old container left stopped under %s: the new container may still be running; snapshot %q not restored", preservedName, snapshotID)
 	default:
 		dataOK := true
+		var restoreRefused error // set when restoreGuard refused the restore
 		// Phase 2: data restore, on its own deadline (H6). Skipped when no
 		// new container was ever created: nothing has written past the
 		// snapshot, and a needless restore that fails would turn a harmless
@@ -761,8 +797,17 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 		if u.Snapshots != nil && snapshotID != "" && newID == "" {
 			destroyUnused = true
 		} else if u.Snapshots != nil && snapshotID != "" {
+			var guardErr error
+			if restoreGuard != nil {
+				gctx, gcancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+				guardErr = restoreGuard(gctx)
+				gcancel()
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), u.restoreTimeout())
-			if err := u.Snapshots.Restore(ctx, snapshotID); err != nil {
+			if guardErr != nil {
+				dataOK = false
+				restoreRefused = guardErr
+			} else if err := u.Snapshots.Restore(ctx, snapshotID); err != nil {
 				dataOK = false
 				fail("restore snapshot: %w", err)
 			} else {
@@ -787,6 +832,12 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 			} else if runningAs != originalName {
 				fail("old container is running under %s, not %s", preservedName, originalName)
 			}
+		} else if errors.Is(restoreRefused, detect.ErrSharedTarget) {
+			// Never "restore by hand" here, nor "stop the sharers first":
+			// a restore reverts the whole dataset, sharers' writes included.
+			fail("restore snapshot refused: %w; old container left stopped as %s with its data unrestored. Snapshot %q is kept. Do not restore it: a restore rolls back the whole dataset, including what other containers wrote since the snapshot. Copy the paths only %s uses out of the snapshot instead, then start %s", restoreRefused, runningAs, snapshotID, originalName, runningAs)
+		} else if restoreRefused != nil {
+			fail("restore snapshot refused: the shared-dataset re-check refused or could not run: %w; old container left stopped as %s with its data unrestored: confirm no other container has written to the dataset since the snapshot before restoring snapshot %q", restoreRefused, runningAs, snapshotID)
 		} else {
 			fail("old container left stopped as %s: its data could not be restored; restore snapshot %q by hand before starting it", runningAs, snapshotID)
 		}
