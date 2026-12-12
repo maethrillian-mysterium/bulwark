@@ -39,6 +39,9 @@ func pruneRetainedSnapshots(ctx context.Context, cfg scanCycleConfig, res scanCy
 	if !cfg.Apply || cfg.DryRun || cfg.Updater == nil || cfg.Updater.Retention == nil {
 		return
 	}
+	if res.ApplyGated {
+		return // the apply phase did not run this cycle (maintenance window)
+	}
 	skip := map[string]bool{}
 	for name, o := range res.Applies {
 		if !o.Success && !o.StackSkipped && !o.Blocked {

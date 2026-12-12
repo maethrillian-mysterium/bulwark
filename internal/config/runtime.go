@@ -150,8 +150,8 @@ func (c *Config) validateHealth() error {
 		if interval == 0 {
 			interval = defaultHealthInterval
 		}
-		if timeout <= hs.StabilityWindow+interval {
-			return fmt.Errorf("health.stability_window (%s) plus one health.interval (%s) must be shorter than health.timeout (%s), otherwise every update of a container without a HEALTHCHECK would be rolled back; raise health.timeout or lower health.stability_window", hs.StabilityWindow, interval, timeout)
+		if timeout <= hs.StabilityWindow+2*interval {
+			return fmt.Errorf("health.stability_window (%s) plus two health.intervals (%s each) must be shorter than health.timeout (%s), otherwise every update of a container without a HEALTHCHECK would be rolled back; raise health.timeout or lower health.stability_window", hs.StabilityWindow, interval, timeout)
 		}
 	}
 	return nil

@@ -25,7 +25,7 @@ func TestHealthTimeoutBounds(t *testing.T) {
 	}{
 		{"1s", true}, {"1h", true}, {"500ms", false}, {"61m", false}, {"500h", false},
 	} {
-		_, err := Load(writeTemp(t, "health:\n  timeout: "+c.val+"\n  interval: 500ms\n  grace_period: 100ms\n  stability_window: 100ms\n"))
+		_, err := Load(writeTemp(t, "health:\n  timeout: "+c.val+"\n  interval: 100ms\n  grace_period: 100ms\n  stability_window: 100ms\n"))
 		if (err == nil) != c.ok {
 			t.Errorf("health.timeout %s: err = %v, want ok=%v", c.val, err, c.ok)
 		}
@@ -127,6 +127,7 @@ func TestHealthStabilityWindowDefaultAndTimeoutCheck(t *testing.T) {
 	for _, y := range []string{
 		"health:\n  timeout: 30s\n  stability_window: 30s\n",
 		"health:\n  timeout: 30s\n  stability_window: 29s\n  interval: 2s\n",
+		"health:\n  timeout: 30s\n  stability_window: 26s\n  interval: 2s\n", // needs window + 2*interval < timeout
 		"health:\n  stability_window: -5s\n",
 		"health:\n  stability_window: soon\n",
 	} {
@@ -134,6 +135,9 @@ func TestHealthStabilityWindowDefaultAndTimeoutCheck(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "health.") {
 			t.Errorf("%q: err = %v, want a health refusal", y, err)
 		}
+	}
+	if _, err := Load(writeTemp(t, "health:\n  timeout: 30s\n  stability_window: 25s\n  interval: 2s\n")); err != nil {
+		t.Errorf("window + 2*interval < timeout refused: %v", err)
 	}
 	if _, err := Load(writeTemp(t, "health:\n  timeout: 30s\n  stability_window: 10s\n")); err != nil {
 		t.Errorf("window shorter than timeout refused: %v", err)

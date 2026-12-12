@@ -631,8 +631,14 @@ snapshots are recorded in `snapshot-retention.json` under `--data-dir`;
 without a data dir there is nowhere to record them and they are
 destroyed immediately, as before.
 
-A failed destroy is retried next cycle; if the backend no longer lists
-the snapshot (it was removed by hand), the record is dropped. One prune
+A failed destroy is retried next cycle; if the backend lists other
+snapshots for the target but not this one (it was removed by hand), the
+record is dropped. An empty or failed listing (an unmounted dataset, an
+unreachable repository) keeps the record, so a record whose snapshot was
+the last one on its target and was deleted by hand stays until you clear
+it manually (see "Orphaned and stuck records" below). IDs match when equal
+or when one is a prefix of the other (at least 8 characters), because
+restic may report a short ID at backup time. One prune
 pass is bounded to 5 minutes (2 minutes per destroy); records not
 reached wait for the next cycle. A container whose update rolled back or
 failed keeps its earlier record only through that cycle: once a later
@@ -664,13 +670,17 @@ healthy only once it has stayed Running, with no restart, for
 restart during the wait (restart-policy crash loop) fails the update
 and rolls it back, with or without a HEALTHCHECK. `health.timeout`
 (default `120s`, also the `--health-timeout` default) should be longer
-than the window plus a couple of `health.interval`s. The window never
+than the window plus two `health.interval`s. The window never
 blocks an existing setup: if the timeout (config, `--health-timeout`,
 dashboard override or the `bulwark.health.timeout` label, such as an old
-`60s`) is too short for it, the window is shortened for that update and a
-warning says so; raise `health.timeout` to restore the full window. Only a
-`health.stability_window` you set explicitly in the config that does not
-fit the config's own `health.timeout` is refused at load. An unset or
+`60s`) is too short for it (the window is shortened to the timeout minus two
+`health.interval`s), the window is shortened for that update and a
+warning says so; if the shortened window is under 10s, crash-loop
+detection for containers without a HEALTHCHECK is effectively off and an
+ERROR says so, with the `health.timeout` to raise it to. Only a
+`health.stability_window` you set explicitly in the config whose window
+plus two `health.interval`s does not fit the config's own `health.timeout`
+is refused at load. An unset or
 empty `stability_window` means `60s`.
 
 ---

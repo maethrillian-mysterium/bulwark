@@ -122,10 +122,10 @@ func TestWaitForHealthy_ClampedWindowIsUsed(t *testing.T) {
 	if took < 100*time.Millisecond || took >= window {
 		t.Errorf("accepted after %s, want about timeout-2*interval (110ms), far below the %s window", took, window)
 	}
-	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "effective_window=110ms") {
-		t.Errorf("want one clamp WARN naming the effective window, got %q", logs.String())
+	if !strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), "effective_window=110ms") {
+		t.Errorf("want one clamp ERROR naming the effective window, got %q", logs.String())
 	}
-	if n := strings.Count(logs.String(), "stability_window"); n != 1 {
+	if n := strings.Count(logs.String(), "effectively disabled"); n != 1 {
 		t.Errorf("clamp warning logged %d times, want once", n)
 	}
 }
@@ -144,5 +144,60 @@ func TestWaitForHealthy_WindowStartsAtFirstRunningPoll(t *testing.T) {
 	}
 	if took := time.Since(start); took < 40*time.Millisecond+window {
 		t.Errorf("accepted after %s: window must run from the first Running poll", took)
+	}
+}
+
+func logRun(t *testing.T, health docker.HealthStatus, window, timeout time.Duration) string {
+	t.Helper()
+	fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"x": {ID: "x", Running: true, Health: health}}}
+	var logs bytes.Buffer
+	u := &Updater{
+		Docker: fd, HealthInterval: 5 * time.Millisecond, StartupGrace: time.Millisecond,
+		StabilityWindow: window, HealthTimeout: timeout,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+	if _, _, err := u.waitForHealthy(context.Background(), "x", 0); err != nil {
+		t.Fatal(err)
+	}
+	return logs.String()
+}
+
+// A clamp that leaves under 10s (here ~110ms) while a longer window is
+// configured means crash-loop detection is effectively off: ERROR, naming
+// the timeout to raise (window + 2*interval).
+func TestWaitForHealthy_ClampToNearZeroLogsError(t *testing.T) {
+	out := logRun(t, docker.HealthNone, 5*time.Second, 120*time.Millisecond)
+	if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "effectively disabled") ||
+		!strings.Contains(out, "raise health.timeout to at least 5.01s") {
+		t.Errorf("want the ERROR with the timeout to raise, got %q", out)
+	}
+}
+
+// A clamp that still leaves a useful window (>= 10s) is only a WARN.
+func TestWaitForHealthy_ClampWithUsefulWindowIsWarn(t *testing.T) {
+	var logs bytes.Buffer
+	u := &Updater{Logger: slog.New(slog.NewTextHandler(&logs, nil)), StabilityWindow: 60 * time.Second}
+	eff, clamped := effectiveStabilityWindow(60*time.Second, 30*time.Second, 2*time.Second)
+	u.logWindowClamp(eff, clamped, 30*time.Second, 2*time.Second)
+	if strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), "level=WARN") {
+		t.Errorf("want WARN only, got %q", logs.String())
+	}
+}
+
+// HEALTHCHECK containers never log the clamp.
+func TestWaitForHealthy_HealthcheckContainerNeverLogsClamp(t *testing.T) {
+	if out := logRun(t, docker.HealthHealthy, 5*time.Second, 120*time.Millisecond); out != "" {
+		t.Errorf("HEALTHCHECK container logged %q", out)
+	}
+}
+
+// A restart between StartContainer and the first inspect (RestartCount
+// already 1 on the first poll) fails: the fresh container's baseline is 0.
+func TestWaitForHealthy_FirstPollRestartCountFails(t *testing.T) {
+	fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"x": {ID: "x", Running: true, RestartCount: 1}}}
+	u := &Updater{Docker: fd, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond, StabilityWindow: time.Millisecond, HealthTimeout: time.Hour}
+	healthy, _, err := u.waitForHealthy(context.Background(), "x", 0)
+	if healthy || err == nil || !strings.Contains(err.Error(), "restart count 0 -> 1") {
+		t.Fatalf("healthy=%v err=%v, want restart failure", healthy, err)
 	}
 }

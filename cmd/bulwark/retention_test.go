@@ -74,6 +74,13 @@ func TestPruneRetainedSnapshots_CycleRules(t *testing.T) {
 	if len(rec.destroyed) != 0 {
 		t.Fatalf("pruned without a real apply cycle: %v", rec.destroyed)
 	}
+	// Apply phase gated by the maintenance window: nothing is pruned.
+	gated := res
+	gated.ApplyGated = true
+	pruneRetainedSnapshots(context.Background(), scanCycleConfig{Apply: true, Updater: u}, gated, slog.Default())
+	if len(rec.destroyed) != 0 {
+		t.Fatalf("pruned in a window-gated cycle: %v", rec.destroyed)
+	}
 	pruneRetainedSnapshots(context.Background(), scanCycleConfig{Apply: true, Updater: u}, res, slog.Default())
 	if len(rec.destroyed) != 1 || rec.destroyed[0] != "snap-ok" {
 		t.Fatalf("destroyed = %v, want only snap-ok", rec.destroyed)

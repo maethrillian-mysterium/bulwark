@@ -47,31 +47,24 @@ func (b *ResticBackend) Name() string { return "restic" }
 // repository are dropped. The password file is never part of it.
 func (b *ResticBackend) Identity() string { return scrubResticRepo(b.Repo) }
 
+// scrubResticRepo removes credentials from a repository string. Parsing the
+// authority is fragile (a password may contain a raw '/'), so the rule is
+// purely positional: when the string contains '@', everything between the
+// scheme prefix ("rest:https://", "sftp:", "s3:") and the LAST '@',
+// inclusive, is dropped; nothing that preceded the last '@' is kept. A
+// plain local path (leading '/' or '.') carries no credentials and is kept.
 func scrubResticRepo(repo string) string {
-	if i := strings.Index(repo, "://"); i >= 0 {
-		// Cut userinfo (everything between the scheme separator and the
-		// last '@' of the authority) by hand: url.Parse would reject
-		// prefixes such as "rest:https".
-		rest := repo[i+3:]
-		end := strings.IndexByte(rest, '/')
-		if end < 0 {
-			end = len(rest)
-		}
-		if at := strings.LastIndexByte(rest[:end], '@'); at >= 0 {
-			rest = rest[at+1:]
-		}
-		return repo[:i+3] + rest
+	at := strings.LastIndexByte(repo, '@')
+	if at < 0 || strings.HasPrefix(repo, "/") || strings.HasPrefix(repo, ".") {
+		return repo
 	}
-	if strings.HasPrefix(repo, "sftp:") {
-		rest := strings.TrimPrefix(repo, "sftp:")
-		if colon := strings.IndexByte(rest, ':'); colon >= 0 {
-			if at := strings.LastIndexByte(rest[:colon], '@'); at >= 0 {
-				rest = rest[at+1:]
-			}
-		}
-		return "sftp:" + rest
+	prefix := ""
+	if i := strings.Index(repo, "://"); i >= 0 && i < at {
+		prefix = repo[:i+3]
+	} else if c := strings.IndexByte(repo, ':'); c >= 0 && c < at {
+		prefix = repo[:c+1]
 	}
-	return repo
+	return prefix + repo[at+1:]
 }
 
 // Available reports whether the restic binary exists on PATH AND the

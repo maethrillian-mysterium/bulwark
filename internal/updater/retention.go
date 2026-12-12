@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -283,6 +284,10 @@ func (u *Updater) PruneRetainedSnapshotsSkipping(ctx context.Context, cycleStart
 	now := u.now()
 	var errs []error
 	budgetEnd := time.Now().Add(retainedPruneBudget)
+	// bctx makes the budget a real bound: every per-record Destroy/List
+	// context derives from it, so an operation never outlives the budget.
+	bctx, bcancel := context.WithDeadline(ctx, budgetEnd)
+	defer bcancel()
 	for i, r := range recs {
 		if time.Now().After(budgetEnd) {
 			logger.Warn("updater: retained-snapshot prune budget used up; the remaining records stay for the next cycle", "budget", retainedPruneBudget.String(), "remaining", len(recs)-i)
@@ -307,10 +312,14 @@ func (u *Updater) PruneRetainedSnapshotsSkipping(ctx context.Context, cycleStart
 				continue
 			}
 		}
-		dctx, cancel := context.WithTimeout(ctx, retainedDestroyTimeout)
+		dctx, cancel := context.WithTimeout(bctx, retainedDestroyTimeout)
 		derr := u.Snapshots.Destroy(dctx, r.SnapshotID)
 		cancel()
-		if derr != nil && u.snapshotGone(ctx, r) {
+		if derr != nil && bctx.Err() != nil && ctx.Err() == nil {
+			logger.Warn("updater: retained-snapshot prune budget used up during a destroy; the record stays for the next cycle", "budget", retainedPruneBudget.String(), "container", r.Container, "id", r.SnapshotID)
+			break
+		}
+		if derr != nil && u.snapshotGone(bctx, r) {
 			logger.Info("updater: retained snapshot already gone; dropping its record", "container", r.Container, "id", r.SnapshotID)
 			derr = nil
 		}
@@ -329,9 +338,28 @@ func (u *Updater) PruneRetainedSnapshotsSkipping(ctx context.Context, cycleStart
 	return errors.Join(errs...)
 }
 
-// snapshotGone reports whether the backend positively no longer lists the
-// record's snapshot. Any doubt (no target recorded, List failed, still
-// listed) is false: the record stays.
+// minIDMatchLen is the shortest ID prefix accepted as the same snapshot.
+const minIDMatchLen = 8
+
+// sameSnapshotID reports whether a recorded and a listed snapshot ID denote
+// the same snapshot. restic's backup summary may carry a short (8-hex) ID
+// while its snapshot listing returns the full 64-hex one, so either may be a
+// prefix of the other (both at least minIDMatchLen long).
+func sameSnapshotID(recorded, listed string) bool {
+	if recorded == listed {
+		return true
+	}
+	if len(recorded) < minIDMatchLen || len(listed) < minIDMatchLen {
+		return false
+	}
+	return strings.HasPrefix(listed, recorded) || strings.HasPrefix(recorded, listed)
+}
+
+// snapshotGone reports whether the snapshot is positively gone. After a
+// failed Destroy the record is dropped only when List succeeds, returns at
+// least one snapshot for the target (proof that the target is reachable and
+// readable, not an unmounted parent or an empty answer) and none of them
+// matches the recorded ID. Any doubt keeps the record.
 func (u *Updater) snapshotGone(ctx context.Context, r RetainedSnapshot) bool {
 	if r.Target == "" {
 		return false
@@ -339,11 +367,11 @@ func (u *Updater) snapshotGone(ctx context.Context, r RetainedSnapshot) bool {
 	lctx, cancel := context.WithTimeout(ctx, retainedDestroyTimeout)
 	defer cancel()
 	list, err := u.Snapshots.List(lctx, r.Target)
-	if err != nil {
+	if err != nil || len(list) == 0 {
 		return false
 	}
 	for _, s := range list {
-		if s.ID == r.SnapshotID {
+		if sameSnapshotID(r.SnapshotID, s.ID) {
 			return false
 		}
 	}

@@ -978,6 +978,32 @@ func effectiveStabilityWindow(window, timeout, interval time.Duration) (eff time
 	return window, false
 }
 
+// minUsefulWindow is the shortest effective stability window that still
+// catches a crash loop; below it detection is effectively off.
+const minUsefulWindow = 10 * time.Second
+
+// logWindowClamp reports a clamped stability window. It is called only for a
+// container without a HEALTHCHECK. An effective window below minUsefulWindow
+// (or zero) while a longer one is configured is an ERROR: crash-loop
+// detection is effectively disabled.
+func (u *Updater) logWindowClamp(eff time.Duration, clamped bool, timeout, interval time.Duration) {
+	if !clamped {
+		return
+	}
+	wl := u.Logger
+	if wl == nil {
+		wl = slog.Default()
+	}
+	configured := u.stabilityWindow()
+	if eff < minUsefulWindow && configured > eff {
+		wl.Error(fmt.Sprintf("updater: crash-loop detection for containers without a HEALTHCHECK is effectively disabled: raise health.timeout to at least %s", configured+2*interval),
+			"configured_window", configured.String(), "effective_window", eff.String(), "timeout", timeout.String(), "interval", interval.String())
+		return
+	}
+	wl.Warn("updater: health.stability_window is longer than the health timeout allows; using a shorter window for this update (raise health.timeout to restore it)",
+		"configured_window", configured.String(), "effective_window", eff.String(), "timeout", timeout.String(), "interval", interval.String())
+}
+
 func (u *Updater) stabilityWindow() time.Duration {
 	if u.StabilityWindow > 0 {
 		return u.StabilityWindow
@@ -986,11 +1012,11 @@ func (u *Updater) stabilityWindow() time.Duration {
 }
 
 // restartWatch detects a container that restarted (restart-policy crash
-// loop) or stopped during the health wait. The baseline is the first poll.
+// loop) or stopped during the health wait. The new container is fresh, so
+// its RestartCount baseline is 0 (a restart between StartContainer and the
+// first inspect must fail); the StartedAt baseline is the first observed.
 type restartWatch struct {
-	seen       bool
 	everUp     bool
-	baseCount  int
 	baseStart  time.Time
 	runningSet bool
 	runningAt  time.Time
@@ -998,16 +1024,12 @@ type restartWatch struct {
 
 // observe returns a non-empty reason when insp shows a restart or a stop.
 func (w *restartWatch) observe(insp *docker.ContainerInspect, at time.Time) string {
-	if !w.seen {
-		w.seen = true
-		w.baseCount = insp.RestartCount
-	}
 	if w.baseStart.IsZero() && !insp.StartedAt.IsZero() {
 		w.baseStart = insp.StartedAt
 	}
 	switch {
-	case insp.RestartCount > w.baseCount:
-		return fmt.Sprintf("container restarted during health wait (restart count %d -> %d)", w.baseCount, insp.RestartCount)
+	case insp.RestartCount > 0:
+		return fmt.Sprintf("container restarted during health wait (restart count %d -> %d)", 0, insp.RestartCount)
 	case insp.Restarting:
 		return "container is restarting (restart policy crash loop)"
 	case !w.baseStart.IsZero() && !insp.StartedAt.IsZero() && !insp.StartedAt.Equal(w.baseStart):
@@ -1067,14 +1089,7 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 	var lastStatus docker.HealthStatus
 	healthyRun := 0 // consecutive healthy polls (health.threshold)
 	window, clamped := effectiveStabilityWindow(u.stabilityWindow(), timeout, interval)
-	if clamped {
-		wl := u.Logger
-		if wl == nil {
-			wl = slog.Default()
-		}
-		wl.Warn("updater: health.stability_window is longer than the health timeout allows; using a shorter window for this update (raise health.timeout to restore it)",
-			"configured_window", u.stabilityWindow().String(), "effective_window", window.String(), "timeout", timeout.String(), "interval", interval.String())
-	}
+	clampLogged := false // logged lazily, the first time a poll shows no HEALTHCHECK
 	var watch restartWatch
 
 	for {
@@ -1112,6 +1127,10 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 		case docker.HealthUnhealthy:
 			return false, insp.Health, nil
 		case docker.HealthNone:
+			if !clampLogged {
+				clampLogged = true
+				u.logWindowClamp(window, clamped, timeout, interval)
+			}
 			// No HEALTHCHECK — accept once Running has held, with no restart,
 			// for the stability window (measured from the first Running
 			// poll) and the startup grace has passed.

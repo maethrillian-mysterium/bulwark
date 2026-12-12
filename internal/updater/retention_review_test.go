@@ -40,7 +40,7 @@ func prunedStore(t *testing.T, rec RetainedSnapshot) (*RetentionStore, time.Time
 // dropped instead of being stuck forever.
 func TestPrune_DestroyFailsSnapshotGoneDropsRecord(t *testing.T) {
 	store, t0 := prunedStore(t, RetainedSnapshot{Container: "a", SnapshotID: "s", Backend: "fake", Target: "tank/a"})
-	be := &listingBackend{failingDestroyBackend: failingDestroyBackend{err: errors.New("no such snapshot")}}
+	be := &listingBackend{failingDestroyBackend: failingDestroyBackend{err: errors.New("no such snapshot")}, listed: []snapshot.Snapshot{{ID: "other"}}}
 	u := &Updater{Snapshots: be, Retention: store, Now: func() time.Time { return t0.Add(time.Hour) }}
 	if err := u.PruneRetainedSnapshots(context.Background(), t0.Add(time.Minute)); err != nil {
 		t.Fatalf("err = %v", err)
@@ -57,6 +57,8 @@ func TestPrune_DestroyFailsStillListedOrListErrorKeepsRecord(t *testing.T) {
 	for name, be := range map[string]*listingBackend{
 		"still listed": {listed: []snapshot.Snapshot{{ID: "s"}}},
 		"list errors":  {listErr: errors.New("backend down")},
+		// An empty listing proves nothing (unmounted parent, empty repo view).
+		"empty list": {},
 	} {
 		be.failingDestroyBackend = failingDestroyBackend{err: errors.New("busy")}
 		store, t0 := prunedStore(t, RetainedSnapshot{Container: "a", SnapshotID: "s", Backend: "fake", Target: "tank/a"})
@@ -121,6 +123,55 @@ func TestPrune_BudgetStopsPass(t *testing.T) {
 	}
 	if len(be.destroyed) != 0 {
 		t.Errorf("destroyed past the budget: %v", be.destroyed)
+	}
+	if recs, _ := store.List(); len(recs) != 1 {
+		t.Errorf("record dropped: %v", recs)
+	}
+}
+
+// restic's backup summary gives a short ID, its listing the full one: they
+// are the same snapshot, so the record stays.
+func TestPrune_ShortRecordedIDMatchesFullListedID(t *testing.T) {
+	full := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for name, rec := range map[string]string{"short recorded": full[:8], "full recorded": full} {
+		listed := full
+		if name == "full recorded" {
+			listed = full[:8]
+		}
+		store, t0 := prunedStore(t, RetainedSnapshot{Container: "a", SnapshotID: rec, Backend: "fake", Target: "repo"})
+		be := &listingBackend{failingDestroyBackend: failingDestroyBackend{err: errors.New("busy")}, listed: []snapshot.Snapshot{{ID: listed}, {ID: "ffffffffffffffff"}}}
+		u := &Updater{Snapshots: be, Retention: store, Now: func() time.Time { return t0.Add(time.Hour) }}
+		if err := u.PruneRetainedSnapshots(context.Background(), t0.Add(time.Minute)); err == nil {
+			t.Errorf("%s: want the destroy error reported", name)
+		}
+		if recs, _ := store.List(); len(recs) != 1 {
+			t.Errorf("%s: record dropped while the snapshot is listed: %v", name, recs)
+		}
+	}
+	if sameSnapshotID("abc", "abcdef0123") || !sameSnapshotID("s", "s") {
+		t.Error("IDs shorter than 8 must only match exactly")
+	}
+}
+
+// slowDestroyBackend blocks Destroy until its context ends.
+type slowDestroyBackend struct{ failingDestroyBackend }
+
+func (s *slowDestroyBackend) Destroy(ctx context.Context, _ string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// The prune budget bounds a hanging Destroy, not just the gaps between records.
+func TestPrune_BudgetBoundsHangingDestroy(t *testing.T) {
+	old := retainedPruneBudget
+	retainedPruneBudget = 100 * time.Millisecond
+	t.Cleanup(func() { retainedPruneBudget = old })
+	store, t0 := prunedStore(t, RetainedSnapshot{Container: "a", SnapshotID: "s", Backend: "fake", Target: "t"})
+	u := &Updater{Snapshots: &slowDestroyBackend{}, Retention: store, Now: func() time.Time { return t0.Add(time.Hour) }}
+	start := time.Now()
+	_ = u.PruneRetainedSnapshots(context.Background(), t0.Add(time.Minute))
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("prune took %s, want about the 100ms budget", took)
 	}
 	if recs, _ := store.List(); len(recs) != 1 {
 		t.Errorf("record dropped: %v", recs)
