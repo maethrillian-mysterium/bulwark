@@ -135,15 +135,52 @@ func (u *Updater) Recover(ctx context.Context, lister ContainerLister) ([]Recove
 // recoverEntry resolves one journaled update.
 func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Container, logger *slog.Logger) Recovery {
 	r := Recovery{Container: e.Container, OldID: e.OldID, NewID: e.NewID, OldImage: e.OldImage, NewImage: e.NewImage, SnapshotID: e.SnapshotID}
+	// needsHuman leaves everything as found. The journal entry is deleted
+	// afterwards, so the report carries what only it knew: the original
+	// restart policy (the old container may now have "no").
 	needsHuman := func(format string, args ...any) Recovery {
 		r.Action = RecoveryNeedsHuman
 		r.Err = fmt.Errorf(format, args...)
+		if !e.RestartPolicy.IsNone() {
+			r.Err = fmt.Errorf("%w; the old container's restart policy before the update was %q", r.Err, e.RestartPolicy.Name)
+		}
 		return r
 	}
 	if e.Container == "" {
 		return needsHuman("journal entry for %s has no container name", e.OldID)
 	}
-	if _, ok := byID[e.OldID]; !ok {
+	old, oldExists := byID[e.OldID]
+	newC, newExists := byID[e.NewID]
+	newExists = newExists && e.NewID != ""
+
+	// healthy: the new container passed its health check before the crash.
+	// Its own restart policy brings it back after a reboot, so its current
+	// state does not undo the update; but one that is not running is not
+	// proof the service is up, so the fallback (old container, snapshot) is
+	// kept for a human rather than thrown away or rolled back onto.
+	if e.Phase == PhaseHealthy && newExists {
+		if newC.State != "running" {
+			return needsHuman("the new %s had passed its health check but is %s now; the old container %s and the snapshot were kept", e.Container, newC.State, e.Container+PreservedSuffix)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+		defer cancel()
+		if oldExists {
+			if err := u.Docker.RemoveContainer(ctx, e.OldID, true); err != nil {
+				r.Action = RecoveryFailed
+				r.Err = fmt.Errorf("the update had passed health, but the old container %s could not be removed: %w", e.Container+PreservedSuffix, err)
+				return r
+			}
+		}
+		if u.Snapshots != nil && e.SnapshotID != "" {
+			if err := u.Snapshots.Destroy(ctx, e.SnapshotID); err != nil {
+				r.Note = fmt.Sprintf("snapshot %s could not be destroyed (%s); remove it by hand", e.SnapshotID, err)
+			}
+		}
+		r.Action = RecoveryCompleted
+		return r
+	}
+
+	if !oldExists {
 		if e.SnapshotID != "" {
 			return needsHuman("bulwark stopped mid-update (phase %s) and the old container is gone; snapshot %q kept, check the service", e.Phase, e.SnapshotID)
 		}
@@ -159,6 +196,13 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 	// container. Renaming the old one back would clash, and starting it
 	// under its preserved name could put two instances on the same data.
 	foreign := nameTaken && (e.NewID == "" || holder.ID != e.NewID)
+
+	if e.Phase != PhaseStopping && old.State == "running" {
+		// The old container was stopped by the update, so something else
+		// started it (a daemon restart, an operator). Restoring data or
+		// removing the new container under it is not safe.
+		return needsHuman("the old container %s is running again although the update had stopped it; nothing was changed", old.Name)
+	}
 
 	rollback := func(newID string, newRan bool) Recovery {
 		err := u.rollbackPreserved(e.OldID, e.Container, preserved, newID, newRan, e.SnapshotID, hctx, "", nil, e.RestartPolicy, logger)
@@ -187,8 +231,11 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 			r.Err = fmt.Errorf("inspect old container: %w", err)
 			return r
 		}
+		// stopFailed: the daemon may still be inside the stop the crashed
+		// process asked for; wait for it to settle before restarting, or
+		// the restart is a no-op on a container about to be killed.
 		res := Result{SnapshotID: e.SnapshotID}
-		u.recoverBeforeCreate(&res, insp, e.Container, errors.New("bulwark stopped mid-update"), false, e.RestartPolicy, logger)
+		u.recoverBeforeCreate(&res, insp, e.Container, errors.New("bulwark stopped mid-update"), true, e.RestartPolicy, logger)
 		if res.Outcome != OutcomeStopFailedRestored {
 			r.Action = RecoveryFailed
 			r.Err = res.Err
@@ -198,37 +245,25 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		return r
 
 	case PhaseRecreating:
-		newID := e.NewID
 		if foreign {
 			return needsHuman("bulwark stopped mid-update while creating the new %s; container %s holds the name and bulwark has no record of creating it", e.Container, holder.ID)
 		}
-		if _, ok := byID[newID]; !ok {
+		newID := e.NewID
+		if !newExists {
 			newID = "" // never created, or already gone
+		} else if newC.State == "running" {
+			// The journal says it was never started; it runs anyway (a
+			// restart policy, a hand start), so treat it as having run.
+			return rollback(newID, true)
 		}
 		return rollback(newID, false)
 
-	case PhaseHealthy:
-		if n, ok := byID[e.NewID]; ok && e.NewID != "" && n.State == "running" {
-			ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
-			defer cancel()
-			if err := u.Docker.RemoveContainer(ctx, e.OldID, true); err != nil {
-				r.Action = RecoveryFailed
-				r.Err = fmt.Errorf("the update had passed health, but the old container %s could not be removed: %w", preserved, err)
-				return r
-			}
-			res := Result{SnapshotID: e.SnapshotID}
-			u.tryDestroySnapshot(ctx, &res, logger)
-			r.Action = RecoveryCompleted
-			return r
-		}
-		fallthrough // the new container is not running any more: undo it
-
-	case PhaseStarted:
+	case PhaseStarted, PhaseHealthy: // healthy here means the new container is gone
 		if foreign {
 			return needsHuman("bulwark stopped mid-update after starting the new %s; container %s holds the name and is not the one bulwark created", e.Container, holder.ID)
 		}
 		newID := e.NewID
-		if _, ok := byID[newID]; !ok {
+		if !newExists {
 			newID = "" // already gone
 		}
 		return rollback(newID, true)

@@ -166,7 +166,10 @@ func TestRecover_HealthyPhase_NewRunning_Completed(t *testing.T) {
 	}
 }
 
-func TestRecover_HealthyPhase_NewDied_RolledBack(t *testing.T) {
+// A new container that passed health but is not running at recovery (a
+// reboot before the daemon restarted it, or a crash later) is neither
+// rolled back onto nor cleaned up: the fallback is kept for a human.
+func TestRecover_HealthyPhase_NewNotRunning_FallbackKept(t *testing.T) {
 	d := crashState(t, boolp(false))
 	snap := &fakeSnapshotBackend{}
 	u := fastUpdater(d)
@@ -174,10 +177,56 @@ func TestRecover_HealthyPhase_NewDied_RolledBack(t *testing.T) {
 	u.Journal = journalWith(JournalEntry{Phase: PhaseHealthy, NewID: "new-app", SnapshotID: "tank/app@s"})
 
 	r := recoverOne(t, u, d)
-	if r.Action != RecoveryRolledBack || len(snap.restored) != 1 {
-		t.Fatalf("action %s restored %v err %v", r.Action, snap.restored, r.Err)
+	if r.Action != RecoveryNeedsHuman || !strings.Contains(r.Err.Error(), `"always"`) {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
 	}
-	assertOldBack(t, d, "always")
+	if len(snap.restored)+len(snap.destroyed) != 0 || containsOp(d.ops, "remove:old-id") || containsOp(d.ops, "remove:new-app") {
+		t.Fatalf("fallback touched: snaps %v %v ops %v", snap.restored, snap.destroyed, d.ops)
+	}
+}
+
+// Crash after the old container was removed: the update is complete.
+func TestRecover_HealthyPhase_OldAlreadyGone_Completed(t *testing.T) {
+	d := crashState(t, boolp(true))
+	delete(d.containers, "old-id")
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	u.Journal = journalWith(JournalEntry{Phase: PhaseHealthy, NewID: "new-app", SnapshotID: "tank/app@s"})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryCompleted || len(snap.destroyed) != 1 {
+		t.Fatalf("action %s err %v destroyed %v", r.Action, r.Err, snap.destroyed)
+	}
+}
+
+// The old container is running again (the policy clear failed and the
+// daemon restarted it, or an operator started it): restoring the snapshot
+// under it is not safe.
+func TestRecover_StartedPhase_OldRunning_NeedsHumanNoRestore(t *testing.T) {
+	d := crashState(t, boolp(true))
+	d.old().Running = true
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStarted, NewID: "new-app", SnapshotID: "tank/app@s"})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryNeedsHuman || len(snap.restored) != 0 || containsOp(d.ops, "remove:new-app") {
+		t.Fatalf("action %s restored %v ops %v", r.Action, snap.restored, d.ops)
+	}
+}
+
+// A "recreating" record whose new container is running anyway is treated
+// as having run: the snapshot is restored, not destroyed.
+func TestRecover_RecreatingPhase_NewRunningAnyway_Restores(t *testing.T) {
+	d := crashState(t, boolp(true))
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	u.Journal = journalWith(JournalEntry{Phase: PhaseRecreating, NewID: "new-app", SnapshotID: "tank/app@s"})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryRolledBack || len(snap.restored) != 1 || len(snap.destroyed) != 0 {
+		t.Fatalf("action %s restored %v destroyed %v", r.Action, snap.restored, snap.destroyed)
+	}
 }
 
 // Somebody recreated the service by hand while bulwark was down: never

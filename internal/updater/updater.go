@@ -505,9 +505,9 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	graceOverride, _ := insp.HealthcheckStartPeriod()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.recreateBudget(insp, graceOverride, opts.HealthTimeout))
 	defer cancel()
-	advance := func(p Phase) {
+	advance := func(p Phase) error {
 		entry.Phase = p
-		u.journalPut(entry, logger)
+		return u.journalPut(entry, logger)
 	}
 
 	// --- 3. Stop the old container -----------------------------------------
@@ -526,7 +526,10 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// or host restart even after a manual stop. Until the update finishes,
 	// that would run the old container beside the new one on the same data.
 	// Every path that starts it again puts the policy back.
-	u.setRestartPolicy(ctx, insp.ID, origPolicy, docker.RestartPolicyNone, logger)
+	if err := u.setRestartPolicy(ctx, insp.ID, origPolicy, docker.RestartPolicyNone); err != nil {
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("clear restart policy %q of the stopped old container: %w", origPolicy.Name, err), false, docker.RestartPolicy{}, logger) // never cleared: nothing to put back
+		return res
+	}
 
 	// --- 4. Rename old to preserve it for rollback -------------------------
 	preservedName := originalName + PreservedSuffix
@@ -534,7 +537,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("rename old: %w", err), false, origPolicy, logger)
 		return res
 	}
-	advance(PhaseRecreating)
+	_ = advance(PhaseRecreating) // a stale "stopping" only makes recovery more careful
 
 	// --- 5. Create the new container ---------------------------------------
 	createCfg, err := docker.NewCreateConfigFromInspect(insp, targetImage)
@@ -554,10 +557,18 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	}
 	res.NewContainerID = newID
 	entry.NewID = newID
-	advance(PhaseRecreating)
+	// Not fatal: without the new ID, recovery treats the container holding
+	// the name as one it did not create and leaves it for a human.
+	_ = advance(PhaseRecreating)
 
 	// --- 6. Start the new container ----------------------------------------
-	advance(PhaseStarted)
+	// Fatal: recovery must know the new container may have written to the
+	// data, or it would destroy the snapshot instead of restoring it.
+	if err := advance(PhaseStarted); err != nil {
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, false, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+		finishRollback(&res, fmt.Errorf("journal: %w", err), rbErr)
+		return res
+	}
 	if err := u.Docker.StartContainer(ctx, newID); err != nil {
 		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, true, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
 		finishRollback(&res, fmt.Errorf("start new: %w", err), rbErr)
@@ -582,7 +593,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		return res
 	}
 
-	advance(PhaseHealthy)
+	_ = advance(PhaseHealthy) // a stale "started" makes recovery roll back: safe, if wasteful
 
 	// --- 8. Cleanup: remove the preserved old container + snapshot --------
 	if err := u.Docker.RemoveContainer(ctx, insp.ID, true); err != nil {

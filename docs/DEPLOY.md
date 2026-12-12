@@ -859,15 +859,19 @@ any update for it, so you still hear that a new version exists.
 
 Only one update runs at a time, across the scheduler, `POST /api/v1/scans`
 and a `bulwark scan --apply` that shares the daemon's `--data-dir` (it waits
-on `<data-dir>/apply.lock`). Once an update has started stopping a
-container, a scan timeout or a shutdown signal no longer cuts it short.
+on `<data-dir>/apply.lock`). Run `scan --apply` only with the daemon's own
+`--data-dir` (inside the container, `BULWARK_DATA_DIR` already is): with
+another directory the two processes cannot see each other's updates. Once
+an update has started stopping a container, a scan timeout or a shutdown
+signal no longer cuts it short.
 
 If bulwark is killed part way (a restart, an OOM kill, a reboot), the next
 `bulwark run --apply` (or `scan --apply --data-dir ...`) finishes or undoes
 it before its first scan, from the journal in `<data-dir>/apply-journal.json`,
 and sends a "Startup recovery" notification for each container:
 
-- the new container had passed its health check: the update is completed;
+- the new container had passed its health check and is running: the update
+  is completed (if it is not running, everything is kept for a human);
 - otherwise the new container is removed, the snapshot restored if the new
   container had started, and the old container renamed back and started;
 - a `<name>-bulwark-old` container with no journal entry is renamed back and
@@ -877,6 +881,8 @@ and sends a "Startup recovery" notification for each container:
 While an update is in flight, and whenever bulwark leaves an old container
 stopped on purpose (its data could not be restored), that container's
 restart policy is set to `no`, so a Docker or host restart cannot start it
-beside its replacement or on the wrong data. Bulwark puts the policy back
-whenever it starts the container again. Without `--data-dir` there is no
+beside its replacement or on the wrong data; if the daemon refuses that
+change, the update stops and the old container is restarted. Bulwark puts
+the policy back whenever it starts the container again, and a "needs a
+human" report names the policy it had. Without `--data-dir` there is no
 journal, so only the no-snapshot case above is recovered automatically.

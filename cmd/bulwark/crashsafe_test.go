@@ -43,7 +43,8 @@ func withProc(t *testing.T, mountinfo, cgroup string) {
 
 func mountinfoFor(id string) string {
 	return "650 640 0:45 /var/lib/docker/containers/" + id + "/hostname /etc/hostname rw,relatime - ext4 /dev/sda1 rw\n" +
-		"651 640 0:45 /var/lib/docker/containers/" + id + "/hosts /etc/hosts rw,relatime - ext4 /dev/sda1 rw\n"
+		"651 640 0:45 /var/lib/docker/containers/" + id + "/hosts /etc/hosts rw,relatime - ext4 /dev/sda1 rw\n" +
+		"652 640 0:52 / /var/lib/docker/containers/" + strings.Repeat("e", 64) + "/mounts/shm rw - tmpfs shm rw\n"
 }
 
 func TestSelfContainerID_FromMountinfo(t *testing.T) {
@@ -183,3 +184,25 @@ func TestRecoveryLine_NeedsHumanNamesSnapshotAndScrubs(t *testing.T) {
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+// On a host install the mount table lists every running container's
+// /var/lib/docker/containers/<id>/mounts/shm; none of them is us.
+func TestSelfContainerID_HostMountTableIsNotSelf(t *testing.T) {
+	withProc(t,
+		"120 29 0:52 / /var/lib/docker/containers/"+selfID+"/mounts/shm rw,nosuid - tmpfs shm rw,size=65536k\n",
+		"0::/user.slice/user-1000.slice/session-3.scope\n")
+	fd := &fakeDocker{containers: []docker.Container{{ID: selfID, Name: "postgres"}}}
+	if got := selfContainerID(context.Background(), fd); got != "" {
+		t.Fatalf("host install took container %q for itself", got)
+	}
+}
+
+// Sources that disagree detect nothing rather than guess.
+func TestSelfContainerID_DisagreeingSourcesDetectNothing(t *testing.T) {
+	other := strings.Repeat("f", 64)
+	withProc(t, mountinfoFor(selfID), "0::/system.slice/docker-"+other+".scope\n")
+	fd := &fakeDocker{containers: []docker.Container{{ID: selfID}, {ID: other}}}
+	if got := selfContainerID(context.Background(), fd); got != "" {
+		t.Fatalf("got %q, want none", got)
+	}
+}

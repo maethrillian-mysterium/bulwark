@@ -480,13 +480,52 @@ func TestRestartPolicy_RestoredAfterRenameFailure(t *testing.T) {
 	}
 }
 
-// A failed policy clear is only a warning: the update still runs.
-func TestRestartPolicy_ClearFailureDoesNotBlockUpdate(t *testing.T) {
+// A failed policy clear stops the update before the rename: going on would
+// leave an old container a daemon restart starts beside its replacement.
+func TestRestartPolicy_ClearFailureAbortsAndRestartsOld(t *testing.T) {
 	d := newPolicyDocker("always")
 	d.failPolicy = true
-	d.healthTimeline = healthyTimeline
 	res := fastUpdater(d).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
-	assertOutcome(t, res, OutcomeApplied)
+	assertOutcome(t, res, OutcomeStopFailedRestored)
+	if !strings.Contains(res.Err.Error(), "restart policy") {
+		t.Errorf("err = %v", res.Err)
+	}
+	if containsOp(d.ops, "rename:old-id->app-bulwark-old") || !d.old().Running {
+		t.Fatalf("want no rename and the old container running: %v", d.ops)
+	}
+}
+
+// A journal write that fails right before the new container starts stops
+// the update: a stale "recreating" would make recovery destroy the snapshot
+// instead of restoring it.
+func TestJournal_StartedWriteFailure_NewNeverStarts(t *testing.T) {
+	d := newPolicyDocker("")
+	d.healthTimeline = healthyTimeline
+	j := &failOnPhase{recordingJournal: newRecordingJournal(), phase: PhaseStarted}
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Journal = j
+	u.Snapshots = snap
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{SnapshotTarget: "tank/app"})
+	assertOutcome(t, res, OutcomeRolledBack)
+	if containsOp(d.ops, "start:new-app") {
+		t.Fatalf("new container started without a journal record: %v", d.ops)
+	}
+	if len(snap.restored) != 0 || len(snap.destroyed) != 1 {
+		t.Errorf("never-started new container: want destroy, not restore: restored=%v destroyed=%v", snap.restored, snap.destroyed)
+	}
+}
+
+type failOnPhase struct {
+	*recordingJournal
+	phase Phase
+}
+
+func (f *failOnPhase) Put(e JournalEntry) error {
+	if e.Phase == f.phase {
+		return errors.New("disk full")
+	}
+	return f.recordingJournal.Put(e)
 }
 
 // --- self ------------------------------------------------------------------------

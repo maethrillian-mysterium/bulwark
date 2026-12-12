@@ -23,16 +23,19 @@ func (u *Updater) now() time.Time {
 	return time.Now()
 }
 
-// journalPut records a phase change. A failure part way through an update
-// is logged, not fatal: stopping half way is worse than a stale record,
-// and recovery treats a stale phase conservatively.
-func (u *Updater) journalPut(e JournalEntry, logger *slog.Logger) {
+// journalPut records a phase change and returns the error, logged. The
+// caller decides whether it is fatal: the write before the new container
+// starts is (a stale "recreating" would make recovery destroy the snapshot
+// instead of restoring it); the others only make recovery more careful.
+func (u *Updater) journalPut(e JournalEntry, logger *slog.Logger) error {
 	if u.Journal == nil {
-		return
+		return nil
 	}
-	if err := u.Journal.Put(e); err != nil {
-		logger.Warn("updater: could not update the journal; startup recovery may act on an older phase", "container", e.Container, "phase", string(e.Phase), "err", err)
+	err := u.Journal.Put(e)
+	if err != nil {
+		logger.Warn("updater: could not update the journal", "container", e.Container, "phase", string(e.Phase), "err", err)
 	}
+	return err
 }
 
 // recreateBudget bounds the detached recreate section of an update: the
@@ -60,15 +63,17 @@ func (u *Updater) recreateBudget(old *docker.ContainerInspect, graceOverride, ti
 
 // setRestartPolicy changes a container's restart policy when it differs
 // from the one wanted. from is the policy the container is known to have.
-// Best effort: a client that cannot do it, or a failed call, is a warning,
-// since the policy only matters if the daemon restarts mid-update.
-func (u *Updater) setRestartPolicy(ctx context.Context, id string, from, to docker.RestartPolicy, logger *slog.Logger) {
+// A failed call is an error: the update must not go on with an old
+// container a daemon restart would start beside its replacement. Only a
+// client that cannot change policies at all (test doubles) is let through.
+func (u *Updater) setRestartPolicy(ctx context.Context, id string, from, to docker.RestartPolicy) error {
 	if from.IsNone() && to.IsNone() {
-		return
+		return nil
 	}
-	if err := u.updateRestartPolicy(ctx, id, to); err != nil {
-		logger.Warn("updater: could not change the old container's restart policy; a daemon restart mid-update may start it", "id", id, "policy", to.Name, "err", err)
+	if err := u.updateRestartPolicy(ctx, id, to); err != nil && !errors.Is(err, errNoRestartPolicyUpdate) {
+		return err
 	}
+	return nil
 }
 
 // restoreRestartPolicy puts the old container's original policy back
