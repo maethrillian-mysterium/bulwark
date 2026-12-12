@@ -273,9 +273,9 @@ func TestEvaluate_PureUngradableBlock_ReasonReadsUngradable(t *testing.T) {
 }
 
 // U10n: break-glass accepts a known risk, never an unscanned image. With a
-// block-mode vulnerability axis that errored, a valid break-glass is refused
-// whatever else failed; over a known blocking CVE it is still honoured, and a
-// warn-mode vulnerability error does not stop it covering another axis.
+// vulnerability axis that errored (block or warn mode), a valid break-glass
+// is refused whatever else failed; over a known blocking CVE it is still
+// honoured.
 func TestEvaluate_BreakGlassNeverCoversVulnScanError(t *testing.T) {
 	now := time.Date(2026, 7, 6, 0, 0, 0, 0, time.UTC)
 	labels := map[string]string{LabelBreakGlass: "accepted", LabelBreakGlassExpires: "2026-07-07T00:00:00Z"}
@@ -289,7 +289,8 @@ func TestEvaluate_BreakGlassNeverCoversVulnScanError(t *testing.T) {
 		{"scan error only", trustedVerifier(), ModeBlock, fakeSource{err: errors.New("trivy timed out")}, DecisionBlock},
 		{"scan error and untrusted signature", untrustedVerifier(), ModeBlock, fakeSource{err: cve.ErrNoReport}, DecisionBlock},
 		{"known critical CVE", trustedVerifier(), ModeBlock, fakeSource{vulns: []cve.Vuln{{ID: "CVE-1", Severity: cve.SeverityCritical}}}, DecisionBreakGlass},
-		{"warn-mode scan error, untrusted signature", untrustedVerifier(), ModeWarn, fakeSource{err: errors.New("x")}, DecisionBreakGlass},
+		{"warn-mode scan error, untrusted signature", untrustedVerifier(), ModeWarn, fakeSource{err: errors.New("x")}, DecisionBlock},
+		{"clean scan, untrusted signature", untrustedVerifier(), ModeBlock, fakeSource{}, DecisionBreakGlass},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

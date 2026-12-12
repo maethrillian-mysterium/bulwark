@@ -101,12 +101,18 @@ func TestU10n_ErroredScanFailedDependencyStackSkips(t *testing.T) {
 		return r
 	}
 	// history records a previous good scan of db with candidate digest d.
-	history := func(t *testing.T, st *store.Store, d string) {
+	// Scan history is recorded 30 minutes ago and failures an hour ago,
+	// unless a case says otherwise.
+	historyAt := func(t *testing.T, st *store.Store, d string, at time.Time) {
 		t.Helper()
 		row := store.ScanResultRecord{ContainerID: "id-db", ContainerName: "db", UpdateAvailable: d != "", RegistryDigest: d, Level: types.RiskSafe}
-		if _, err := st.RecordScan(store.ScanRecord{StartedAt: time.Now().UTC().Add(-time.Hour), Results: []store.ScanResultRecord{row}}); err != nil {
+		if _, err := st.RecordScan(store.ScanRecord{StartedAt: at, Results: []store.ScanResultRecord{row}}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	history := func(t *testing.T, st *store.Store, d string) {
+		t.Helper()
+		historyAt(t, st, d, time.Now().UTC().Add(-30*time.Minute))
 	}
 	fail := func(t *testing.T, st *store.Store, id, name, d string) {
 		t.Helper()
@@ -153,6 +159,17 @@ func TestU10n_ErroredScanFailedDependencyStackSkips(t *testing.T) {
 			history(t, st, failedDigest)
 			fail(t, st, "id-app1", "app1", failedDigest)
 		},
+		// Round 2: a failure recorded after the last recorded scan (crash
+		// before the scan was written, or another process) is not hidden by
+		// that older scan.
+		"failure newer than the last recorded scan": func(t *testing.T, st *store.Store, _ *scanner.Result) {
+			historyAt(t, st, "", time.Now().UTC().Add(-2*time.Hour))
+			fail(t, st, "id-db", "db", failedDigest)
+		},
+		"failure newer than a scan naming another digest": func(t *testing.T, st *store.Store, _ *scanner.Result) {
+			historyAt(t, st, "sha256:"+strings.Repeat("3", 64), time.Now().UTC().Add(-2*time.Hour))
+			fail(t, st, "id-db", "db", failedDigest)
+		},
 		"no history, own failure": func(t *testing.T, st *store.Store, _ *scanner.Result) {
 			fail(t, st, "id-db", "db", failedDigest)
 		},
@@ -180,7 +197,7 @@ func TestU10n_ErroredScanFailedDependencyStackSkips(t *testing.T) {
 		t.Run("held when "+name, func(t *testing.T) {
 			st, db, _ := setup(t, "demo")
 			arrange(t, st, &db)
-			if why := erroredScanHold(db, st, scanGate()); why == "" {
+			if why := erroredScanHold(db, st, scanGate(), newScanHistory(st)); why == "" {
 				t.Fatal("must hold")
 			}
 		})
@@ -217,7 +234,7 @@ func TestU10n_ErroredScanFailedDependencyStackSkips(t *testing.T) {
 		t.Run("released when "+name, func(t *testing.T) {
 			st, db, _ := setup(t, "demo")
 			arrange(t, st, &db)
-			if why := erroredScanHold(db, st, scanGate()); why != "" {
+			if why := erroredScanHold(db, st, scanGate(), newScanHistory(st)); why != "" {
 				t.Fatalf("must not hold: %s", why)
 			}
 		})
@@ -282,5 +299,31 @@ func TestU10n_FailureHoldFollowsDigestNotName(t *testing.T) {
 	approveAt(t, st, "media-sonarr-1", u10eDigest, time.Now().UTC().Add(time.Second))
 	if tier, _ := applyEligibility(renamed, st, scanGate()); tier != tierPinned {
 		t.Fatal("a re-approval after the failure releases it")
+	}
+}
+
+// A monitor-only container is never applied, so even a failure on record
+// does not make it a hold for its stack.
+func TestU10n_MonitorOnlyErroredScanIsNotAHold(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	mk := func(name string) scanner.Result {
+		r := u10eResult(types.RiskSafe)
+		r.Container.ID, r.Container.Name = "id-"+name, name
+		r.Container.Labels = map[string]string{"com.docker.compose.project": "demo", "com.docker.compose.service": name}
+		return r
+	}
+	db := mk("db")
+	db.RegistryDigest, db.Err, db.MonitorOnly = "", errors.New("registry resolve: 503"), true
+	web := mk("web")
+	web.RegistryDigest = "sha256:" + strings.Repeat("2", 64)
+	pinResults(t, st, []scanner.Result{web})
+	if err := st.RecordFailedApply(store.FailedApplyRecord{ContainerID: "id-db", ContainerName: "db", RegistryDigest: "sha256:" + strings.Repeat("1", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	stub := u10eStub(docker.HealthHealthy)
+	stub.containers["id-web"] = sampleUpdaterInspect("id-web", "web", "lscr.io/linuxserver/sonarr:4.0.10-ls45")
+	out := applyEligibleUpdates(context.Background(), []scanner.Result{db, web}, u10eUpdater(stub), st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if oc := out["web"]; oc.StackSkipped {
+		t.Fatalf("a monitor-only peer must not hold its stack, got %+v", out)
 	}
 }

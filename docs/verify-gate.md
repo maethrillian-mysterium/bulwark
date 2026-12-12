@@ -79,6 +79,9 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    `matches` field (truncated, or not a Grype report) is an error too. Grype
    writes `"matches": []` both for a clean image and for one where it found
    no packages to match, so those two cannot be told apart from the report.
+   The first report in the directory that names the digest is used, so keep
+   only vulnerability reports there: a secret-scan report for the same digest
+   that sorts first blocks the update.
    Reports must name the scanned image with its digest: a docker-scout or
    registry-advisory report identified only by its filename never matches a
    digest, so those images stay blocked (and get no security urgency).
@@ -90,7 +93,7 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    `block` mode. A break-glass label does not stand in for a pin. It can still
    override a blocking verdict (including a known vulnerability) on an update
    that is pinned or signed, but never for a digest that was not scanned: the
-   gate itself refuses a break-glass while a block-mode vulnerability scan
+   gate itself refuses a break-glass while a vulnerability scan
    errored, so the deploy-time check and the updater's verify-before-pull
    agree.
 3. The gate passes it. For a pinned digest the signature axis is evaluated in
@@ -110,8 +113,9 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    held in memory until restart (also when another process holds the write
    lock for more than 30 seconds). A held container still holds its compose
    project and its `bulwark.depends-on` dependents in a cycle where its own
-   scan errors: its last candidate digest is taken from scan history and
-   judged the same way, and without history its own failures hold until
+   scan errors: its last candidate digest is taken from its newest good scan
+   in history (the last 20 recorded scans) and judged the same way, and its
+   own failures recorded after that scan, or with no such scan, hold until
    re-approved. Recreating it releases nothing. Any failure counts, including a pull or
    pre-update hook failure that never touched the container, so a transient
    registry error also needs a re-approval; a shutdown that interrupts an
@@ -180,7 +184,7 @@ maturity) and the full rationale are recorded in the design notes
 
 A deliberate, audited override for shipping an image that would otherwise be
 blocked (for example, a vendor image that is not yet signed). It accepts a
-known risk, so it is never honoured while a block-mode vulnerability scan
+known risk, so it is never honoured while a vulnerability scan
 could not run on the digest (no report, an empty report, a scanner error):
 nobody knows what that image contains. It is set with container labels:
 
@@ -228,8 +232,9 @@ Upgrading:
   `POST /api/v1/queue` needs `registry_digest` to approve (both dashboards send
   it). Scripts that approved by container name alone now fail instead of
   approving whatever the tag points at.
-- A break-glass no longer covers a digest whose block-mode vulnerability scan
-  errored or found no report, at verify-before-pull and in `bulwark admit` too.
+- A break-glass no longer covers a digest whose vulnerability scan errored or
+  found no report (in `block` or `warn` mode), at verify-before-pull and in
+  `bulwark admit` too.
 - An existing but empty `failed-applies.json` now holds every update (it can
   only be damage); restore or delete it after review.
 - Break-glass, hook, snapshot and `bulwark.enable` labels must be recorded with

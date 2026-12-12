@@ -157,12 +157,12 @@ func (g Gate) Evaluate(ctx context.Context, in Input) Verdict {
 	}
 
 	// A break-glass accepts a KNOWN risk: a named signature, provenance or
-	// vulnerability failure the operator has looked at. A block-mode
-	// vulnerability axis that could not scan this digest (no source, no
-	// report, an unreadable or empty report) is not a known risk; nobody
-	// knows what the image contains. Break-glass never covers it, for any
-	// caller of the gate (deploy-time gate, verify-before-pull, admit).
-	vulnUnscanned := v.Vuln.Evaluated && v.Vuln.Err != nil && g.Policy.Vuln.Mode == ModeBlock
+	// vulnerability failure the operator has looked at. A vulnerability axis
+	// that could not scan this digest (no source, no report, an unreadable or
+	// empty report) is not a known risk; nobody knows what the image
+	// contains. Break-glass never covers it, whatever the axis mode and for
+	// any caller of the gate (deploy-time gate, verify-before-pull, admit).
+	vulnUnscanned := v.Vuln.Evaluated && v.Vuln.Err != nil
 
 	// --- combine (block > break-glass > warn > allow) ---
 	switch {
