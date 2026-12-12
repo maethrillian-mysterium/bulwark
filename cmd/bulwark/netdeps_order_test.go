@@ -202,7 +202,7 @@ func TestApplyPhase_UnverifiableDependentsIsAHoldNotAFailure(t *testing.T) {
 	if !errors.Is(oc.Err, updater.ErrDependentsUnverifiable) {
 		t.Errorf("err = %v", oc.Err)
 	}
-	if rec, _ := st.LookupFailedApply(store.FailedApplyKey{ContainerName: "parent", RegistryDigest: "sha256:new"}); rec != nil {
+	if rec, _ := st.LookupFailedDigest("sha256:new"); rec != nil {
 		t.Errorf("a hold was recorded as a failed apply: %+v", rec)
 	}
 	if stub.stops != 0 || stub.pulls != 0 {
