@@ -243,10 +243,10 @@ cycles_source=""
 cycles=0
 scan_recorded="$(jq -r '.scan_recorded' "$work/audit-summary.json")"
 if [ "$scan_recorded" -gt 0 ]; then
-  cycles_source="audit scan.recorded events (one-shot manual scans count too)"
+  cycles_source="audit scan.recorded events"
   cycles="$scan_recorded"
 else
-  cycles_source="scan history files (history/scan-*.json; bulwark keeps the newest 100)"
+  cycles_source="scan history files (history/scan-*.json, one per scan including one-shot manual scans; bulwark keeps the newest 100)"
   for f in "$data_dir"/history/scan-*.json "$data_dir"/scan-*.json; do
     [ -f "$f" ] || continue
     t="$(jq -r '.record.started_at // empty' "$f" 2>/dev/null || true)"
