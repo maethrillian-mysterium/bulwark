@@ -281,14 +281,30 @@ overrides:
     authentik:      { risk_override: breaking }
     home-assistant: { risk_override: breaking }
     vaultwarden:    { risk_override: breaking }
-  # Per-container overrides (risk_override, pre/post-update and rollback
-  # hooks, classification_policy) are NOT IMPLEMENTED YET: setting
-  # overrides.containers is a startup error until they ship. Use the
-  # bulwark.risk / bulwark.hook.* container labels meanwhile.
-  # containers:
-  #   "*-db":
-  #     risk_override:    review
-  #     pre_update_hook:  /hooks/db-backup.sh
+  # Per-container overrides. Keys are container names or Go path.Match glob
+  # patterns ("*-db" matches every container whose name ends in -db; negate a
+  # class with [^...]). Supported
+  # fields: risk_override (can only raise risk) and pre_update_hook,
+  # post_update_hook, rollback_hook (absolute paths inside hooks.hooks_root;
+  # a failing pre-update hook aborts the update).
+  #
+  # Precedence: risk is the highest of the classifier, the stack override,
+  # every matching container override and the bulwark.risk label. A hook comes
+  # from the container's bulwark.hook.* label or from here; if both set it, or
+  # two matching patterns set it, to different paths, the container is held
+  # from auto-apply until they agree.
+  #
+  # The hook below must exist before you deploy this: put db-backup.sh in the
+  # host directory mounted read-only at /hooks (uncomment the
+  # ./hooks:/hooks:ro mount in docker-compose.example.yaml). Until it exists, every approved *-db update
+  # fails at this hook and is not applied (fail closed).
+  #
+  # schedule, health_timeout, snapshot_dataset and classification_policy are
+  # not implemented per container yet and are startup errors.
+  containers:
+    "*-db":
+      risk_override:    review
+      pre_update_hook:  /hooks/db-backup.sh
 
 # Stacks/containers/images Bulwark must never touch.
 exclude:

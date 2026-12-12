@@ -43,6 +43,11 @@ func TestAttachVerifyGate(t *testing.T) {
 		if u.Verify == nil || g == nil {
 			t.Fatal("scan --apply must wire verify-before-pull when verification is enabled")
 		}
+		// The same gate must come back for the apply phase's deploy-time
+		// check (holds and dry-run preview).
+		if g == nil || u.Verify != updater.Verifier(g) {
+			t.Fatal("attachVerifyGate must return the gate it wired")
+		}
 	})
 	t.Run("unset enabled defaults on with apply", func(t *testing.T) {
 		u := &updater.Updater{}

@@ -207,7 +207,17 @@ func (h *StateHandler) patchSettingsSection(w http.ResponseWriter, r *http.Reque
 			if base.Schedule.ScanInterval != "" && o.Schedule != nil && o.Schedule.CheckCron != nil && *o.Schedule.CheckCron != "" {
 				return errors.New("schedule.check cannot be set from the dashboard: the schedule comes from scan_interval in the config file; remove scan_interval there to use a cron expression from the dashboard")
 			}
-			return base.WithUISettings(o.ToUISettings()).Validate()
+			merged := base.WithUISettings(o.ToUISettings())
+			if err := merged.Validate(); err != nil {
+				return err
+			}
+			// Only a health patch is checked against the CLI flags: a
+			// patch to another section leaves the health values the
+			// daemon already runs with unchanged.
+			if h.CheckEffective != nil && section == "health" {
+				return h.CheckEffective(merged)
+			}
+			return nil
 		})
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, errEnvelope(err))
@@ -268,7 +278,10 @@ func decodeStrictJSON(data []byte, v any) error {
 	if err := dec.Decode(v); err != nil {
 		return err
 	}
-	if dec.More() {
+	// Anything but whitespace after the value is refused. dec.More()
+	// alone misses a stray closing ']' or '}', so read one more token
+	// and require the end of input.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("unexpected data after JSON body")
 	}
 	return nil

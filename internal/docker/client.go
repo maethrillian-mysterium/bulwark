@@ -166,6 +166,14 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	// Docker Engine 29.x rejects a request that carries a body without a
+	// parseable Content-Type ("400 malformed Content-Type header ():
+	// mime: no media type"). Every body Bulwark sends is JSON. NewRequest
+	// maps an empty bytes/strings reader to http.NoBody, so bodyless calls
+	// stay header-free.
+	if req.Body != nil && req.Body != http.NoBody {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return nil, normalizeNetError(err)

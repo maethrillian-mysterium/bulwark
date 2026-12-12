@@ -103,16 +103,16 @@ func TestBtrfs_BindInsideSubvolumeResolvesToSubvolumeRoot(t *testing.T) {
 		"/mnt/pool/plain/dir":           {40, 401},
 	}
 	tbl := &MountTable{all: []Mount{{Source: "/dev/sdb", MountPoint: "/mnt/pool", FSType: "btrfs"}}, stat: fs.stat}
-	got, ok := InferTargetFromBinds([]BindMount{{Source: "/mnt/pool/apps/sonarr/config", Destination: "/config"}}, tbl)
+	got, ok := resolveAlone([]BindMount{{Source: "/mnt/pool/apps/sonarr/config", Destination: "/config"}}, tbl)
 	if !ok || got != "/mnt/pool/apps/sonarr" {
 		t.Fatalf("target = %q ok=%v, want /mnt/pool/apps/sonarr", got, ok)
 	}
 	// A plain directory in the mounted top subvolume resolves to the mount point.
-	if got, _ := InferTargetFromBinds([]BindMount{{Source: "/mnt/pool/plain/dir"}}, tbl); got != "/mnt/pool" {
+	if got, _ := resolveAlone([]BindMount{{Source: "/mnt/pool/plain/dir"}}, tbl); got != "/mnt/pool" {
 		t.Errorf("plain dir target = %q, want /mnt/pool", got)
 	}
 	// Not visible (e.g. host path not bound into bulwark): miss, no guess.
-	if got, ok := InferTargetFromBinds([]BindMount{{Source: "/mnt/pool/hidden"}}, tbl); ok {
+	if got, ok := resolveAlone([]BindMount{{Source: "/mnt/pool/hidden"}}, tbl); ok {
 		t.Errorf("invisible path resolved to %q; want miss", got)
 	}
 }
@@ -120,7 +120,7 @@ func TestBtrfs_BindInsideSubvolumeResolvesToSubvolumeRoot(t *testing.T) {
 func TestBtrfs_RootWithoutSubvolumeInodeMisses(t *testing.T) {
 	fs := fakeStat{"/mnt/b": {40, 300}, "/mnt/b/x": {40, 301}}
 	tbl := &MountTable{all: []Mount{{Source: "/dev/sdb", MountPoint: "/mnt/b", FSType: "btrfs"}}, stat: fs.stat}
-	if got, ok := InferTargetFromBinds([]BindMount{{Source: "/mnt/b/x"}}, tbl); ok {
+	if got, ok := resolveAlone([]BindMount{{Source: "/mnt/b/x"}}, tbl); ok {
 		t.Fatalf("got %q; a root without inode 256 is not a subvolume", got)
 	}
 }

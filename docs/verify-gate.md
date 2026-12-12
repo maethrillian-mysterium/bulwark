@@ -260,9 +260,10 @@ Every verdict is surfaced through existing channels:
 
 ## 10. Limitations and planned work
 
-- The gate and the eligibility rule (§3.5) enforce on both the `bulwark run`
-  daemon and the one-shot `bulwark scan --apply`. Dry-run lists what would be
-  attempted but does not run the gate.
+- The gate and the eligibility rule (§3.5) enforce on both apply paths
+  (`bulwark run --apply` and the one-shot `bulwark scan --apply`). With
+  `--dry-run` the verdict is evaluated and reported (a block shows as held,
+  and holds its compose stack) without anything being pulled.
 - P1: SLSA provenance via `cosign verify-attestation`, an external
   `GET /verify?image=...@digest` admission API for pre-reconcile checks, and a
   signed "verified digest" artifact.

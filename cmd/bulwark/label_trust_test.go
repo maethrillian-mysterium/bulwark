@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -149,8 +150,8 @@ func TestLabelTrust_BreakGlass(t *testing.T) {
 	})
 
 	t.Run("operator break-glass without expiry is held", func(t *testing.T) {
-		r, _, ok, pulls := labelTrustRun(t, map[string]string{bg: "forever"}, map[string]string{})
-		if ok || pulls != 0 {
+		r, oc, ok, pulls := labelTrustRun(t, map[string]string{bg: "forever"}, map[string]string{})
+		if !heldFromApply(ok, oc) || pulls != 0 {
 			t.Fatalf("break-glass with no expiry must hold the container from apply; attempted=%v pulls=%d", ok, pulls)
 		}
 		if len(r.LabelProblems) == 0 {
@@ -171,9 +172,9 @@ func TestLabelTrust_BreakGlass(t *testing.T) {
 		// The image supplies a far-future expiry; the operator sets only a
 		// reason. The expiry is the publisher's, so the break-glass has none.
 		image := map[string]string{exp: "2099-01-01T00:00:00Z"}
-		r, _, ok, pulls := labelTrustRun(t,
+		r, oc, ok, pulls := labelTrustRun(t,
 			map[string]string{bg: "operator reason", exp: image[exp]}, image)
-		if ok || pulls != 0 {
+		if !heldFromApply(ok, oc) || pulls != 0 {
 			t.Fatalf("break-glass whose expiry came from the image must not apply; attempted=%v pulls=%d", ok, pulls)
 		}
 		if _, still := r.Container.Labels[exp]; still {
@@ -211,7 +212,8 @@ func TestLabelTrust_ImageBakedOperatorLabelsDropped(t *testing.T) {
 	for k, v := range baked {
 		labels[k] = v
 	}
-	r, _, attempted, pulls := labelTrustRun(t, labels, baked)
+	r, oc, present, pulls := labelTrustRun(t, labels, baked)
+	attempted := !heldFromApply(present, oc)
 	for k := range baked {
 		_, kept := r.Container.Labels[k]
 		if want := k == "bulwark.risk"; kept != want {
@@ -236,7 +238,8 @@ func TestLabelTrust_ImageBakedOperatorLabelsDropped(t *testing.T) {
 // scanned (so update and CVE notifications fire) but held from auto-apply.
 func TestLabelTrust_ImageBakedOptOutHeldNotHidden(t *testing.T) {
 	baked := map[string]string{"bulwark.enable": "false"}
-	r, _, attempted, _ := labelTrustRun(t, map[string]string{"bulwark.enable": "false"}, baked)
+	r, oc, present, _ := labelTrustRun(t, map[string]string{"bulwark.enable": "false"}, baked)
+	attempted := !heldFromApply(present, oc)
 	if r.Skipped || r.Assessment == nil {
 		t.Fatalf("an image-baked opt-out must not hide the container from scanning; skipped=%v", r.Skipped)
 	}
@@ -339,15 +342,17 @@ func TestLabelTrust_ApplyRefusesOptionLikeDataset(t *testing.T) {
 	pinResults(t, st, results)
 	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), lookup)
 	oc, ok := out["sonarr"]
-	if !ok || oc.Success || oc.Err == nil {
-		t.Fatalf("option-like dataset must fail the apply; outcome=%+v present=%v", oc, ok)
+	// Held (not applied, operator must fix the setting), not reported as a
+	// failed update: nothing was attempted.
+	if !ok || oc.Success || !oc.Blocked || !strings.Contains(oc.HoldReason, "snapshot target refused") {
+		t.Fatalf("option-like dataset must hold the apply; outcome=%+v present=%v", oc, ok)
 	}
 	if n := atomic.LoadInt32(&stubDoc.pulls); n != 0 {
 		t.Fatalf("refused apply must not pull; pulls=%d", n)
 	}
 	events, _ := st.ReadAudit(10)
-	if len(events) == 0 || events[0].Action != store.ActionAppliedFailed {
-		t.Fatalf("expected an %q audit event, got %+v", store.ActionAppliedFailed, events)
+	if len(events) == 0 || events[0].Action != store.ActionApplyBlocked {
+		t.Fatalf("expected an %q audit event, got %+v", store.ActionApplyBlocked, events)
 	}
 }
 
@@ -399,4 +404,11 @@ type highVulnSource struct{}
 
 func (highVulnSource) Vulns(context.Context, string) ([]cve.Vuln, error) {
 	return []cve.Vuln{{ID: "CVE-2026-0001", Severity: cve.SeverityHigh}}, nil
+}
+
+// heldFromApply reports whether an update was kept from applying: no outcome
+// at all, or one reported as held. With the digest pinned (U10e) a label hold
+// is reported as a held outcome.
+func heldFromApply(present bool, oc applyOutcome) bool {
+	return !present || (oc.Blocked && !oc.Success)
 }

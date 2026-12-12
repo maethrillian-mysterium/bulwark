@@ -110,7 +110,7 @@ func TestU10e_DefaultConfig_UnsignedUnpinnedSafeIsReview(t *testing.T) {
 	if len(events) != 1 || events[0].Action != types.ActionNeedsReview {
 		t.Fatalf("want one needs-review event, got %+v", events)
 	}
-	if dry := applyEligibleDryRun(results, st, gate, quietLogger()); len(dry) != 0 {
+	if dry := applyEligibleDryRun(context.Background(), results, &updater.Updater{}, st, quietLogger(), gate, nil); len(dry) != 0 {
 		t.Fatalf("dry-run must agree, got %+v", dry)
 	}
 }
@@ -233,15 +233,15 @@ func TestU10e_SignedPath(t *testing.T) {
 			t.Fatalf("REVIEW must wait for approval, got %v", tier)
 		}
 	})
-	t.Run("dry-run marks the signature requirement", func(t *testing.T) {
+	t.Run("dry-run runs the signature check", func(t *testing.T) {
 		st, _ := store.Open(t.TempDir())
-		out := applyEligibleDryRun([]scanner.Result{u10eResult(types.RiskSafe)}, st, signingGate(true), quietLogger())
+		out := applyEligibleDryRun(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, &updater.Updater{}, st, quietLogger(), signingGate(true), nil)
 		if !out["sonarr"].Success {
-			t.Fatalf("dry-run should list it, got %+v", out)
+			t.Fatalf("dry-run should list a verified signed update, got %+v", out)
 		}
-		events, _ := st.ReadAudit(5)
-		if len(events) == 0 || !strings.Contains(events[len(events)-1].Detail, "verified trusted signature") {
-			t.Fatalf("dry-run detail must say it needs a verified signature, got %+v", events)
+		out = applyEligibleDryRun(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, &updater.Updater{}, st, quietLogger(), signingGate(false), nil)
+		if len(out) != 0 {
+			t.Fatalf("dry-run must not list an unverified unpinned update, got %+v", out)
 		}
 	})
 }

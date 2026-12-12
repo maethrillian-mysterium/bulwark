@@ -104,7 +104,7 @@ func OperatorLabels(containerLabels, imageLabels map[string]string) LabelSource 
 	for _, k := range out.Removed {
 		if holdWhenImageBaked(k, containerLabels[k]) {
 			out.Problems = append(out.Problems, fmt.Sprintf(
-				"%s is baked into the image and ignored (only the operator may set it); set it on the container to a different value, or \"\" for none",
+				"%s is baked into the image and ignored (only the operator may set it); set it on the container to a different value, or \"\" for none (a matching overrides.containers hook still applies)",
 				k))
 		}
 	}
