@@ -41,7 +41,8 @@ schedule:
   # check: "0 */6 * * *"        # alternative: 5-field cron expression
   # jitter: "5m"                # random 0..5m delay before each SCHEDULED scan so a
   #                             # fleet does not hit registries in lockstep. Max 1h; must
-  #                             # be shorter than scan_interval. Never delays API/manual
+  #                             # be shorter than scan_interval and than every maintenance
+  #                             # window (the window is checked after the delay). Never delays API/manual
   #                             # triggers or the startup scan. Default: off.
   maintenance_windows:
     - start: "02:00"

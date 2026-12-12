@@ -558,3 +558,31 @@ func TestInsecureRegistryConfig(t *testing.T) {
 		t.Fatal("insecure registry lists must default to empty")
 	}
 }
+
+// Review M3: jitter delays the cycle start and the maintenance window is
+// checked after the delay, so jitter must be shorter than every window.
+func TestScheduleJitterVersusMaintenanceWindows(t *testing.T) {
+	win := func(start, end string) string {
+		return "  maintenance_windows:\n    - start: \"" + start + "\"\n      end: \"" + end + "\"\n"
+	}
+	bad := []string{
+		"schedule:\n  jitter: 30m\n" + win("03:00", "03:30"),
+		"schedule:\n  jitter: 1h\n" + win("03:00", "04:00"),
+		"schedule:\n  jitter: 45m\n" + win("23:30", "00:15"), // wraps midnight: 45m long
+	}
+	for _, y := range bad {
+		if _, err := Load(writeTemp(t, y)); err == nil || !strings.Contains(err.Error(), "maintenance_windows") {
+			t.Errorf("Load(%q) must fail naming the window, got %v", y, err)
+		}
+	}
+	good := []string{
+		"schedule:\n  jitter: 5m\n" + win("03:00", "03:30"),
+		"schedule:\n  jitter: 44m\n" + win("23:30", "00:15"),
+		"schedule:\n" + win("03:00", "03:30"), // no jitter
+	}
+	for _, y := range good {
+		if _, err := Load(writeTemp(t, y)); err != nil {
+			t.Errorf("Load(%q): %v", y, err)
+		}
+	}
+}

@@ -882,7 +882,9 @@ All are off by default; see `configs/bulwark.example.yaml` for the keys.
 
 - **`schedule.jitter`**: a random delay in `[0, jitter]` before each scheduled
   scan (max 1h, shorter than `scan_interval`). API triggers and the startup
-  scan are never delayed.
+  scan are never delayed. The delay comes first and a maintenance window is
+  checked after it, so `jitter` must be shorter than every
+  `schedule.maintenance_windows` entry (a longer one is rejected at startup).
 - **`notifications.deadman.url` / `fail_url`**: healthchecks.io / Uptime Kuma
   push style. After each scan cycle Bulwark GETs `url` when the cycle is
   healthy and `fail_url` when it is not (nothing if unset, so the missing ping

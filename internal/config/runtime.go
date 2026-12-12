@@ -44,8 +44,15 @@ func (c *Config) validateSchedule() error {
 		}
 	}
 	for i, mw := range s.MaintenanceWindows {
-		if _, err := scheduler.ParseWindow(mw.Start, mw.End, mw.Days); err != nil {
+		w, err := scheduler.ParseWindow(mw.Start, mw.End, mw.Days)
+		if err != nil {
 			return fmt.Errorf("schedule.maintenance_windows[%d]: %w", i, err)
+		}
+		// Jitter delays the cycle start and the window is checked after the
+		// delay, so a delay as long as the window can push every cycle out of
+		// it. (A zero-length window never opens and is ignored here.)
+		if length := windowLength(w); jitter > 0 && length > 0 && jitter >= length {
+			return fmt.Errorf("schedule.jitter %q must be shorter than schedule.maintenance_windows[%d] (%s): the window is checked after the jitter delay", s.Jitter, i, length)
 		}
 	}
 	if c.Notifications.Digest.Enabled && c.Notifications.Digest.Schedule != "" {
@@ -261,4 +268,16 @@ func (c *Config) validateLogging() error {
 		return fmt.Errorf("logging.format %q is not json/text", c.Logging.Format)
 	}
 	return nil
+}
+
+// windowLength is how long one opening of w lasts (0 for a window that never
+// opens). A window whose end is before its start wraps past midnight.
+func windowLength(w scheduler.Window) time.Duration {
+	switch {
+	case w.EndMin > w.StartMin:
+		return time.Duration(w.EndMin-w.StartMin) * time.Minute
+	case w.EndMin < w.StartMin:
+		return time.Duration(1440-w.StartMin+w.EndMin) * time.Minute
+	}
+	return 0
 }
