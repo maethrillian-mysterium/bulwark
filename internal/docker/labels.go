@@ -439,6 +439,13 @@ func validDependsOnName(n string) bool {
 	return true
 }
 
+// EnablesTrue reports whether v is one of the strict truthy spellings that
+// bulwark.enable accepts ("1", "true", "yes", "on", any case).
+func EnablesTrue(v string) bool {
+	b, ok := parseBoolStrict(v)
+	return ok && b
+}
+
 // parseBoolStrict parses the truthy/falsy spellings accepted for boolean
 // labels. ok is false for anything else, so a typo is reported rather than
 // silently falling back to a default.

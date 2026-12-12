@@ -34,8 +34,10 @@ record.
   held from auto-apply, with a reason naming the label, until you record or
   remove the label. The one exception is `bulwark.enable: "true"`, which
   grants nothing in the default opt-out mode and is ignored without a hold;
-  in `label_mode: opt-in` an unrecorded `bulwark.enable: "true"` does not opt
-  the container in, and the skip reason says to record it.
+  in `label_mode: opt-in` an unrecorded `bulwark.enable: "true"` (or another
+  truthy spelling) does not opt the container in, so it is skipped, and the
+  skip reason says to record it. Any other unrecorded `bulwark.enable` value
+  (`"false"`, a typo) is held in both modes.
 - A record grants nothing by itself. If the label is not on the container, the
   record has no effect.
 - An empty label value (`""`) grants nothing and needs no record.

@@ -219,9 +219,10 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	if s.TrustedLabels != nil {
 		recorded = s.TrustedLabels(c.Name)
 	}
-	enableUnrecorded := false
+	enableUnrecorded, enableUnrecordedTrue := false, false
 	if rec := docker.RecordedLabels(c.Labels, recorded); len(rec.Removed) > 0 {
 		enableUnrecorded = slices.Contains(rec.Removed, "bulwark.enable")
+		enableUnrecordedTrue = enableUnrecorded && docker.EnablesTrue(c.Labels["bulwark.enable"])
 		c.Labels = rec.Labels
 		labelSourceProblems = append(labelSourceProblems, rec.Problems...)
 		s.logger().Warn("scan: ignoring trust label(s) not recorded as operator-set; record them with \"bulwark labels trust\"",
@@ -256,6 +257,11 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			overrides.Problems = append(overrides.Problems, "opt-in mode: bulwark.enable could not be verified as operator-set (running image could not be inspected)")
 		case hasEnableProblem(overrides.Problems):
 			// ParseLabels already reported the bad value; hold it.
+		case enableUnrecorded && !enableUnrecordedTrue:
+			// An unrecorded enable that is not a plain opt-in (a typo, or
+			// "false") holds, like every other dropped trust label: the
+			// operator sees it rather than the container vanishing.
+			// RecordedLabels already added the problem.
 		default:
 			r.Skipped = true
 			r.SkipReason = "opt-in mode: container lacks an operator-set bulwark.enable=true"
@@ -265,7 +271,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			case enableUnrecorded:
 				// An opt-in another tool may have copied from an earlier
 				// image must not manage the container (U10l).
-				r.SkipReason += " (bulwark.enable is set but not recorded as operator-set; record it with \"bulwark labels trust --data-dir <dir> <container> bulwark.enable=<value>\")"
+				r.SkipReason += " (bulwark.enable is set but not recorded as operator-set; if you set it, record it with \"bulwark labels trust --data-dir <dir> <container> bulwark.enable=<value>\")"
 			}
 			return r
 		}
