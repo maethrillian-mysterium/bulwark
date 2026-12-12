@@ -35,37 +35,46 @@ import (
 // production gate: opt-in label recorded through `bulwark labels trust`, a
 // human approval through `bulwark queue approve`, and a blocking vulnerability
 // scan backed by a trivy-shaped report for each target digest. Two services
-// move to a new image behind a floating tag: drill-good to a healthy image
-// (applied) and drill-bad to one whose HEALTHCHECK always fails (rolled back).
-// The audit log it leaves is what scripts/soak-ledger.sh reads.
+// move to a new image behind a floating tag: the "good" one to a healthy image
+// (applied) and the "bad" one to one whose HEALTHCHECK always fails (rolled
+// back). The audit log it leaves is what scripts/soak-ledger.sh reads.
+//
+// What this proves, and what it does not. It proves CONTAINER rollback: after
+// the failed update the original container (same ID) runs again on the
+// original image, healthy, with no leftover, and the anonymous volume is
+// re-attached with its contents. It does NOT prove DATA restore: the drill
+// runs with snapshots.backend none and allow_apply_without_backend, and the
+// v2 image never writes to /data, so nothing is there to restore. Data
+// restore from a filesystem snapshot is proven only by the soak drill on ZFS
+// (docs/soak.md).
 
-const drillGoodV1 = `FROM busybox:1.36
+const drillGoodV1 = "FROM " + busyboxImage + `
 LABEL org.opencontainers.image.version=1.0.0
 HEALTHCHECK --interval=1s --timeout=1s --retries=1 CMD true
 CMD ["sh","-c","echo started 1.0.0; exec sleep 3600"]
 `
 
-const drillGoodV2 = `FROM busybox:1.36
+const drillGoodV2 = "FROM " + busyboxImage + `
 LABEL org.opencontainers.image.version=1.0.1
 HEALTHCHECK --interval=1s --timeout=1s --retries=1 CMD true
 CMD ["sh","-c","echo started 1.0.1; exec sleep 3600"]
 `
 
-const drillBadV1 = `FROM busybox:1.36
+const drillBadV1 = "FROM " + busyboxImage + `
 LABEL org.opencontainers.image.version=1.0.0
 VOLUME /data
 HEALTHCHECK --interval=1s --timeout=1s --retries=1 CMD true
 CMD ["sh","-c","[ -f /data/marker ] || echo precious > /data/marker; echo started 1.0.0; exec sleep 3600"]
 `
 
-const drillBadV2 = `FROM busybox:1.36
+const drillBadV2 = "FROM " + busyboxImage + `
 LABEL org.opencontainers.image.version=1.0.1
 VOLUME /data
 HEALTHCHECK --interval=1s --timeout=1s --retries=1 CMD false
 CMD ["sh","-c","echo started 1.0.1; exec sleep 3600"]
 `
 
-// selfSignedRegistry runs registry:2 behind TLS on a loopback port with a
+// selfSignedRegistry runs the pinned registry image behind TLS on a loopback port with a
 // throwaway certificate and returns host:port plus the CA file bulwark must
 // trust. bulwark's registry client only speaks HTTPS, and the engine treats
 // 127.0.0.0/8 registries as insecure, so both sides work without touching
@@ -113,7 +122,7 @@ func selfSignedRegistry(t *testing.T) (hostPort, caFile string, client *http.Cli
 
 	id := dockerCLI(t, "run", "-d", "-p", "127.0.0.1::5000", "-v", dir+":/certs:ro",
 		"-e", "REGISTRY_HTTP_TLS_CERTIFICATE=/certs/cert.pem",
-		"-e", "REGISTRY_HTTP_TLS_KEY=/certs/key.pem", "registry:2")
+		"-e", "REGISTRY_HTTP_TLS_KEY=/certs/key.pem", registryImage)
 	t.Cleanup(func() { _, _ = exec.Command("docker", "rm", "-f", "-v", id).CombinedOutput() })
 	hostPort = strings.SplitN(dockerCLI(t, "port", id, "5000/tcp"), "\n", 2)[0]
 
@@ -191,7 +200,8 @@ func publish(t *testing.T, client *http.Client, hostPort, repo, v1, v2 string) s
 // registry digest it ran) and starts the service.
 func runService(t *testing.T, name, ref string) string {
 	t.Helper()
-	_, _ = exec.Command("docker", "rm", "-f", "-v", name).CombinedOutput()
+	// name is unique per run (see uniqueName), so nothing pre-existing is
+	// removed or reused here.
 	dockerCLI(t, "pull", "-q", ref)
 	id := dockerCLI(t, "run", "-d", "--name", name, "--stop-timeout", "1", "-l", "bulwark.enable=true", ref)
 	// The update reattaches the anonymous volume by name, so `rm -v` no
@@ -204,9 +214,36 @@ func runService(t *testing.T, name, ref string) string {
 		for _, v := range volumes {
 			_, _ = exec.Command("docker", "volume", "rm", "-f", v).CombinedOutput()
 		}
-		_, _ = exec.Command("docker", "rmi", "-f", ref).CombinedOutput()
 	})
 	return id
+}
+
+// uniqueName suffixes a fixed prefix with a random id, so a run never touches
+// a container of the same name that it did not create.
+func uniqueName(t *testing.T, prefix string) string {
+	t.Helper()
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%s-%x", prefix, b)
+}
+
+// removeRegistryImages removes every image the engine holds under the drill
+// registry's name: the built tags, the pulled floating tag and the
+// digest-pinned images bulwark pulled. It is registered before the services,
+// so it runs after their containers are gone.
+func removeRegistryImages(t *testing.T, hostPort string) {
+	t.Helper()
+	t.Cleanup(func() {
+		out, err := exec.Command("docker", "images", "--no-trunc", "--filter", "reference="+hostPort+"/bulwark-drill/*", "--format", "{{.ID}}").Output()
+		if err != nil {
+			return
+		}
+		for _, id := range strings.Fields(string(out)) {
+			_, _ = exec.Command("docker", "rmi", "-f", id).CombinedOutput()
+		}
+	})
 }
 
 type drillResult struct {
@@ -378,16 +415,19 @@ func TestDrill_RollbackThroughRealCLI(t *testing.T) {
 	}
 
 	hostPort, caFile, regClient := selfSignedRegistry(t)
+	removeRegistryImages(t, hostPort)
 	goodRef := publish(t, regClient, hostPort, "bulwark-drill/good", drillGoodV1, drillGoodV2)
 	badRef := publish(t, regClient, hostPort, "bulwark-drill/bad", drillBadV1, drillBadV2)
-	const good, bad = "drill-good", "drill-bad"
+	good, bad := uniqueName(t, "drill-good"), uniqueName(t, "drill-bad")
 	goodID := runService(t, good, goodRef)
 	badID := runService(t, bad, badRef)
 	waitHealthy(t, goodID)
 	waitHealthy(t, badID)
 	if got := dockerCLI(t, "exec", badID, "cat", "/data/marker"); got != "precious" {
-		t.Fatalf("drill-bad marker = %q before the update", got)
+		t.Fatalf("bad service marker = %q before the update", got)
 	}
+	badFullID := dockerCLI(t, "inspect", "-f", "{{.Id}}", badID)
+	badImageID := dockerCLI(t, "inspect", "-f", "{{.Image}}", badID)
 
 	// The publisher moves the floating tag to the new patch release.
 	retagManifest(t, regClient, hostPort, "bulwark-drill/good", "1.0.1", "1")
@@ -472,7 +512,9 @@ notifications:
 	writeTrivyReport(t, reportDir, strings.TrimSuffix(goodRef, ":1"), digests[good])
 	writeTrivyReport(t, reportDir, strings.TrimSuffix(badRef, ":1"), digests[bad])
 
-	// 3. The human approval, by digest where the CLI takes one.
+	// 3. The human approval. Approval is by container name today, so it does
+	// not pin what was reviewed; it becomes digest-bound once `queue approve`
+	// has --digest, which this passes when the binary offers it.
 	approveHelp, _ := exec.Command(bin, "queue", "approve", "--help").CombinedOutput()
 	for _, name := range []string{good, bad} {
 		args := []string{"queue", "approve", "--data-dir", dataDir, "--by", "drill"}
@@ -488,18 +530,29 @@ notifications:
 
 	// drill-good is applied: 1.0.1 runs, audited as apply.success.
 	if got := dockerCLI(t, "inspect", "-f", "{{index .Config.Labels \"org.opencontainers.image.version\"}}", good); got != "1.0.1" {
-		t.Errorf("drill-good runs version %q, want 1.0.1", got)
+		t.Errorf("good service runs version %q, want 1.0.1", got)
 	}
-	// drill-bad is rolled back: the old container runs again on 1.0.0.
+	// The bad service is rolled back: rollback renames the original container
+	// back and restarts it, so it is the same container (same ID) on the same
+	// image (same image ID), running, and healthy once its check passes again.
 	if got := dockerCLI(t, "inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"org.opencontainers.image.version\"}}", bad); got != "true 1.0.0" {
-		t.Errorf("drill-bad state/version = %q, want a running 1.0.0", got)
+		t.Errorf("bad service state/version = %q, want a running 1.0.0", got)
 	}
+	if got := dockerCLI(t, "inspect", "-f", "{{.Id}}", bad); got != badFullID {
+		t.Errorf("bad service container ID = %s after rollback, want the original %s", got, badFullID)
+	}
+	if got := dockerCLI(t, "inspect", "-f", "{{.Image}}", bad); got != badImageID {
+		t.Errorf("bad service image ID = %s after rollback, want the original %s", got, badImageID)
+	}
+	waitHealthy(t, bad)
+	// The anonymous volume came back with the container, contents intact.
+	// This is the volume re-attach, not a data restore (see the header).
 	if got := dockerCLI(t, "exec", bad, "cat", "/data/marker"); got != "precious" {
-		t.Errorf("drill-bad marker after rollback = %q, want precious", got)
+		t.Errorf("bad service volume marker after rollback = %q, want precious (anonymous volume not re-attached?)", got)
 	}
 	names := dockerCLI(t, "ps", "-a", "--format", "{{.Names}}")
 	for _, n := range strings.Fields(names) {
-		if strings.Contains(n, "bulwark-old") || (strings.HasPrefix(n, "drill-") && n != good && n != bad) {
+		if strings.Contains(n, "bulwark-old") {
 			t.Errorf("leftover container %q after the cycle", n)
 		}
 	}
@@ -514,7 +567,7 @@ notifications:
 		t.Errorf("no apply.rolled_back for %s in %+v", bad, audit)
 	}
 	if auditFor(audit, bad, "apply.success") != nil || auditFor(audit, bad, "apply.failed") != nil {
-		t.Errorf("drill-bad has success or failed audit entries: %+v", audit)
+		t.Errorf("bad service has success or failed audit entries: %+v", audit)
 	}
 
 	// The webhook saw the outcome of both, over the real notifier.
@@ -525,26 +578,65 @@ notifications:
 		t.Errorf("webhook never got an auto-updated event for %s; got %+v", good, sink.events)
 	}
 
-	// The soak ledger reads the same audit log.
+	// The soak ledger reads the same audit log. Docker is reachable here, so
+	// it also checks the rollback against the engine: the bad service must be
+	// running and not on the digest the audit says it was rolled back from.
 	script := filepath.Join(root, "scripts", "soak-ledger.sh")
 	out, code := runLedger(t, script, "--data-dir", dataDir)
 	if code != 0 || !strings.Contains(out, "\nVERDICT: rollback exercised, good\n") {
 		t.Errorf("ledger on the drill: exit %d\n%s", code, out)
 	}
+	if !strings.Contains(out, bad+": ") || !strings.Contains(out, "[verified]") || strings.Contains(out, "unverified") {
+		t.Errorf("ledger did not verify the rollback against the engine:\n%s", out)
+	}
 
-	// A doctored copy with a failed rollback must fail the soak.
-	doctored := t.TempDir()
 	orig, err := os.ReadFile(filepath.Join(dataDir, "audit.jsonl")) //nolint:gosec // test-owned path
 	if err != nil {
 		t.Fatal(err)
 	}
-	extra := `{"time":"2026-01-01T00:00:00Z","action":"apply.failed","container":"drill-bad","detail":"health check failed; rollback failed: old container drill-bad may be down"}` + "\n"
-	if err := os.WriteFile(filepath.Join(doctored, "audit.jsonl"), append(orig, extra...), 0o600); err != nil {
-		t.Fatal(err)
+	doctor := func(content []byte) string {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "audit.jsonl"), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
 	}
-	out, code = runLedger(t, script, "--data-dir", doctored)
+
+	// A doctored copy with a failed rollback must fail the soak.
+	extra := `{"time":"2026-01-01T00:00:00Z","action":"apply.failed","container":"` + bad + `","detail":"health check failed; rollback failed: old container ` + bad + ` may be down"}` + "\n"
+	out, code = runLedger(t, script, "--data-dir", doctor(append(append([]byte{}, orig...), extra...)))
 	if code != 2 || !strings.Contains(out, "\nVERDICT: FAIL - bad rollback\n") {
 		t.Errorf("ledger on a doctored log: exit %d, want 2 and the FAIL verdict\n%s", code, out)
+	}
+
+	// A rollback the audit claims but the engine contradicts must fail too:
+	// claim the bad service was rolled back FROM the digest it is running.
+	runDigests := dockerCLI(t, "image", "inspect", "-f", "{{range .RepoDigests}}{{.}} {{end}}", badImageID)
+	runDigest := ""
+	if i := strings.Index(runDigests, "@"); i >= 0 {
+		runDigest = strings.Fields(runDigests[i+1:])[0]
+	}
+	if runDigest == "" {
+		t.Fatalf("image %s has no repo digest: %q", badImageID, runDigests)
+	}
+	var lied []byte
+	for _, line := range strings.Split(strings.TrimSpace(string(orig)), "\n") {
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev["action"] == "apply.rolled_back" {
+			ev["digest"] = runDigest
+		}
+		enc, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lied = append(append(lied, enc...), '\n')
+	}
+	out, code = runLedger(t, script, "--data-dir", doctor(lied))
+	if code != 2 || !strings.Contains(out, "runs the audited target digest") {
+		t.Errorf("ledger on a rollback the engine contradicts: exit %d, want 2 and the digest reason\n%s", code, out)
 	}
 }
 

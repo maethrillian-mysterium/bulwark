@@ -21,7 +21,17 @@ import (
 // the container must run v2's config while keeping what the user set, and
 // the file written to the anonymous VOLUME under v1 must still be there.
 
-const recreateV1 = `FROM busybox:1.36
+// Base images the integration lane pulls, pinned by multi-arch index digest
+// so a moved tag cannot change what the lane tests, and fetched through
+// Google's Docker Hub mirror to stay clear of Docker Hub's anonymous pull
+// limit. The digests are the Docker Hub index digests of busybox:1.36 and
+// registry:2 as of 2026-12-12; bump them deliberately.
+const (
+	busyboxImage  = "mirror.gcr.io/library/busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+	registryImage = "mirror.gcr.io/library/registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373"
+)
+
+const recreateV1 = "FROM " + busyboxImage + `
 ENV APP_VERSION=1
 LABEL version=1.0.0
 VOLUME /data
@@ -30,7 +40,7 @@ HEALTHCHECK --interval=1s --retries=3 CMD true
 CMD ["sh","-c","echo started v$APP_VERSION; [ -f /data/marker ] || echo written-by-v1 > /data/marker; exec sleep 3600"]
 `
 
-const recreateV2 = `FROM busybox:1.36
+const recreateV2 = "FROM " + busyboxImage + `
 ENV APP_VERSION=2
 LABEL version=2.0.0
 VOLUME /data
@@ -61,12 +71,12 @@ func buildImage(t *testing.T, tag, dockerfile string) {
 	t.Cleanup(func() { _, _ = exec.Command("docker", "rmi", "-f", tag).CombinedOutput() })
 }
 
-// localRegistry starts registry:2 on a loopback port (the engine trusts
+// localRegistry starts the pinned registry image on a loopback port (the engine trusts
 // 127.0.0.0/8 registries over plain HTTP) and returns its host:port. The
 // updater always pulls, so the target image must come from a registry.
 func localRegistry(t *testing.T) string {
 	t.Helper()
-	id := dockerCLI(t, "run", "-d", "-p", "127.0.0.1::5000", "registry:2")
+	id := dockerCLI(t, "run", "-d", "-p", "127.0.0.1::5000", registryImage)
 	t.Cleanup(func() { _, _ = exec.Command("docker", "rm", "-f", "-v", id).CombinedOutput() })
 	hostPort := dockerCLI(t, "port", id, "5000/tcp")
 	hostPort = strings.SplitN(hostPort, "\n", 2)[0]
@@ -335,7 +345,7 @@ func TestRecreate_SourcelessDeclaredVolume(t *testing.T) {
 // runs the image's entrypoint with the user's command and exits.
 func TestRecreate_ClearedEntrypointStaysCleared(t *testing.T) {
 	const name = "bulwark-it-recreate-entrypoint"
-	const dockerfile = "FROM busybox:1.36\nENTRYPOINT [\"false\"]\nLABEL rev=%s\n"
+	const dockerfile = "FROM " + busyboxImage + "\nENTRYPOINT [\"false\"]\nLABEL rev=%s\n"
 	reg := localRegistry(t)
 	v1 := reg + "/bulwark-it/recreate-entrypoint:v1"
 	v2 := reg + "/bulwark-it/recreate-entrypoint:v2"
