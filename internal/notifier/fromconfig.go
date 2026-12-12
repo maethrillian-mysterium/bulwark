@@ -92,6 +92,15 @@ func FromConfig(c *config.Config) ([]Notifier, error) {
 		}
 		out = append(out, n)
 	}
+	// Shoutrrr URL channels. Startup fails on a bad URL via ValidateShoutrrr
+	// (called by the commands); here a bad URL just degrades like the rest.
+	shout, serr := buildShoutrrr(c.Notifications.Shoutrrr)
+	for _, ch := range shout {
+		out = append(out, ch)
+	}
+	if serr != nil {
+		errs = append(errs, serr)
+	}
 
 	if len(errs) > 0 {
 		return out, errors.Join(errs...)

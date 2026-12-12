@@ -39,6 +39,7 @@ import (
 
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/internal/releasenotes"
 	"github.com/ranklancer/bulwark/pkg/types"
@@ -163,6 +164,9 @@ func cmdValidateConfig(args []string, stdout, stderr io.Writer) error {
 	}
 	cfg, err := config.Load(*path)
 	if err != nil {
+		return err
+	}
+	if err := notifier.ValidateShoutrrr(cfg); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "config %s: ok\n", *path)

@@ -146,7 +146,7 @@ After a scan that found at least one REVIEW update:
 
 ```sh
 ./bulwark queue list --data-dir ./data
-./bulwark queue approve <container-name> --note "tested in dev" --data-dir ./data
+./bulwark queue approve <container-name> --digest <DIGEST from queue list> --note "tested in dev" --data-dir ./data
 ./bulwark queue list --data-dir ./data    # decision now appears
 ./bulwark queue forget <container-name> --data-dir ./data  # re-opens
 ```
@@ -362,7 +362,7 @@ append-only audit log.
 
 ```sh
 # Make a decision, then list audit events.
-bulwark queue approve sonarr --note "tested" --data-dir ./data
+bulwark queue approve sonarr --digest <DIGEST from queue list> --note "tested" --data-dir ./data
 bulwark audit --data-dir ./data --limit 20
 
 # The same data is visible at /audit in the dashboard.

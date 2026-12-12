@@ -70,7 +70,7 @@ type disposition struct {
 
 var dispositions = []disposition{
 	{"docker.host", "cmd/bulwark/run.go", "Docker.Host"},
-	{"docker.tls", "", ""},
+	{"docker.tls", "cmd/bulwark/dockerconn.go", "Docker.TLS"},
 	{"schedule.check", "cmd/bulwark/run.go", "Schedule.Check"},
 	{"schedule.scan_interval", "cmd/bulwark/run.go", "Schedule.ScanInterval"},
 	{"schedule.maintenance_windows", "cmd/bulwark/auth.go", "MaintenanceWindows"},
@@ -89,14 +89,16 @@ var dispositions = []disposition{
 	{"notifications.ntfy", "internal/notifier/fromconfig.go", "Notifications.Ntfy"},
 	{"notifications.generic", "internal/notifier/fromconfig.go", "Notifications.Generic"},
 	{"notifications.digest", "cmd/bulwark/run.go", "Notifications.Digest"},
-	{"notifications.shoutrrr", "", ""},
+	{"notifications.shoutrrr", "internal/notifier/shoutrrr.go", "Notifications.Shoutrrr"},
 	{"overrides.stacks.*.risk_override", "internal/scanner/scanner.go", "Overrides.Stacks"},
 	{"overrides.stacks.*", "", ""},
 	{"overrides.containers.*.risk_override", "internal/scanner/scanner.go", "Overrides.ForContainer"},
 	{"overrides.containers.*.pre_update_hook", "cmd/bulwark/apply.go", "r.Override.PreUpdateHook"},
 	{"overrides.containers.*.post_update_hook", "cmd/bulwark/apply.go", "r.Override.PostUpdateHook"},
 	{"overrides.containers.*.rollback_hook", "cmd/bulwark/apply.go", "r.Override.RollbackHook"},
+	{"overrides.containers.*.cooldown", "internal/scanner/cooldown.go", "Override.CooldownSet"},
 	{"overrides.containers.*", "", ""},
+	{"cooldown.min_age", "internal/scanner/cooldown.go", "Cooldown.MinAge"},
 	{"exclude", "internal/scanner/scanner.go", "Exclude."},
 	{"label_mode", "internal/scanner/scanner.go", "OptIn"},
 	{"api.enabled", "cmd/bulwark/run.go", "API.Enabled"},
@@ -256,7 +258,7 @@ func TestNotImplementedKeysFailStartup(t *testing.T) {
 // A not-implemented key left at its zero value is fine (the example config
 // ships them commented out, but an explicit empty must not brick startup).
 func TestNotImplementedZeroValueAccepted(t *testing.T) {
-	p := writeTemp(t, "docker:\n  tls:\n    enabled: false\nnotifications:\n  shoutrrr:\n    urls: []\noverrides:\n  containers:\n    x: {}\n")
+	p := writeTemp(t, "docker:\n  tls:\n    enabled: false\nsecurity:\n  cve_source:\n    trivy:\n      server_url: \"\"\noverrides:\n  containers:\n    x: {}\n")
 	if _, err := Load(p); err != nil {
 		t.Fatalf("zero-valued not-implemented keys must be accepted: %v", err)
 	}
