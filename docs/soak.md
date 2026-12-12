@@ -51,8 +51,15 @@ every item holds; that moment starts the clock.
    (see `docs/release/`).
 4. **ZFS snapshots.** The service needs a working snapshot backend because
    `--apply` refuses to start without one.
-   - Pass `/dev/zfs` into the container, and bind-mount the host `zfs` and
-     `zpool` binaries read-only (see Step 12 of [DEPLOY.md](DEPLOY.md)).
+   - Pass `/dev/zfs` into the container (see Step 12 of
+     [DEPLOY.md](DEPLOY.md)). Do **not** bind-mount the host's `zfs` and
+     `zpool` binaries: they are linked against the host's glibc and the image
+     is Alpine, so they will not run there. The image ships its own `zfs`
+     userland. Check that it is compatible with the host's kernel module:
+     compare `docker exec bulwark zfs version` with `zfs version` on the host
+     (the userland and kernel module versions, in particular the same
+     major.minor). If they are not compatible, stop and report it; do not
+     work around it with host binaries.
    - Delegate to the uid bulwark runs as, on each dataset it snapshots:
      `zfs allow -u <uid-or-user> snapshot,rollback,destroy,mount <pool>/<dataset>`.
      These are the subcommands bulwark runs: `zfs snapshot`, `zfs rollback`,
@@ -89,18 +96,15 @@ every item holds; that moment starts the clock.
    - an alert route that does not depend on bulwark's own channels (not the
      ntfy topic or mailbox bulwark uses), or one outage silences both.
 
-   The ping itself lands with U17 (PR 98); the `notifications.deadman` block
-   in the config below is commented out until it is in your release
-   candidate. Until then, run an interim host job (a plain cron entry, or a
-   TrueNAS Cron Job every 30 minutes) that pings the monitor only while the
-   newest file in `<data-dir>/history` is younger than the scan interval plus
-   grace. A hung or dead bulwark stops writing history, so the pings stop:
+   bulwark pings the monitor itself (`notifications.deadman` in the config
+   below, from U17): `url` after every healthy cycle and, when set,
+   `fail_url` after an unhealthy one (including a rollback that failed or a
+   scan that could not be recorded). The URLs carry the check id, so it is a
+   secret: keep it in the environment (`BULWARK_DEADMAN_CHECK_ID` in the
+   config below). After the first cycle, confirm in the monitor
+   that a ping arrived, and that the check goes red when you stop the
+   container for longer than period plus grace.
 
-   ```sh
-   newest="$(find /mnt/tank/apps/bulwark/data/history -type f -printf '%T@\n' | sort -n | tail -1)"
-   [ -n "$newest" ] && [ $(( $(date +%s) - ${newest%.*} )) -lt $(( 6 * 3600 + 3600 )) ] \
-     && curl -fsS -m 10 --retry 3 "$BULWARK_DEADMAN_URL" >/dev/null
-   ```
 10. **Start the clock.** Re-enable the compose profile, note the UTC time, and
     write it down as `SOAK_START`. Run the ledger once (below) to get entry
     zero.
@@ -160,15 +164,18 @@ notifications:
     from: "bulwark@example.com"
     to: ["you@example.com"]
     tls: true
-  # Dead-man ping, from U17 (PR 98): uncomment once U17 is in your release
-  # candidate (strict validation rejects the key before then). Key names are
-  # as planned; check configs/bulwark.example.yaml once it merges. The URLs
-  # carry the check id, so they are secrets: keep them in the environment.
-  # deadman:
-  #   url: "${BULWARK_DEADMAN_URL}"
-  #   fail_url: "${BULWARK_DEADMAN_FAIL_URL}"
-  # The shoutrrr URL form (notifications.shoutrrr) arrives with U12. Once it
-  # is merged you can use it for a second or third channel instead of smtp.
+  # Dead-man ping (substitute your monitor's URL form). The check id makes
+  # the URLs secrets: keep it in the environment, not in this file.
+  deadman:
+    url: "https://hc-ping.example.com/${BULWARK_DEADMAN_CHECK_ID}"
+    fail_url: "https://hc-ping.example.com/${BULWARK_DEADMAN_CHECK_ID}/fail"
+  # Instead of (or in addition to) smtp, a second or third channel can use
+  # the shoutrrr URL form (notifications.shoutrrr), for example:
+  # shoutrrr:
+  #   enabled: true
+  #   min_level: safe
+  #   urls:
+  #     - "${BULWARK_SHOUTRRR_URL}"
 
 logging:
   level: info
@@ -180,6 +187,8 @@ Two channels is the minimum, and they should reach you by different paths
 so that you also see every applied update.
 
 Secrets come from `${VAR}` or `VAR_FILE`, never inline ([secrets.md](secrets.md)).
+For a shoutrrr URL, keep the whole URL in the environment: it embeds the
+token.
 
 ## Applying updates during the soak
 
@@ -192,11 +201,10 @@ routine:
    waiting and the target digest of each.
 2. Make sure a trivy report for that digest is in the report dir
    (`trivy image --format json -o <report_dir>/<name>.json <image>@<digest>`).
-3. Approve it: `docker exec bulwark bulwark queue approve --data-dir /data <container>`
-   (flags go before the container name). Approval is by container name
-   today, so it does not pin what you reviewed. Once the release candidate's
-   `queue approve` accepts `--digest`, pass the digest from step 1 so the
-   approval is bound to exactly what you reviewed.
+3. Approve it, bound to the digest you reviewed:
+   `docker exec bulwark bulwark queue approve --data-dir /data --digest sha256:<reviewed digest> <container>`
+   (flags go before the container name). The digest is the target digest
+   from step 1; an approval for a different digest does not apply.
 4. The next cycle applies it. The notification and the audit log say what
    happened.
 
@@ -275,7 +283,13 @@ Then:
 
 ### Running and checking it
 
-Let the next cycle run (or `docker exec bulwark bulwark scan --apply --config /config/bulwark.yaml --data-dir /data` for a one-shot).
+Let the next cycle run, or trigger a scan through the running daemon (see
+Step 16 of [DEPLOY.md](DEPLOY.md)):
+`curl -X POST -H "Authorization: Bearer ${BULWARK_API_TOKEN}" https://<bulwark host>/api/v1/scans`
+(202 Accepted; this needs the API enabled with a bearer token as in
+DEPLOY.md, otherwise wait for the next cycle). Do not run a second `bulwark scan --apply` in the container
+while the daemon runs: there is no cross-process apply lock yet, so two
+applies could act on the same container.
 A good rollback means all of these:
 
 1. `docker ps -a` shows `drill-app` running, and no `drill-app-bulwark-old`
@@ -283,11 +297,14 @@ A good rollback means all of these:
 2. It runs the old image:
    `docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' drill-app` prints `1.0.0`.
 3. The data is restored: `cat /mnt/tank/drill/marker` prints `original`, not
-   `overwritten-by-bad-update`.
+   `overwritten-by-bad-update`. Record this result (the command, its output
+   and the time) next to the ledger entry: the ledger cannot see it.
 4. The audit log has `apply.rolled_back` for `drill-app` and no `apply.failed`
    containing `rollback failed`.
 5. You received the rolled-back alert on **both** channels.
-6. `scripts/soak-ledger.sh` (below) prints `VERDICT: rollback exercised, good`.
+6. `scripts/soak-ledger.sh` (below) prints `VERDICT: rollback exercised, good`
+   and the drill's line says `[verified]`. If the daemon logged the snapshot
+   restore, the line also says `[data restore: logged]`.
 
 Any step failing means the rollback was bad. That fails the soak: fix it, and
 the clock restarts.
@@ -314,13 +331,20 @@ scripts/soak-ledger.sh --data-dir /mnt/tank/apps/bulwark/data \
   --ledger /mnt/tank/apps/bulwark/soak-ledger.md
 ```
 
-Flags: `--data-dir` (required), `--container`, `--since` (RFC 3339),
+Flags: `--data-dir` (required), `--container`, `--since` (strictly RFC 3339,
+for example `2026-01-01T00:00:00Z`; anything else is a usage error),
 `--ledger FILE` (append there instead of printing), `--format md|json`,
 `--no-docker`.
 
 Each run appends one entry: uptime and restart count, cycles, updates applied,
 rollbacks with time, container and detail (good and bad listed separately),
-other failures, alerts delivered and failed per channel, and disk use. The
+other failures (this includes `stop_failed_restored`), canary rollbacks
+(informational, listed separately), alerts delivered and failed per channel,
+and disk use. Each entry states what "good" attests: **container rollback
+only**. Data restore is stated per rollback line: `[data restore: logged]`
+only when the container's logs hold the updater's "filesystem snapshot
+restored" record near that time (needs `--container`), otherwise
+`[data restore: not evidenced]`. The
 last line of an entry, and the only thing printed to the terminal with
 `--ledger`, is exactly one of:
 
@@ -334,16 +358,28 @@ They are listed strongest first. The ledger fails closed: it never reports
 that are not one JSON object per line (a torn write, pretty-printed JSON); an
 event whose time cannot be parsed (counted as inside the window); an
 `audit.cleared` tombstone in the window (the audit log was truncated on
-purpose, so earlier evidence is gone); a missing `audit.jsonl`; or, with
-docker reachable, a leftover `*-bulwark-old` container (an update or rollback
-did not finish). Look at the "Evidence gaps" lines in the entry, fix the
+purpose, so earlier evidence is gone); a missing `audit.jsonl`; rotated
+`audit.jsonl.*` files next to it (they are not read, so evidence may be in
+them); with `--container`, a mismatch between bulwark's own log records
+("apply: rolled back", "apply: failed") and the audit log counts in the
+window, or logs that cannot be read; or, with docker reachable, a leftover
+`*-bulwark-old` container anywhere on the engine (an update or rollback did
+not finish; the names are listed). Look at the "Evidence gaps" lines in the entry, fix the
 cause, and run it again. A bad rollback still outranks `INCOMPLETE`. An
 unexpected script error exits 1, never 2 or 3.
 
 "Good" starts as bulwark's own claim. With docker reachable the ledger checks
-each good rollback against the engine: the container must be running and its
-image must not be the audited target digest, and each rollback line says
-`[verified]`. If that check fails the rollback counts as bad. Without docker
+each good rollback against the engine: the container must be running, not
+restarting (crash-looping), not `unhealthy`, and its image must not be the
+audited target digest, and each rollback line says `[verified]`. If that
+check fails the rollback counts as bad; a health check still `starting`
+leaves it unverified. If the same container was updated again later
+(`apply.success`, `apply.rolled_back` or `apply.failed` anywhere later in
+the log, for example the same digest re-applied after you re-approved it),
+the rollback is marked `superseded by later update at <time>` and counts as
+good but unverified, since the engine now shows the later state. With
+`--container`, a `ROLLBACK FAILED` record in bulwark's logs that has no
+matching bad audit event also fails the ledger. Without docker
 (for example in cron without access to the socket) the rollback stays good,
 is marked `[unverified (...)]`, and the verdict line says so; verify by hand
 with the drill steps above. `--no-docker` skips docker on purpose. The check
@@ -364,6 +400,8 @@ Notes on the numbers:
   batches per channel, not individual alerts: one batch can carry several
   events.
 - A dry run is never counted as an applied update.
+- The ledger reads `audit.jsonl` only. If the audit log rotates (it should
+  not during a soak), the ledger says so as INCOMPLETE.
 
 ### Daily run
 
@@ -405,8 +443,11 @@ The soak **passes** when all of these hold:
    explained).
 2. Real updates were applied (`apply.success` entries for your actual
    services, not only the drill).
-3. At least one rollback was exercised and came out good, the drill or a
-   natural one.
+3. At least one rollback was exercised and came out good: a `[verified]`
+   ledger entry for the drill (or a natural one), **plus** a recorded result
+   of the drill's marker check (step 3 above: `original`, not
+   `overwritten-by-bad-update`). The ledger attests container rollback only;
+   the marker check is the evidence for data restore.
 4. No bad rollback at any point (the latest ledger verdict is not FAIL, and no
    earlier entry in the current clock period is either).
 5. Alerts reached you on both channels for the applied updates and for the
@@ -421,6 +462,19 @@ The ledger file (`soak-ledger.md`) for the whole period, plus the audit log
 is guaranteed free of secrets. The audit `detail` field is raw error text from
 the engine, registries and notifiers, which can quote URLs and headers. The
 ledger scrubs what it prints (URL userinfo and query strings, bearer tokens,
-and `token=`, `password=`, `secret=` and `key=` values), but that is a
-best-effort filter, and `audit.jsonl` is not scrubbed at all. Skim both before
+`Authorization` headers, and token, password, secret and key values in
+`=`, `:` and JSON `"password":"..."` forms; control characters become
+spaces), but that is a best-effort filter, and `audit.jsonl` is not scrubbed at all. Skim both before
 sharing.
+
+## Known limits
+
+- **Data restore is not audited.** The audit log records that a rollback
+  happened, not whether the filesystem snapshot was restored or which one.
+  The ledger can only quote the updater's own log line ("filesystem snapshot
+  restored"), and only with `--container`. Until the updater audits the
+  snapshot id and the restore result, the drill's marker check (pass
+  criterion 3) is the evidence for data restore. This is a follow-up for the
+  updater.
+- The engine check looks at the container as it is when the ledger runs, not
+  at the moment of the rollback.
