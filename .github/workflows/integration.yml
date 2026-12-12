@@ -2,10 +2,10 @@ name: integration
 
 # Acceptance/integration lane: real Docker Engines, real updates, real rollback.
 # Runs post-merge on main, nightly, on demand via workflow_dispatch, and on
-# pull requests that touch only this lane's own files (the paths filter
-# below). Every other PR skips it, which protects the fast PR gate (<~10 min
-# target): the lane boots registries and containers and is slower, and
-# occasionally flakier, than the unit/fuzz lanes. Mirrors expanded.yml's
+# pull requests that touch the lane's own files or the code it exercises (the
+# paths filter below). Every other PR skips it, which protects the fast PR
+# gate (<~10 min target): the lane boots registries and containers and is
+# slower, and occasionally flakier, than the unit/fuzz lanes. Mirrors expanded.yml's
 # trigger shape (push-to-main + cron) rather than ci.yml's.
 #
 # The matrix installs pinned Docker Engine static releases (sha256 verified)
@@ -15,6 +15,10 @@ name: integration
 #   29.10.2  newer than bulwark's cap: proves negotiation down
 # Each leg runs `make integration` (which includes the CLI-level rollback
 # drill) and then the soak-ledger check on the drill's data dir.
+#
+# Scope: the drill proves container rollback (the old container and image are
+# back, healthy, the anonymous volume re-attached). It does not prove data
+# restore from a snapshot; only the soak drill on ZFS does (docs/soak.md).
 on:
   push:
     branches: [main]
@@ -23,12 +27,26 @@ on:
       - ".github/workflows/integration.yml"
       - "test/integration/**"
       - "scripts/soak-ledger.sh"
+      - "internal/updater/**"
+      - "internal/docker/**"
+      - "internal/notifier/**"
+      - "internal/store/**"
+      - "cmd/bulwark/**"
+      - "go.mod"
+      - "go.sum"
+      - "Makefile"
   schedule:
     - cron: "17 6 * * *"  # nightly; offset from expanded.yml's weekly "25 5 * * 1"
   workflow_dispatch: {}
 
 permissions:
   contents: read
+
+# A newer push to the same pull request supersedes the running lane; runs on
+# main, the nightly schedule and manual dispatches are never cancelled.
+concurrency:
+  group: integration-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   integration:
@@ -128,6 +146,8 @@ jobs:
           out="$(bash scripts/soak-ledger.sh --data-dir "${data_dir}" --ledger "${GITHUB_WORKSPACE}/.drill-out/ledger.md")"
           echo "${out}"
           echo "${out}" | grep -Fx 'VERDICT: rollback exercised, good'
+          # Docker is reachable, so the rollback must be verified, not just claimed.
+          grep -F '[verified]' "${GITHUB_WORKSPACE}/.drill-out/ledger.md"
           cat "${GITHUB_WORKSPACE}/.drill-out/ledger.md" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Collect diagnostics
@@ -139,12 +159,17 @@ jobs:
             data_dir="$(cat "${BULWARK_DRILL_OUT}")"
             cp "${data_dir}/audit.jsonl" .drill-out/audit.jsonl || true
           fi
+          # Only these files are uploaded; the drill data dir (config.key and
+          # all) is not.
 
       - name: Upload engine log and drill ledger
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: integration-engine-${{ matrix.engine }}
-          path: .drill-out/
+          path: |
+            .drill-out/dockerd.log
+            .drill-out/audit.jsonl
+            .drill-out/ledger.md
           if-no-files-found: ignore
           retention-days: 14

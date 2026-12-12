@@ -115,10 +115,11 @@ fuzz:
 	go test -run '^$$' -fuzz='^FuzzComposeParse$$' -fuzztime=$(FUZZTIME) ./internal/capture/
 	go test -run '^$$' -fuzz='^FuzzStacksDirFromDockgeCompose$$' -fuzztime=$(FUZZTIME) ./internal/capture/
 
-# Acceptance/integration lane (testcontainers-go; opt-in build tag).
-# Deliberately SEPARATE from `gate`/`gate-full` -- it is not part of the
-# blocking PR path (see .github/workflows/integration.yml, which never
-# triggers on pull_request). Requires Docker. Run locally with:
+# Acceptance/integration lane (real Docker Engine; opt-in build tag).
+# Deliberately SEPARATE from `gate`/`gate-full`: it is not part of the
+# blocking PR path. .github/workflows/integration.yml runs it on main,
+# nightly, manually, and on pull requests that touch the lane or the code it
+# exercises. Requires Docker. Run locally with:
 #   make integration
 integration:
 	go test -tags=integration -race -count=1 ./test/integration/...
