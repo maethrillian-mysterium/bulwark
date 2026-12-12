@@ -73,8 +73,9 @@ after v1 in section 6 (U11 to U13, U16, U17), plus the read-only MCP surface
      and in the release candidate before bulwark applies anything there.
    - The host's Docker socket lockdown is in place: bulwark reaches the engine
      only through a socket proxy that resolves from its network, its
-     `docker.host` points at that proxy, and the raw `docker.sock` mount is
-     removed.
+     `docker.host` points at that proxy, the proxy allows the `VERSION`
+     endpoint (U08 negotiates the API version like the Docker CLI), and the
+     raw `docker.sock` mount is removed.
    - A soak-host config is committed to the maintainer's deployment (not this
      repo) with snapshots on and a working backend, at least two notification
      channels that reach the maintainer, verify on with the signature axis in
