@@ -87,6 +87,10 @@ after v1 in section 6 (U11 to U13, U16, U17), plus the read-only MCP surface
    - When bulwark runs in a container, snapshot auto-pick works only if the
      host's `/mnt` is bind-mounted into bulwark at the same path with `rslave`
      propagation (U10h). U19 documents this in the deployment guide.
+   - The soak config records every trust label it relies on through the
+     operator channel (U10l), including `bulwark.enable=false` on bulwark's
+     own container; an unrecorded trust label is ignored and the container
+     stays held.
    - `--apply` refuses to start without a blocking vulnerability scan (U10e):
      the soak config sets `verify.vuln.block_threshold` and
      `security.cve_source`.
@@ -242,6 +246,9 @@ Critical path: U10a, U10b, U07, U09 (with U03, U10c, U05 feeding it), U11, U19 a
    new-tag discovery; DIUN covers it in v1). Their specs stay below for later.
 
 ## 7. After v1
+
+- Label records (from U10l): edit them in the dashboard, bind each record to
+  its compose project, and list stale records.
 
 | ID | Unit | Owns | Depends on | Tier | Acceptance test |
 |---|---|---|---|---|---|
