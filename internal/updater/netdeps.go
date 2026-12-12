@@ -77,7 +77,7 @@ var netnsMountRe = regexp.MustCompile(`/containers/([0-9a-f]{64})/(?:hostname|ho
 // namespace this process runs in, from procRoot/self/mountinfo; "" when not
 // in a container or unreadable (no refusal then).
 func readNetnsOwner(procRoot string) string {
-	b, err := os.ReadFile(filepath.Join(procRoot, "self", "mountinfo"))
+	b, err := os.ReadFile(filepath.Join(procRoot, "self", "mountinfo")) // #nosec G304 -- procRoot is "/proc" in production; only tests set another root
 	if err != nil {
 		return ""
 	}
