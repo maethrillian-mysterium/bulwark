@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,7 +23,9 @@ const (
 	imageCleanupFile = "image-cleanup.json"
 	imageCleanupLock = "image-cleanup.lock"
 	// imageCleanupVersion is the on-disk schema version.
-	imageCleanupVersion = 1
+	// Version 2 added Seq, NextSeq and Pinned; the feature was unreleased
+	// when it was bumped, so version 1 files are not migrated.
+	imageCleanupVersion = 2
 	// maxSupersededPerContainer caps the records kept per container. The
 	// oldest beyond it are forgotten WITHOUT removing their images:
 	// keeping an image is always safe.
@@ -34,12 +37,22 @@ const (
 var imageCleanupBudget = 5 * time.Minute
 
 // SupersededImage records the image an update replaced. The newest record of
-// a container is its rollback image and is never removed; an older one is
-// removed once nothing needs it.
+// a container (highest Seq) is its rollback image and is never removed; an
+// older one is removed once nothing needs it.
 type SupersededImage struct {
-	Container    string    `json:"container"`
-	ImageID      string    `json:"image_id"`
+	Container string `json:"container"`
+	ImageID   string `json:"image_id"`
+	// Seq orders a container's records. The store assigns it inside its
+	// lock (highest existing + 1); the wall clock is never trusted for
+	// order, so a clock that steps back cannot demote the rollback image.
+	Seq uint64 `json:"seq"`
+	// SupersededAt is for display only.
 	SupersededAt time.Time `json:"superseded_at"`
+	// Pinned marks an image kept for good: the snapshot of a failed
+	// rollback is retained forever, so the image it needs is never
+	// removed, never a candidate, never trimmed and never "the newest".
+	// Removing a pinned record is a manual edit of the file.
+	Pinned bool `json:"pinned,omitempty"`
 	// SnapshotID, Backend and Identity name the retained pre-update snapshot
 	// of the same update (copied from its retention record), when one was
 	// kept. While that retention record exists the image stays: restoring
@@ -78,19 +91,56 @@ func NewImageCleanupStore(dataDir string) *ImageCleanupStore {
 }
 
 type imageCleanupDoc struct {
-	Version int               `json:"version"`
+	Version int `json:"version"`
+	// NextSeq is the next Seq to hand out; it never goes down even when the
+	// newest records are removed.
+	NextSeq uint64            `json:"next_seq"`
 	Images  []SupersededImage `json:"images"`
 }
 
-// Put appends a record.
+// normImageID lowercases an image ID and adds the sha256: prefix to a bare
+// 64-character hex digest, so IDs from different Docker endpoints compare
+// equal. Anything else is returned lowercased as is.
+func normImageID(id string) string {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if len(id) == 64 {
+		hexOnly := true
+		for _, c := range id {
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				hexOnly = false
+				break
+			}
+		}
+		if hexOnly {
+			return "sha256:" + id
+		}
+	}
+	return id
+}
+
+// Put appends a record, assigning its Seq and normalising its image ID.
 func (s *ImageCleanupStore) Put(r SupersededImage) error {
 	if r.Container == "" || r.ImageID == "" {
 		return errors.New("image cleanup: record needs a container and an image id")
 	}
-	return s.update(func(d *imageCleanupDoc) { d.Images = append(d.Images, r) })
+	r.ImageID = normImageID(r.ImageID)
+	return s.update(func(d *imageCleanupDoc) {
+		seq := d.NextSeq
+		for _, e := range d.Images {
+			if e.Seq >= seq {
+				seq = e.Seq + 1
+			}
+		}
+		if seq == 0 {
+			seq = 1
+		}
+		r.Seq = seq
+		d.NextSeq = seq + 1
+		d.Images = append(d.Images, r)
+	})
 }
 
-// List returns every record, oldest first.
+// List returns every record, oldest (lowest Seq) first.
 func (s *ImageCleanupStore) List() ([]SupersededImage, error) {
 	var out []SupersededImage
 	err := s.locked(func() error {
@@ -104,7 +154,7 @@ func (s *ImageCleanupStore) List() ([]SupersededImage, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].SupersededAt.Before(out[j].SupersededAt) })
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
 	return out, nil
 }
 
@@ -112,12 +162,12 @@ func (s *ImageCleanupStore) List() ([]SupersededImage, error) {
 func (s *ImageCleanupStore) RemoveImages(ids []string) error {
 	drop := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		drop[id] = true
+		drop[normImageID(id)] = true
 	}
 	return s.update(func(d *imageCleanupDoc) {
 		kept := d.Images[:0:0]
 		for _, r := range d.Images {
-			if !drop[r.ImageID] {
+			if r.Pinned || !drop[normImageID(r.ImageID)] {
 				kept = append(kept, r)
 			}
 		}
@@ -146,8 +196,7 @@ func (s *ImageCleanupStore) Drop(recs []SupersededImage) error {
 }
 
 func sameSuperseded(a, b SupersededImage) bool {
-	return a.Container == b.Container && a.ImageID == b.ImageID && a.SupersededAt.Equal(b.SupersededAt) &&
-		a.SnapshotID == b.SnapshotID && a.Backend == b.Backend && a.Identity == b.Identity
+	return a.Seq == b.Seq && a.Container == b.Container && a.ImageID == b.ImageID && a.Pinned == b.Pinned
 }
 
 func (s *ImageCleanupStore) update(mut func(*imageCleanupDoc)) error {
@@ -241,11 +290,13 @@ func (s *ImageCleanupStore) write(d imageCleanupDoc) error {
 	return nil
 }
 
-// recordSupersededImage is called right after a successful update: it
-// records the image the old container ran, so a later sweep can remove it
-// once it is no longer the rollback image. Not recording is the safe
-// direction (the image is simply never cleaned), so every doubt skips it:
-// no store, no old image ID, an unreadable new container, or a new container
+// recordSupersededImage is called once the update is decided (the new
+// container is healthy and its dependents are re-pointed) and BEFORE the old
+// container is removed: once the old container is gone its image can look
+// unused to a sweep in another process (`run` and `scan --apply` can share a
+// data dir), so the record must already be there. Not recording is the safe
+// direction (the image is simply never cleaned), so every doubt skips it: no
+// store, no old image ID, an unreadable new container, or a new container
 // that did not actually move off the old image. A store error is a warning
 // and never changes the outcome.
 func (u *Updater) recordSupersededImage(ctx context.Context, res *Result, container string, insp *docker.ContainerInspect, newID string, logger *slog.Logger) {
@@ -253,12 +304,15 @@ func (u *Updater) recordSupersededImage(ctx context.Context, res *Result, contai
 		return
 	}
 	cur, err := u.Docker.InspectContainer(ctx, newID)
-	if err != nil || cur == nil || cur.Image == "" || cur.Image == insp.Image {
+	if err != nil || cur == nil || cur.Image == "" || normImageID(cur.Image) == normImageID(insp.Image) {
 		logger.Info("updater: not recording the superseded image for cleanup: the new container's image could not be confirmed as different", "container", container, "err", err)
 		return
 	}
 	rec := SupersededImage{Container: container, ImageID: insp.Image, SupersededAt: u.now().UTC()}
-	if res.SnapshotRetained && u.Snapshots != nil {
+	// The snapshot is retained right after this call; when that fails the
+	// stale reference only keeps the image longer (no matching retention
+	// record), which is the safe direction.
+	if u.Snapshots != nil && u.Retention != nil && res.SnapshotID != "" {
 		rec.SnapshotID = res.SnapshotID
 		rec.Backend = u.Snapshots.Name()
 		if id, ok := u.Snapshots.(snapshot.Identifier); ok {
@@ -273,17 +327,43 @@ func (u *Updater) recordSupersededImage(ctx context.Context, res *Result, contai
 	logger.Info("updater: superseded image recorded for cleanup", "container", container, "image", insp.Image)
 }
 
+// pinFailedRollbackImage runs when ApplyWithOptions returns. A failed
+// rollback keeps its pre-update snapshot forever (it may be the only good
+// copy of the data), and restoring it needs the image the container ran, so
+// that image is recorded as pinned: never removed. Removing the record is a
+// manual edit of image-cleanup.json.
+func (u *Updater) pinFailedRollbackImage(res *Result, container string, insp *docker.ContainerInspect, logger *slog.Logger) {
+	if u.ImageCleanup == nil || insp == nil || insp.Image == "" || res.Outcome != OutcomeRollbackFailed || res.SnapshotID == "" || u.Snapshots == nil {
+		return
+	}
+	rec := SupersededImage{Container: container, ImageID: insp.Image, SupersededAt: u.now().UTC(), Pinned: true, SnapshotID: res.SnapshotID, Backend: u.Snapshots.Name()}
+	if id, ok := u.Snapshots.(snapshot.Identifier); ok {
+		rec.Identity = id.Identity()
+	}
+	if err := u.ImageCleanup.Put(rec); err != nil {
+		logger.Warn("updater: could not pin the image behind a failed-rollback snapshot", "container", container, "image", insp.Image, "err", err)
+		res.Warnings = append(res.Warnings, fmt.Sprintf("image cleanup: could not pin image %s of the failed-rollback snapshot %s: %v", insp.Image, res.SnapshotID, err))
+		return
+	}
+	logger.Info("updater: image behind the failed-rollback snapshot pinned (never cleaned up)", "container", container, "image", insp.Image, "snapshot", res.SnapshotID)
+}
+
 // CleanupSupersededImages removes the images that updates superseded and
 // that nothing needs any more. It is fail-closed: any doubt keeps an image.
 // An image is never removed while it is
 //   - used by any container (running, stopped, held, *-bulwark-old),
-//   - the newest superseded image of any container (its rollback image),
-//   - tied to a retained snapshot that still exists, or
+//   - the newest (highest Seq) superseded image of any container (its
+//     rollback image),
+//   - pinned (the snapshot of a failed rollback needs it),
+//   - tied to a retained snapshot that still exists, or named by any
+//     retention record, or
 //   - recorded for a container in skip (its update did not apply this cycle).
 //
-// Removal never forces; the daemon refuses an image still in use. An error
-// reading the records, the containers or the retention records removes
-// nothing. It returns the IDs it removed.
+// Nothing is removed in a pass where a container reports no image ID or a
+// retention record predates the Image field. Removal never forces; the
+// daemon refuses an image still in use. An error reading the containers,
+// the records or the retention records removes nothing. It returns the IDs
+// it removed.
 func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]bool) ([]string, error) {
 	if u.ImageCleanup == nil {
 		return nil, nil
@@ -292,6 +372,13 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// Containers FIRST, records second: an update records the superseded
+	// image before it removes the old container, so any image that is
+	// unused at list time is already recorded when the records are read.
+	conts, err := u.Docker.ListContainers(ctx, true)
+	if err != nil {
+		return nil, fmt.Errorf("list containers: %w", err)
+	}
 	recs, err := u.ImageCleanup.List()
 	if err != nil {
 		return nil, fmt.Errorf("list superseded images: %w", err)
@@ -299,21 +386,33 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 	if len(recs) == 0 {
 		return nil, nil
 	}
-	conts, err := u.Docker.ListContainers(ctx, true)
-	if err != nil {
-		return nil, fmt.Errorf("list containers: %w", err)
-	}
-	inUse := make(map[string]bool, len(conts))
+	protected := make(map[string]bool, len(conts))
 	for _, c := range conts {
-		if c.ImageID != "" {
-			inUse[c.ImageID] = true
+		if c.ImageID == "" {
+			logger.Info("updater: a container reports no image ID; image cleanup removes nothing this pass", "container", c.Name)
+			return nil, nil
 		}
+		protected[normImageID(c.ImageID)] = true
 	}
 	var retained []RetainedSnapshot
 	if u.Retention != nil {
 		if retained, err = u.Retention.List(); err != nil {
 			return nil, fmt.Errorf("list retained snapshots: %w", err)
 		}
+	}
+	retImages := map[string]bool{}
+	legacy := 0
+	for _, s := range retained {
+		if s.Image == "" {
+			legacy++
+			continue
+		}
+		retImages[normImageID(s.Image)] = true
+		protected[normImageID(s.Image)] = true
+	}
+	if legacy > 0 {
+		logger.Info("updater: retained snapshots from before image tracking exist; image cleanup removes nothing until they expire", "records", legacy)
+		return nil, nil
 	}
 	snapshotHeld := func(r SupersededImage) bool {
 		if r.SnapshotID == "" {
@@ -329,19 +428,21 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 		}
 		return false
 	}
+	retentionProtected := func(r SupersededImage) bool { return snapshotHeld(r) || retImages[normImageID(r.ImageID)] }
 
-	// Per container, oldest first; the newest is the rollback image.
+	// Per container, oldest (lowest Seq) first; the newest is the rollback
+	// image. Pinned records only protect their image.
 	byContainer := map[string][]SupersededImage{}
 	for _, r := range recs {
+		if r.Pinned {
+			protected[normImageID(r.ImageID)] = true
+			continue
+		}
 		byContainer[r.Container] = append(byContainer[r.Container], r)
 	}
-	protected := map[string]bool{}
-	for id := range inUse {
-		protected[id] = true
-	}
 	for _, r := range recs {
-		if snapshotHeld(r) || skip[r.Container] {
-			protected[r.ImageID] = true
+		if !r.Pinned && (snapshotHeld(r) || skip[r.Container]) {
+			protected[normImageID(r.ImageID)] = true
 		}
 	}
 	var candidates []string
@@ -353,16 +454,17 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 	sort.Strings(names)
 	for _, n := range names {
 		list := byContainer[n]
-		sort.SliceStable(list, func(i, j int) bool { return list[i].SupersededAt.Before(list[j].SupersededAt) })
+		sort.SliceStable(list, func(i, j int) bool { return list[i].Seq < list[j].Seq })
 		byContainer[n] = list
-		protected[list[len(list)-1].ImageID] = true
+		protected[normImageID(list[len(list)-1].ImageID)] = true
 	}
 	for _, n := range names {
 		list := byContainer[n]
 		for _, r := range list[:len(list)-1] {
-			if !seen[r.ImageID] {
-				seen[r.ImageID] = true
-				candidates = append(candidates, r.ImageID)
+			id := normImageID(r.ImageID)
+			if !seen[id] {
+				seen[id] = true
+				candidates = append(candidates, id)
 			}
 		}
 	}
@@ -388,6 +490,9 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 		case errors.Is(rerr, docker.ErrImageConflict):
 			logger.Info("updater: Docker refused to remove a superseded image (in use or tagged elsewhere); keeping it", "image", id, "err", rerr)
 			continue
+		case errors.Is(rerr, docker.ErrImageNotDeleted):
+			logger.Info("updater: Docker only untagged a superseded image (it is still there); keeping its records", "image", id, "err", rerr)
+			continue
 		default:
 			logger.Warn("updater: could not remove a superseded image; will retry next cycle", "image", id, "err", rerr)
 			continue
@@ -401,11 +506,18 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 		}
 	}
 
-	// Cap growth: forget (do not remove) the oldest records beyond the cap.
+	// Cap growth: forget (do not remove) the oldest records beyond the cap,
+	// never one a retained snapshot still protects.
 	var excess []SupersededImage
 	for _, n := range names {
-		if list := byContainer[n]; len(list) > maxSupersededPerContainer {
-			excess = append(excess, list[:len(list)-maxSupersededPerContainer]...)
+		list := byContainer[n]
+		if len(list) <= maxSupersededPerContainer {
+			continue
+		}
+		for _, r := range list[:len(list)-maxSupersededPerContainer] {
+			if !retentionProtected(r) {
+				excess = append(excess, r)
+			}
 		}
 	}
 	if len(excess) > 0 {
@@ -420,7 +532,7 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 func containersOf(recs []SupersededImage, id string) []string {
 	var out []string
 	for _, r := range recs {
-		if r.ImageID == id {
+		if normImageID(r.ImageID) == id {
 			out = append(out, r.Container)
 		}
 	}

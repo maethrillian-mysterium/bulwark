@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -191,10 +192,17 @@ func TestCleanup_OtherContainersRollbackImageKept(t *testing.T) {
 	}
 }
 
-// (d) A rolled-back update records nothing and removes nothing.
+// (d) A rolled-back update records nothing and removes nothing for its
+// container. Two older records are seeded so the skip is what protects them:
+// without it both would be removed.
 func TestCleanup_RolledBackUpdateRecordsNothing(t *testing.T) {
 	a, b, c := imgID("a"), imgID("b"), imgID("c")
 	f := newCleanupFixture(t, a, b, c)
+	for _, id := range []string{imgID("7"), imgID("8")} {
+		if err := f.store.Put(rec("sonarr", id, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if res := f.update("old-id"); res.Outcome != OutcomeApplied {
 		t.Fatalf("update 1: %+v", res)
 	}
@@ -204,13 +212,18 @@ func TestCleanup_RolledBackUpdateRecordsNothing(t *testing.T) {
 		t.Fatalf("update 2 must fail: %+v", res)
 	}
 	recs := f.records()
-	if len(recs) != 1 || recs[0].ImageID != a {
-		t.Fatalf("records = %+v, want only the first update's", recs)
+	if len(recs) != 3 || recs[2].ImageID != a {
+		t.Fatalf("records = %+v, want the two seeded and the first update's", recs)
 	}
 	f.fd.listed = []docker.Container{{ID: "c1", Name: "sonarr", ImageID: b}}
 	removed, err := f.u.CleanupSupersededImages(context.Background(), map[string]bool{"sonarr": true})
 	if err != nil || len(removed) != 0 || len(f.fd.removedImages) != 0 {
 		t.Fatalf("removed=%v err=%v", removed, err)
+	}
+	// Without the skip the two older images would go: the skip is what held them.
+	removed, err = f.u.CleanupSupersededImages(context.Background(), nil)
+	if err != nil || len(removed) != 3-1 {
+		t.Fatalf("without skip: removed=%v err=%v, want the two older images", removed, err)
 	}
 }
 
@@ -377,7 +390,11 @@ func TestCleanup_NoRecordWhenImageUnchanged(t *testing.T) {
 	// The new container's inspect fails: nothing recorded either.
 	f2 := newCleanupFixture(t, a, imgID("b"))
 	f2.fd.failurePoints = map[string]error{}
-	f2.u.Docker = &inspectFailsForNew{imgDocker: f2.fd}
+	// The last list before the old container goes is the dependents re-list;
+	// a probe run tells how many lists a plain update makes.
+	probe := newCleanupFixture(t, a, imgID("b"))
+	probe.update("old-id")
+	f2.u.Docker = &inspectFailsForNew{imgDocker: f2.fd, armAt: probe.fd.listCalls}
 	if res := f2.update("old-id"); res.Outcome != OutcomeApplied {
 		t.Fatalf("res = %+v", res)
 	}
@@ -386,20 +403,25 @@ func TestCleanup_NoRecordWhenImageUnchanged(t *testing.T) {
 	}
 }
 
-// inspectFailsForNew fails every inspect once the old container was removed
-// (step 8), i.e. exactly the inspect of the new container the recorder makes.
+// inspectFailsForNew fails every inspect of the new container once the
+// dependents re-list (just before step 8), i.e. exactly the inspect of the
+// new container the recorder makes.
 type inspectFailsForNew struct {
 	*imgDocker
+	armAt int
 	armed bool
 }
 
-func (d *inspectFailsForNew) RemoveContainer(ctx context.Context, id string, force bool) error {
-	d.armed = true
-	return d.imgDocker.RemoveContainer(ctx, id, force)
+func (d *inspectFailsForNew) ListContainers(ctx context.Context, all bool) ([]docker.Container, error) {
+	cs, err := d.imgDocker.ListContainers(ctx, all)
+	if d.listCalls >= d.armAt {
+		d.armed = true
+	}
+	return cs, err
 }
 
 func (d *inspectFailsForNew) InspectContainer(ctx context.Context, id string) (*docker.ContainerInspect, error) {
-	if d.armed {
+	if d.armed && id != "old-id" {
 		return nil, errors.New("inspect failed")
 	}
 	return d.imgDocker.InspectContainer(ctx, id)
@@ -509,7 +531,8 @@ func TestImageCleanupStore_RoundTrip(t *testing.T) {
 		}
 	}
 	l, err := NewImageCleanupStore(dir).List()
-	if err != nil || len(l) != 3 || l[0].ImageID != imgID("c") || l[1] != r2 {
+	r2.Seq = 1 // order is the store's assignment order, not the timestamp
+	if err != nil || len(l) != 3 || l[0] != r2 || l[1].Seq != 2 || l[2].Seq != 3 {
 		t.Fatalf("list = %+v err %v", l, err)
 	}
 	if err := s.RemoveImages([]string{imgID("c")}); err != nil {
@@ -517,6 +540,15 @@ func TestImageCleanupStore_RoundTrip(t *testing.T) {
 	}
 	if l, _ = s.List(); len(l) != 1 || l[0] != r2 {
 		t.Fatalf("after RemoveImages: %+v", l)
+	}
+	if err := s.Put(rec("z", imgID("d"), 0)); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ = s.List(); len(l) != 2 || l[1].Seq != 4 {
+		t.Fatalf("Seq must keep growing: %+v", l)
+	}
+	if err := s.RemoveImages([]string{imgID("d")}); err != nil {
+		t.Fatal(err)
 	}
 	if err := s.Drop([]SupersededImage{r2}); err != nil {
 		t.Fatal(err)
@@ -576,5 +608,308 @@ func TestImageCleanupStore_ConcurrentPuts(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(s.path), imageCleanupLock)); err != nil {
 		t.Errorf("lock file: %v", err)
+	}
+}
+
+// --- review hardening --------------------------------------------------------
+
+// A wall clock that steps back between updates must not demote the real
+// rollback image: order is the store's Seq, not SupersededAt.
+func TestCleanup_ClockGoingBackwardsKeepsRollbackImage(t *testing.T) {
+	a, b, c, d := imgID("a"), imgID("b"), imgID("c"), imgID("d")
+	f := newCleanupFixture(t, a, b, c, d)
+	// Every record is stamped an hour EARLIER than the last (the updater's
+	// own clock must keep running for the health wait).
+	f.u.ImageCleanup = &backwardsClock{ImageCleanupStorer: f.store}
+	// Update 1 is on the original container; the next ones on each new one.
+	for _, id := range []string{"old-id", "c1", "c2"} {
+		if res := f.update(id); res.Outcome != OutcomeApplied {
+			t.Fatalf("update %s: %+v", id, res)
+		}
+	}
+	recs := f.records()
+	if len(recs) != 3 || !recs[0].SupersededAt.After(recs[2].SupersededAt) {
+		t.Fatalf("test setup: the clock must have gone backwards: %+v", recs)
+	}
+	f.fd.listed = []docker.Container{{ID: "c3", Name: "sonarr", ImageID: d}}
+	removed, err := f.u.CleanupSupersededImages(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 2 || removed[0] != a || removed[1] != b {
+		t.Fatalf("removed = %v, want %s and %s; %s is the true rollback image", removed, a, b, c)
+	}
+	if l := f.records(); len(l) != 1 || l[0].ImageID != c {
+		t.Fatalf("records = %+v", l)
+	}
+}
+
+type backwardsClock struct {
+	ImageCleanupStorer
+	n int
+}
+
+func (b *backwardsClock) Put(r SupersededImage) error {
+	b.n++
+	r.SupersededAt = t0.Add(-time.Duration(b.n) * time.Hour)
+	return b.ImageCleanupStorer.Put(r)
+}
+
+// orderStore logs the moment the records are read.
+type orderStore struct {
+	ImageCleanupStorer
+	log *[]string
+}
+
+func (o orderStore) List() ([]SupersededImage, error) {
+	*o.log = append(*o.log, "records")
+	return o.ImageCleanupStorer.List()
+}
+
+// The sweep lists the containers BEFORE it reads the records, so an image
+// unused at list time was already recorded by the updater that dropped it.
+func TestCleanup_ListsContainersBeforeReadingRecords(t *testing.T) {
+	a, b := imgID("a"), imgID("b")
+	var log []string
+	store := orderStore{seedStore(t, rec("sonarr", a, 0), rec("sonarr", b, 1)), &log}
+	fd := &fakeDocker{}
+	fd.hook = func(op string) { log = append(log, op) }
+	u := &Updater{Docker: fd, ImageCleanup: store}
+	if _, err := u.CleanupSupersededImages(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(log) < 2 || log[0] != "list" || log[1] != "records" {
+		t.Fatalf("order = %v, want list then records", log)
+	}
+}
+
+// The updater records the superseded image BEFORE it removes the old
+// container.
+func TestCleanup_RecordedBeforeOldContainerRemoved(t *testing.T) {
+	f := newCleanupFixture(t, imgID("a"), imgID("b"))
+	var recordedAtRemove int = -1
+	f.u.Docker = &removeSpy{imgDocker: f.fd, onRemove: func(id string) {
+		if id == "old-id" {
+			recordedAtRemove = len(f.records())
+		}
+	}}
+	if res := f.update("old-id"); res.Outcome != OutcomeApplied {
+		t.Fatal(res)
+	}
+	if recordedAtRemove != 1 {
+		t.Fatalf("records when the old container was removed = %d, want 1", recordedAtRemove)
+	}
+}
+
+type removeSpy struct {
+	*imgDocker
+	onRemove func(string)
+}
+
+func (r *removeSpy) RemoveContainer(ctx context.Context, id string, force bool) error {
+	r.onRemove(id)
+	return r.imgDocker.RemoveContainer(ctx, id, force)
+}
+
+// A failed rollback pins the image behind its (forever-retained) snapshot.
+func TestCleanup_FailedRollbackPinsImage(t *testing.T) {
+	a, b := imgID("a"), imgID("b")
+	f := newCleanupFixture(t, a, b)
+	f.u.Snapshots = &fakeSnapshotBackend{}
+	f.fd.failurePoints = map[string]error{"start:c1": errors.New("oom"), "remove:c1": errors.New("busy")}
+	res := f.u.ApplyWithOptions(context.Background(), "old-id", "example.com/sonarr:next", ApplyOptions{SnapshotTarget: "tank/data/sonarr", SnapshotLabel: "pre"})
+	if res.Outcome != OutcomeRollbackFailed || res.SnapshotID == "" {
+		t.Fatalf("setup: %+v", res)
+	}
+	recs := f.records()
+	if len(recs) != 1 || !recs[0].Pinned || recs[0].ImageID != a || recs[0].Container != "sonarr" ||
+		recs[0].SnapshotID != res.SnapshotID || recs[0].Backend != "fake" {
+		t.Fatalf("records = %+v, want one pinned record for %s", recs, a)
+	}
+	// A rolled-back (clean) update pins nothing.
+	g := newCleanupFixture(t, a, b)
+	g.u.Snapshots = &fakeSnapshotBackend{}
+	g.fd.failurePoints = map[string]error{"start:c1": errors.New("oom")}
+	if r := g.u.ApplyWithOptions(context.Background(), "old-id", "example.com/sonarr:next", ApplyOptions{SnapshotTarget: "tank/data/sonarr", SnapshotLabel: "pre"}); r.Outcome == OutcomeRollbackFailed {
+		t.Fatalf("setup: %+v", r)
+	}
+	if l := g.records(); len(l) != 0 {
+		t.Fatalf("clean rollback recorded %+v", l)
+	}
+}
+
+// Pinned records protect their image, are never "the newest", never
+// candidates and never trimmed by the cap.
+func TestCleanup_PinnedRecordsAreNeverRemovedOrCounted(t *testing.T) {
+	a, b, p := imgID("a"), imgID("b"), imgID("9")
+	pin := rec("sonarr", p, 0)
+	pin.Pinned = true
+	// The pinned record is the LAST put: if it counted as the newest, b
+	// would be a candidate.
+	store := seedStore(t, rec("sonarr", a, 0), rec("sonarr", b, 1), pin)
+	u, fd := sweeper(store, docker.Container{ID: "1", Name: "sonarr", ImageID: imgID("c")})
+	removed, err := u.CleanupSupersededImages(context.Background(), nil)
+	if err != nil || len(removed) != 1 || removed[0] != a {
+		t.Fatalf("removed=%v err=%v, want only %s (b is the rollback image, p is pinned)", removed, err, a)
+	}
+	_ = fd
+
+	// Another container's older record of the pinned image does not remove it.
+	store2 := seedStore(t, pin, rec("radarr", p, 1), rec("radarr", b, 2))
+	u2, fd2 := sweeper(store2)
+	if removed, err := u2.CleanupSupersededImages(context.Background(), nil); err != nil || len(removed) != 0 || len(fd2.removedImages) != 0 {
+		t.Fatalf("removed=%v err=%v; the pinned image must stay", removed, err)
+	}
+
+	// The cap never trims a pinned record, and a pinned record is not
+	// counted against it.
+	var recs []SupersededImage
+	recs = append(recs, pin)
+	for i := 0; i < 22; i++ {
+		recs = append(recs, rec("sonarr", imgID(string(rune('a'+i%6))), i))
+	}
+	store3 := seedStore(t, recs...)
+	u3, fd3 := sweeper(store3)
+	for _, r := range recs {
+		fd3.listed = append(fd3.listed, docker.Container{ImageID: r.ImageID})
+	}
+	if _, err := u3.CleanupSupersededImages(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	got := store2List(t, store3)
+	if len(got) != maxSupersededPerContainer+1 || !got[0].Pinned {
+		t.Fatalf("records = %d (first pinned=%v), want %d with the pinned one kept", len(got), got[0].Pinned, maxSupersededPerContainer+1)
+	}
+}
+
+// A retention record names the image: it is protected even when its cleanup
+// record carries no snapshot fields. A legacy retention record without an
+// image blocks every removal until it expires.
+func TestCleanup_RetentionImageProtectsAndLegacyBlocks(t *testing.T) {
+	a, b := imgID("a"), imgID("b")
+	ret := NewRetentionStore(t.TempDir())
+	if err := ret.Put(RetainedSnapshot{Container: "sonarr", SnapshotID: "s1", Backend: "fake", RetainedAt: t0, Image: a}); err != nil {
+		t.Fatal(err)
+	}
+	store := seedStore(t, rec("sonarr", a, 0), rec("sonarr", b, 1))
+	u, fd := sweeper(store, docker.Container{ID: "1", Name: "sonarr", ImageID: imgID("c")})
+	u.Retention = ret
+	if removed, err := u.CleanupSupersededImages(context.Background(), nil); err != nil || len(removed) != 0 {
+		t.Fatalf("removed=%v err=%v; %s is behind a retained snapshot", removed, err, a)
+	}
+
+	// A legacy record (no Image): nothing is removed, one Info line logged.
+	other := seedStore(t, rec("radarr", imgID("d"), 0), rec("radarr", imgID("e"), 1))
+	ret2 := NewRetentionStore(t.TempDir())
+	if err := ret2.Put(RetainedSnapshot{Container: "x", SnapshotID: "old", Backend: "fake", RetainedAt: t0}); err != nil {
+		t.Fatal(err)
+	}
+	var logs strings.Builder
+	u2 := &Updater{Docker: &fakeDocker{}, ImageCleanup: other, Retention: ret2, Logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	if removed, err := u2.CleanupSupersededImages(context.Background(), nil); err != nil || len(removed) != 0 {
+		t.Fatalf("legacy: removed=%v err=%v", removed, err)
+	}
+	if n := strings.Count(logs.String(), "before image tracking"); n != 1 || !strings.Contains(logs.String(), "level=INFO") {
+		t.Fatalf("want one Info line, got %d: %s", n, logs.String())
+	}
+	if err := ret2.Remove("fake", "", "old"); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := u2.CleanupSupersededImages(context.Background(), nil); err != nil || len(removed) != 1 {
+		t.Fatalf("after the legacy record expired: removed=%v err=%v", removed, err)
+	}
+	_ = fd
+}
+
+// The cap never trims a record a retained snapshot protects.
+func TestCleanup_CapKeepsRetentionProtectedRecords(t *testing.T) {
+	ret := NewRetentionStore(t.TempDir())
+	var recs []SupersededImage
+	for i := 0; i < 25; i++ {
+		recs = append(recs, rec("x", imgID(string(rune('a' + i%6)))[:len("sha256:")]+strings.Repeat(fmt.Sprintf("%x", i%16), 63)+fmt.Sprintf("%x", i/16), i))
+	}
+	// Record 0 is held by snapshot (matching fields); record 1 only by an
+	// image named in a retention record.
+	recs[0].SnapshotID, recs[0].Backend = "s0", "fake"
+	if err := ret.Put(RetainedSnapshot{Container: "x", SnapshotID: "s0", Backend: "fake", RetainedAt: t0, Image: recs[0].ImageID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ret.Put(RetainedSnapshot{Container: "x", SnapshotID: "s1", Backend: "fake", RetainedAt: t0, Image: recs[1].ImageID}); err != nil {
+		t.Fatal(err)
+	}
+	store := seedStore(t, recs...)
+	u, fd := sweeper(store)
+	u.Retention = ret
+	for _, r := range recs {
+		fd.listed = append(fd.listed, docker.Container{ImageID: r.ImageID})
+	}
+	if _, err := u.CleanupSupersededImages(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	got := store2List(t, store)
+	if len(got) != 25-3 { // 5 beyond the cap, 2 of them protected
+		t.Fatalf("records = %d, want 22", len(got))
+	}
+	if got[0].ImageID != recs[0].ImageID || got[1].ImageID != recs[1].ImageID {
+		t.Errorf("a retention-protected record was trimmed: %+v", got[:2])
+	}
+}
+
+// retainSnapshot stores the superseded image on the retention record.
+func TestCleanup_RetentionRecordCarriesImage(t *testing.T) {
+	a, b := imgID("a"), imgID("b")
+	f := newCleanupFixture(t, a, b)
+	f.u.Snapshots = &fakeSnapshotBackend{}
+	ret := NewRetentionStore(t.TempDir())
+	f.u.Retention = ret
+	res := f.u.ApplyWithOptions(context.Background(), "old-id", "example.com/sonarr:next", ApplyOptions{SnapshotTarget: "tank/data/sonarr", SnapshotLabel: "pre"})
+	if res.Outcome != OutcomeApplied || !res.SnapshotRetained {
+		t.Fatalf("res = %+v", res)
+	}
+	l, err := ret.List()
+	if err != nil || len(l) != 1 || l[0].Image != a {
+		t.Fatalf("retention records = %+v err %v, want Image %s", l, err, a)
+	}
+}
+
+// Image IDs compare after normalisation; a container with no image ID makes
+// the pass remove nothing.
+func TestCleanup_NormalisesImageIDs(t *testing.T) {
+	a, b := imgID("a"), imgID("b")
+	// a is in use but reported as upper-case bare hex.
+	store := seedStore(t, rec("sonarr", a, 0), rec("sonarr", b, 1))
+	u, fd := sweeper(store, docker.Container{ID: "1", Name: "x", ImageID: strings.ToUpper(strings.TrimPrefix(a, "sha256:"))})
+	if removed, err := u.CleanupSupersededImages(context.Background(), nil); err != nil || len(removed) != 0 || len(fd.removedImages) != 0 {
+		t.Fatalf("removed=%v err=%v; the bare upper-case id is %s", removed, err, a)
+	}
+	// A record put as bare hex matches a prefixed container ID.
+	store2 := seedStore(t, rec("sonarr", strings.TrimPrefix(a, "sha256:"), 0), rec("sonarr", b, 1))
+	u2, fd2 := sweeper(store2, docker.Container{ID: "1", Name: "x", ImageID: a})
+	if removed, err := u2.CleanupSupersededImages(context.Background(), nil); err != nil || len(removed) != 0 || len(fd2.removedImages) != 0 {
+		t.Fatalf("removed=%v err=%v", removed, err)
+	}
+	// An unreadable (empty) container image ID blocks the whole pass.
+	store3 := seedStore(t, rec("sonarr", a, 0), rec("sonarr", b, 1))
+	u3, fd3 := sweeper(store3, docker.Container{ID: "1", Name: "mystery"})
+	if removed, err := u3.CleanupSupersededImages(context.Background(), nil); err != nil || len(removed) != 0 || len(fd3.removedImages) != 0 {
+		t.Fatalf("removed=%v err=%v", removed, err)
+	}
+	if normImageID("  ABC ") != "abc" || normImageID("sha256:"+strings.Repeat("A", 64)) != "sha256:"+strings.Repeat("a", 64) {
+		t.Error("normImageID")
+	}
+}
+
+// A daemon answer that only untagged the image keeps the records.
+func TestCleanup_NotDeletedKeepsRecords(t *testing.T) {
+	a, b := imgID("a"), imgID("b")
+	store := seedStore(t, rec("x", a, 0), rec("x", b, 1))
+	u, fd := sweeper(store)
+	fd.imageErrs = map[string]error{a: fmt.Errorf("wrap: %w", docker.ErrImageNotDeleted)}
+	removed, err := u.CleanupSupersededImages(context.Background(), nil)
+	if err != nil || len(removed) != 0 {
+		t.Fatalf("removed=%v err=%v", removed, err)
+	}
+	if got := store2List(t, store); len(got) != 2 {
+		t.Fatalf("records = %+v, want both kept", got)
 	}
 }

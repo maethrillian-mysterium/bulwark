@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,11 @@ var ErrImageNotFound = errors.New("docker: image not found")
 // removal (409): the image is used by a container, or is referenced by more
 // than one repository or tag. bulwark never forces it.
 var ErrImageConflict = errors.New("docker: image is in use or referenced by several repositories")
+
+// ErrImageNotDeleted is returned by RemoveImage when the daemon answered 200
+// but deleted nothing: the response lists only Untagged entries, so the image
+// is still there.
+var ErrImageNotDeleted = errors.New("docker: image was only untagged, not deleted")
 
 // RemoveImage deletes the image with the given ID. It never forces: the
 // daemon refuses an image a container uses or that carries several tags, so
@@ -36,8 +42,16 @@ func (c *Client) RemoveImage(ctx context.Context, id string) error {
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-		return nil
+		var entries []struct{ Untagged, Deleted string }
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&entries); err != nil {
+			return fmt.Errorf("%w: %s: unreadable response: %v", ErrImageNotDeleted, id, err)
+		}
+		for _, e := range entries {
+			if e.Deleted != "" {
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: %s", ErrImageNotDeleted, id)
 	case http.StatusNotFound:
 		return fmt.Errorf("%w: %s", ErrImageNotFound, id)
 	case http.StatusConflict:

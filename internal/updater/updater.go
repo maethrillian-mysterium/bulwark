@@ -332,6 +332,8 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		res.Err = errors.New("inspect: container has no name")
 		return res
 	}
+	// A failed rollback keeps its snapshot for good; pin the image it needs.
+	defer func() { u.pinFailedRollbackImage(&res, originalName, insp, logger) }()
 
 	// hctx carries the per-update facts every hook receives.
 	hctx := hooks.Context{
@@ -566,14 +568,17 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	res.Warnings = append(res.Warnings, dependentWarnings(results)...)
 
 	// --- 8. Cleanup: remove the preserved old container + snapshot --------
+	// The update is decided: record the image it supersedes BEFORE the old
+	// container goes, so a sweep in another process never sees it unused
+	// and unrecorded.
+	u.recordSupersededImage(ctx, &res, originalName, insp, newID, logger)
 	if err := u.Docker.RemoveContainer(ctx, insp.ID, true); err != nil {
 		// We don't roll back here — the new container is healthy. Leaving
 		// the old one around as orphan is recoverable; the user can
 		// `docker rm` it manually. Surface as a non-fatal warning.
 		logger.Warn("updater: failed to remove preserved old container", "id", insp.ID, "err", err)
 	}
-	u.retainSnapshot(ctx, &res, originalName, opts.SnapshotTarget, logger)
-	u.recordSupersededImage(ctx, &res, originalName, insp, newID, logger)
+	u.retainSnapshot(ctx, &res, originalName, opts.SnapshotTarget, insp.Image, logger)
 
 	// --- 9. Post-update hook -----------------------------------------------
 	// The new container is healthy, the old has been cleaned up. Failure

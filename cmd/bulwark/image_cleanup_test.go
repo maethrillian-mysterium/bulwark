@@ -131,3 +131,20 @@ func TestCleanupSupersededImages_SkipsFailedApplies(t *testing.T) {
 	// No store: no-op.
 	cleanupSupersededImages(context.Background(), scanCycleConfig{Apply: true, Updater: &updater.Updater{}}, res, slog.Default())
 }
+
+func TestNoteImageCleanupNeedsApply(t *testing.T) {
+	var buf strings.Builder
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	cfg := config.Defaults()
+	noteImageCleanupNeedsApply(cfg, false, logger)
+	cfg.Cleanup.Images = true
+	noteImageCleanupNeedsApply(cfg, true, logger)
+	noteImageCleanupNeedsApply(nil, false, logger)
+	if buf.Len() != 0 {
+		t.Fatalf("logged when it should not: %s", buf.String())
+	}
+	noteImageCleanupNeedsApply(cfg, false, logger)
+	if !strings.Contains(buf.String(), "level=INFO") || !strings.Contains(buf.String(), "not --apply") {
+		t.Errorf("log = %q", buf.String())
+	}
+}

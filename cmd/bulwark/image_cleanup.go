@@ -33,6 +33,15 @@ func attachImageCleanup(u *updater.Updater, dataDir string, loaded *config.Confi
 	return nil
 }
 
+// noteImageCleanupNeedsApply logs once at startup when cleanup.images is on
+// but this run does not apply updates: the option only acts under --apply.
+func noteImageCleanupNeedsApply(loaded *config.Config, apply bool, logger *slog.Logger) {
+	if apply || loaded == nil || !loaded.Cleanup.Images {
+		return
+	}
+	logger.Info("cleanup.images is enabled but this run is not --apply; no images will be recorded or removed")
+}
+
 // cleanupSupersededImages runs after pruneRetainedSnapshots, under the same
 // gate: only a real apply cycle that ran inside the maintenance window and
 // covered the whole fleet. It runs after the prune on purpose, so a snapshot

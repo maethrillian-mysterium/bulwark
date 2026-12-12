@@ -57,3 +57,23 @@ func TestRemoveImage_StatusMapping(t *testing.T) {
 		t.Error("empty id accepted")
 	}
 }
+
+// A 200 that only untagged the image did not remove it.
+func TestRemoveImage_OnlyUntaggedIsNotARemoval(t *testing.T) {
+	id := "sha256:" + strings.Repeat("c", 64)
+	for name, body := range map[string]string{
+		"untagged only": `[{"Untagged":"repo:tag"}]`,
+		"empty list":    `[]`,
+		"null":          `null`,
+		"not json":      `ok`,
+	} {
+		c, _ := removeImageClient(t, 200, body)
+		if err := c.RemoveImage(context.Background(), id); !errors.Is(err, ErrImageNotDeleted) {
+			t.Errorf("%s: err = %v, want ErrImageNotDeleted", name, err)
+		}
+	}
+	c, _ := removeImageClient(t, 200, `[{"Untagged":"repo:tag"},{"Deleted":"`+id+`"}]`)
+	if err := c.RemoveImage(context.Background(), id); err != nil {
+		t.Errorf("untagged+deleted: %v", err)
+	}
+}

@@ -989,21 +989,31 @@ cleanup:
 - It needs `--apply` and `--data-dir`. Bulwark records each superseded image
   in `image-cleanup.json` under the data dir. With `cleanup.images: true`, an
   `--apply` start without `--data-dir` is refused with an error. Without
-  `--apply` nothing is recorded or removed.
+  `--apply` nothing is recorded or removed (startup logs a line saying so).
 - Only images Bulwark itself superseded are removed, never anything else on
   the host (no general prune).
-- The previous image is the rollback image: it is kept until the *next*
-  successful update of the same container, so after two successful updates
-  only the current and previous images remain. It is also kept while that
-  update's retained snapshot (`snapshots.retention`) still exists, because
-  restoring the snapshot may need it. A snapshot pruned in a cycle releases
-  its image in the same cycle.
+- The rollback image is the container's newest recorded superseded image
+  (order is the record sequence, never the clock). It is kept until the
+  *next* successful update of the same container, so after two successful
+  updates only the current and previous images remain. An image behind a
+  retained snapshot (`snapshots.retention`) is kept as long as that snapshot
+  exists, because restoring it may need the image; a snapshot pruned in a
+  cycle releases its image in the same cycle.
+- An image behind a failed-rollback snapshot is pinned: that snapshot is kept
+  for good, so its image is never removed. Removing a pinned record
+  (`"pinned": true` in `image-cleanup.json`) is a manual edit.
+- After an upgrade, retained snapshots written by an older Bulwark do not name
+  their image. While any exists, cleanup removes nothing (it logs this once
+  per pass) and resumes by itself when those records expire.
+- Images superseded before `cleanup.images` was enabled are never touched:
+  only images recorded after it is on are candidates.
 - An image used by any container (running, stopped, created, held, or a
   `*-bulwark-old` leftover) is never removed, nor one that is another
   container's rollback image. A container whose update did not apply in the
   cycle keeps all its records. Removal never uses force: Docker refuses an
-  image that is still in use or tagged elsewhere, and Bulwark keeps the record
-  and retries later.
+  image that is still in use or tagged elsewhere, and a reply that only
+  untagged it does not count as removed; Bulwark keeps the record and retries
+  later. A container that reports no image ID makes the pass remove nothing.
 - Any doubt keeps the image: an unreadable record file, container list or
   retention file removes nothing, and a corrupt `image-cleanup.json` is
   reported as an error, never reset. At most 20 records are kept per
