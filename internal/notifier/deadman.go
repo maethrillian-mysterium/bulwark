@@ -67,6 +67,14 @@ func NewDeadman(pingURL, failURL string, logger *slog.Logger) (*Deadman, error) 
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// The token is part of the URL: over http:// it travels in cleartext.
+	// Warn (host only, never the URL) rather than refuse: a LAN monitor on
+	// plain http is a legitimate homelab choice.
+	for kind, raw := range map[string]string{"url": pingURL, "fail_url": failURL} {
+		if strings.HasPrefix(strings.ToLower(raw), "http://") {
+			logger.Warn("deadman: "+kind+" uses cleartext http://; the secret token in it travels unencrypted (use https)", "host", redactedHost(raw))
+		}
+	}
 	return &Deadman{
 		url:     pingURL,
 		failURL: failURL,

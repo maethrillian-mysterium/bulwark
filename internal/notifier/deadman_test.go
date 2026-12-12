@@ -156,3 +156,26 @@ func TestRedactedHost(t *testing.T) {
 		}
 	}
 }
+
+// Review L7: an http:// dead-man URL carries its token in cleartext: WARN
+// (host only, never the URL or token); https is silent.
+func TestDeadmanWarnsOnCleartextHTTP(t *testing.T) {
+	var buf bytes.Buffer
+	if _, err := NewDeadman("http://monitor.example.com/ping/"+testPingToken, "https://monitor.example.com/fail/"+testPingToken, bufLogger(&buf)); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "cleartext") || !strings.Contains(out, "monitor.example.com") {
+		t.Fatalf("expected a WARN naming the host, got %q", out)
+	}
+	if strings.Contains(out, testPingToken) || strings.Contains(out, "/ping/") || strings.Count(out, "cleartext") != 1 {
+		t.Fatalf("must not log the URL/token, and warn only for the http one: %q", out)
+	}
+	buf.Reset()
+	if _, err := NewDeadman("https://monitor.example.com/ping/"+testPingToken, "", bufLogger(&buf)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "WARN") {
+		t.Fatalf("https must not warn: %q", buf.String())
+	}
+}

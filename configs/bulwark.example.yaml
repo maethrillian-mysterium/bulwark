@@ -207,6 +207,8 @@ registries:
   # Every listed host is logged at WARN on startup. Bulwark's own registry
   # checks honour these; the Docker daemon needs its own insecure-registries
   # setting to pull from them.
+  # (the reconcile / capture / check CLI commands do not honour plain_http or
+  # insecure_tls yet; they fail closed against such registries)
   # plain_http: ["registry.lan.example.com:5000"]   # speak http:// to these
   # insecure_tls: ["192.0.2.10:5443"]               # https, certificate NOT verified
   hosts:

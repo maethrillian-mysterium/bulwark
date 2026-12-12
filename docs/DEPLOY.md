@@ -383,7 +383,13 @@ stays in review until you promote it. `GET /api/v1/candidates` and
 `bulwark canary status` show each candidate pre-filled with its `review`:
 signature status, vulnerability scan result and changelog link, so approving
 is one action. Anything never recorded reads `unknown`, `not scanned` or
-`none recorded`, never clean.
+`none recorded`; a passing scan reads `passed (none at or above <threshold>)`,
+never plain "clean". A new tag is assessed at most REVIEW ("new tag: review
+until pinned"), never SAFE. It never overwrites an existing pin for that
+stack/service whose state is captured, `promoted` or an active `canary`: it is
+held (audit `reconcile.held`) until you promote or clear the current pin; it
+only creates a record or replaces another candidate. A `candidate` record is
+a proposal, not a pin: `bulwark admit` still reports that image as unpinned.
 
 > The DIUN webhook uses its own `api.diun.token` (machine-to-machine
 > bearer), not `api.auth`. Server-to-server callers don't have a human
@@ -901,7 +907,10 @@ All are off by default; see `configs/bulwark.example.yaml` for the keys.
 - **`registries.plain_http` / `registries.insecure_tls`**: name each registry
   explicitly (`host[:port]`, exact match, no wildcards, never Docker Hub).
   Each is logged at WARN on startup. The Docker daemon needs its own
-  `insecure-registries` entry to actually pull from such a registry.
+  `insecure-registries` entry to actually pull from such a registry. The
+  `reconcile`, `capture` and `check` CLI commands do not honour these two
+  lists yet: against such a registry they fail closed (`bulwark run`, `serve`
+  and `scan` do honour them).
 
 ---
 
