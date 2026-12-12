@@ -103,9 +103,6 @@ type applyCandidate struct {
 	// pinned: a human-approved digest; the updater's verify-before-pull
 	// uses the pinned policy too (see withPinnedVerifier).
 	pinned bool
-	// review: the trust gate verified no trusted signature on an unpinned
-	// update. It stays REVIEW, like an update awaiting approval: not a hold.
-	review bool
 	// proceeding are records about an update that goes ahead (break-glass
 	// used, warn-mode would-block). They are written only when the update
 	// is actually attempted, so a stack-skipped update never reads as if
@@ -172,6 +169,22 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			markHeld(project, r.Container.Name)
 			continue
 		}
+		// An unpinned SAFE update applies only when the gate VERIFIED a
+		// trusted signature; an unverified one stays REVIEW, like an update
+		// awaiting approval: not a hold, so it holds nothing (a break-glass
+		// label does not stand in for a pin). This is settled before the
+		// label check, so a label problem is a hold only on an update that
+		// would otherwise auto-apply.
+		verdict := trustVerdict(ctx, r, gate, tier, rec, metrics)
+		if tier == tierSigned && !signatureVerified(verdict) {
+			summary := "no trust gate"
+			if verdict != nil {
+				summary = verdict.Summary()
+			}
+			logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(),
+				"reason", "not pinned and no trusted signature verified: "+summary, "dry_run", rec.dryRun)
+			continue
+		}
 		if len(r.LabelProblems) > 0 {
 			// An update that would otherwise auto-apply but carries
 			// unusable bulwark.* labels is held, and like any hold it
@@ -183,10 +196,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			candidates = append(candidates, applyCandidate{r: r, project: project, held: &applyOutcome{Blocked: true, HoldReason: detail, OldImage: r.Container.Image, NewImage: pinnedRef(r)}})
 			continue
 		}
-		c := prepareApply(ctx, r, u, rec, gate, metrics, overrides, tier)
-		if c.review {
-			continue
-		}
+		c := prepareApply(ctx, r, u, rec, verdict, overrides, tier)
 		c.project = project
 		if c.held != nil {
 			markHeld(project, r.Container.Name)
@@ -245,10 +255,38 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 	return out
 }
 
+// trustVerdict runs the deploy-time trust gate (P0) on one eligible update,
+// or returns nil when no gate runs. A pinned (human-approved) digest is
+// evaluated with the signature axis downgraded from block to warn: the human
+// review stands in for the publisher's signature, while the vulnerability
+// and provenance axes still enforce. Eligibility already required a blocking
+// vulnerability scan, so a nil or disabled gate never reaches the apply.
+func trustVerdict(ctx context.Context, r scanner.Result, gate *verify.Gate, tier applyTier, rec applyRecorder, metrics *api.Metrics) *verify.Verdict {
+	if gate == nil || !gate.Policy.Enabled {
+		return nil
+	}
+	evalGate := gate
+	if tier == tierPinned {
+		evalGate = pinnedGate(gate)
+	}
+	v := evalGate.Evaluate(ctx, verify.Input{PinnedRef: pinnedRef(r), Labels: r.Container.Labels})
+	// The metric counts verdicts evaluated, including for an update that is
+	// later held or stack-skipped; dry-run counts none.
+	if !rec.dryRun {
+		metrics.IncVerdict(string(v.Decision))
+	}
+	return &v
+}
+
+// signatureVerified reports whether the gate verified a trusted signature.
+func signatureVerified(v *verify.Verdict) bool {
+	return v != nil && v.Signature.Evaluated && v.Signature.Verified && v.Signature.Err == nil
+}
+
 // prepareApply runs the checks that can hold one eligible update before
-// any container is touched: the deploy-time trust gate and the snapshot
-// target. It returns the apply options, or a held outcome.
-func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec applyRecorder, gate *verify.Gate, metrics *api.Metrics, overrides snapshotOverrideLookup, tier applyTier) applyCandidate {
+// any container is touched: the deploy-time trust gate's verdict and the
+// snapshot target. It returns the apply options, or a held outcome.
+func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec applyRecorder, verdict *verify.Verdict, overrides snapshotOverrideLookup, tier applyTier) applyCandidate {
 	logger := rec.logger
 	c := applyCandidate{r: r, pinned: tier == tierPinned}
 	hold := func(oc applyOutcome) applyCandidate {
@@ -257,31 +295,9 @@ func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec
 		c.held = &oc
 		return c
 	}
-	// --- deploy-time trust gate (P0). A pinned (human-approved) digest
-	// is evaluated with the signature axis downgraded from block to warn:
-	// the human review stands in for the publisher's signature, while the
-	// vulnerability and provenance axes still enforce. An unpinned SAFE
-	// update applies only when the gate VERIFIED a trusted signature; an
-	// unverified one stays REVIEW (a break-glass label does not stand in
-	// for a pin). Eligibility already required a blocking vulnerability
-	// scan, so a nil or disabled gate never reaches this point.
-	if gate != nil && gate.Policy.Enabled {
-		evalGate := gate
-		if c.pinned {
-			evalGate = pinnedGate(gate)
-		}
-		verdict := evalGate.Evaluate(ctx, verify.Input{PinnedRef: pinnedRef(r), Labels: r.Container.Labels})
-		// The metric counts verdicts evaluated, including for an update
-		// that is later stack-skipped; dry-run counts none.
-		if !rec.dryRun {
-			metrics.IncVerdict(string(verdict.Decision))
-		}
-		if tier == tierSigned && !(verdict.Signature.Evaluated && verdict.Signature.Verified && verdict.Signature.Err == nil) {
-			logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(),
-				"reason", "not pinned and no trusted signature verified: "+verdict.Summary(), "dry_run", rec.dryRun)
-			c.review = true
-			return c
-		}
+	// The deploy-time trust gate's verdict (nil when no gate runs): see
+	// trustVerdict.
+	if verdict != nil {
 		switch verdict.Decision {
 		case verify.DecisionBlock:
 			detail := verdict.Summary()

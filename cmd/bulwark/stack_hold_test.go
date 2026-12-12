@@ -379,3 +379,27 @@ func TestApplyEligibleUpdates_InferredTargetRecheckedBeforeSnapshot(t *testing.T
 		t.Fatalf("no snapshot or stop after refusal: zfs=%v stops=%d", fr.Calls(), stub.stops)
 	}
 }
+
+// An unsigned, unpinned SAFE update stays REVIEW even with a label problem:
+// it is not a hold, so its pinned compose peer still applies (U10m: a label
+// problem holds only an update that would otherwise auto-apply).
+func TestApplyEligibleUpdates_UnsignedLabelProblemIsNotAHold(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	results[0].LabelProblems = []string{"bulwark.risk: unknown value"}
+	pinResults(t, st, results[1:]) // db pinned; app only SAFE
+	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), signingGate(false), api.NewMetrics(), nil)
+	if oc, ok := out["app"]; ok {
+		t.Fatalf("unsigned unpinned app must stay REVIEW with no outcome, got %+v", oc)
+	}
+	if oc := out["db"]; !oc.Success {
+		t.Fatalf("pinned db must apply when its peer only waits for review, got %+v", oc)
+	}
+	events, _ := st.ReadAudit(20)
+	for _, e := range events {
+		if e.Action == store.ActionApplyBlocked {
+			t.Fatalf("no hold may be recorded: %+v", e)
+		}
+	}
+}
