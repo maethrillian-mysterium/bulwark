@@ -386,7 +386,10 @@ func TestApplyWithOptions_SnapshotFailureAbortsBeforeMutation(t *testing.T) {
 	}
 }
 
-func TestApplyWithOptions_RollbackContinuesEvenIfSnapshotRestoreFails(t *testing.T) {
+// A failed data restore is a failed rollback (C5): the container is renamed
+// back but never started on un-restored data. The full contract is in
+// updater_rollback_outcome_test.go.
+func TestApplyWithOptions_SnapshotRestoreFailureIsRollbackFailed(t *testing.T) {
 	fd := &fakeDocker{
 		containers: map[string]*docker.ContainerInspect{
 			"old-id": sampleInspect("old-id", "app", "ghcr.io/owner/app:1.0"),
@@ -411,13 +414,16 @@ func TestApplyWithOptions_RollbackContinuesEvenIfSnapshotRestoreFails(t *testing
 	if res.Err == nil {
 		t.Fatal("expected health-failure error")
 	}
-	if !res.RolledBack {
-		t.Error("expected RolledBack=true even when snapshot restore fails")
+	if res.RolledBack || res.Outcome != OutcomeRollbackFailed {
+		t.Errorf("restore failure reported as RolledBack=%v Outcome=%q, want false/%q",
+			res.RolledBack, res.Outcome, OutcomeRollbackFailed)
 	}
-	// The container-level rollback (rename old back, start old) should
-	// still have been attempted.
+	// The old container is renamed back but must not be started.
 	if !containsOp(fd.ops, "rename:old-id->app") {
-		t.Errorf("container-level rollback skipped after snapshot-restore failure\nops: %v", fd.ops)
+		t.Errorf("old container not renamed back after snapshot-restore failure\nops: %v", fd.ops)
+	}
+	if containsOp(fd.ops, "start:old-id") {
+		t.Errorf("old container started on un-restored data\nops: %v", fd.ops)
 	}
 }
 
@@ -477,14 +483,13 @@ func TestApply_RollbackOnStartFailure(t *testing.T) {
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 	// First start (the new container) fails; second start (the old one,
-	// during rollback) is also configured to fail because failurePoints is
-	// shared. That's fine — the test asserts the rollback sequence is
-	// attempted, not that it succeeded.
+	// during rollback) also fails because failurePoints is shared. The
+	// rollback sequence is attempted, and reported as failed, not clean.
 	if res.Err == nil {
 		t.Fatal("expected error when start fails")
 	}
-	if !res.RolledBack {
-		t.Error("expected RolledBack=true")
+	if res.RolledBack || res.Outcome != OutcomeRollbackFailed {
+		t.Errorf("RolledBack=%v Outcome=%q, want false/%q", res.RolledBack, res.Outcome, OutcomeRollbackFailed)
 	}
 	// The rename-back attempt must be present.
 	if !containsOp(fd.ops, "rename:old-id->app") {
