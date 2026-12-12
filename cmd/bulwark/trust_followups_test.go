@@ -1,0 +1,221 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ranklancer/bulwark/internal/api"
+	"github.com/ranklancer/bulwark/internal/cve"
+	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/scanner"
+	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/pkg/types"
+)
+
+// U10n trust-gate follow-ups: one regression test per item.
+
+// breakGlassLabels is a valid, unexpired break-glass (within the 30-day cap).
+func breakGlassLabels() map[string]string {
+	return map[string]string{
+		"bulwark.verify.break-glass":         "accepted risk",
+		"bulwark.verify.break-glass-expires": time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339),
+	}
+}
+
+// Item 1: approving digest X under a tag never covers a newer digest Y the
+// tag points at later. The approval is keyed by the digest the reviewer
+// confirmed; Y waits for its own review.
+func TestU10n_ApprovalOfOldDigestDoesNotApplyNewDigest(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	reviewed := "sha256:" + strings.Repeat("a", 64)
+	approveAt(t, st, "sonarr", reviewed, time.Now().UTC())
+	r := u10eResult(types.RiskReview) // same tag, registry now advertises u10eDigest
+	stub := u10eStub(docker.HealthHealthy)
+	out := applyEligibleUpdates(context.Background(), []scanner.Result{r}, u10eUpdater(stub), st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if _, ok := out["sonarr"]; ok || atomic.LoadInt32(&stub.pulls) != 0 {
+		t.Fatalf("a new digest under an approved tag must wait for review, got %+v pulls=%d", out, stub.pulls)
+	}
+	if tier, _ := applyEligibility(r, st, scanGate()); tier != tierHold {
+		t.Fatalf("tier = %v, want hold", tier)
+	}
+}
+
+// Item 2: the updater's own verify-before-pull never honours break-glass when
+// the vulnerability scan errored. The deploy-time gate is not consulted
+// here: this calls the updater directly, as any future caller might.
+func TestU10n_VerifyBeforePullIgnoresBreakGlassOnScanError(t *testing.T) {
+	for name, src := range map[string]cve.Source{
+		"scanner error": &faultyVulnSource{errFor: map[string]error{pinnedRef(u10eResult(types.RiskSafe)): errors.New("trivy timed out")}},
+		"no report":     cve.TrivyDirSource{Dir: t.TempDir()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gate := signingGate(false) // signature fails too: break-glass would otherwise apply
+			gate.Vulns = src
+			stub := u10eStub(docker.HealthHealthy)
+			u := u10eUpdater(stub)
+			u.Verify = gate
+			res := u.ApplyWithOptions(context.Background(), "old-id", pinnedRef(u10eResult(types.RiskSafe)), updater.ApplyOptions{Labels: breakGlassLabels()})
+			if !res.VerifyBlocked || res.VerifyBreakGlass || atomic.LoadInt32(&stub.pulls) != 0 || !strings.Contains(res.Err.Error(), "break-glass not honoured") {
+				t.Fatalf("break-glass must not cover an unscanned digest: blocked=%v breakglass=%v pulls=%d err=%v", res.VerifyBlocked, res.VerifyBreakGlass, stub.pulls, res.Err)
+			}
+		})
+	}
+	// Control: a scanned digest with a known blocking CVE is what break-glass is for.
+	gate := signingGate(true)
+	gate.Vulns = staticVulns{{ID: "CVE-2026-0001", Severity: cve.SeverityCritical}}
+	stub := u10eStub(docker.HealthHealthy)
+	u := u10eUpdater(stub)
+	u.Verify = gate
+	res := u.ApplyWithOptions(context.Background(), "old-id", pinnedRef(u10eResult(types.RiskSafe)), updater.ApplyOptions{Labels: breakGlassLabels()})
+	if res.VerifyBlocked || !res.VerifyBreakGlass {
+		t.Fatalf("break-glass over a known CVE must still be honoured: %+v", res)
+	}
+}
+
+type staticVulns []cve.Vuln
+
+func (s staticVulns) Vulns(context.Context, string) ([]cve.Vuln, error) { return s, nil }
+
+// Item 3: a held failed dependency whose scan errored this cycle still
+// stack-skips its compose peers and its depends-on dependents.
+func TestU10n_ErroredScanFailedDependencyStackSkips(t *testing.T) {
+	mk := func(name, project string, digest string) scanner.Result {
+		r := u10eResult(types.RiskSafe)
+		r.Container.ID, r.Container.Name, r.RegistryDigest = "id-"+name, name, digest
+		r.Container.CreatedAt = time.Now().UTC().Add(-24 * time.Hour)
+		if project != "" {
+			r.Container.Labels = map[string]string{"com.docker.compose.project": project, "com.docker.compose.service": name}
+		}
+		return r
+	}
+	failedDigest := "sha256:" + strings.Repeat("1", 64)
+	setup := func(t *testing.T, project string) (*store.Store, scanner.Result, scanner.Result) {
+		st, _ := store.Open(t.TempDir())
+		db := mk("db", project, "")
+		db.Err = errors.New("registry resolve: 503")
+		web := mk("web", project, "sha256:"+strings.Repeat("2", 64))
+		if project == "" {
+			web.Dependencies = []string{"db"}
+		}
+		pinResults(t, st, []scanner.Result{web})
+		if err := st.RecordFailedApply(store.FailedApplyRecord{ContainerID: "id-db", ContainerName: "db", RegistryDigest: failedDigest, RolledBack: true, FailedAt: time.Now().UTC().Add(-time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		return st, db, web
+	}
+	for name, project := range map[string]string{"compose peer": "demo", "depends-on label": ""} {
+		t.Run(name, func(t *testing.T) {
+			st, db, web := setup(t, project)
+			// nil Docker: an attempted apply of web would panic.
+			out := applyEligibleUpdates(context.Background(), []scanner.Result{db, web}, &updater.Updater{}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+			if oc := out["web"]; !oc.StackSkipped || oc.StackPeer != "db" {
+				t.Fatalf("web must be stack-skipped behind the held db, got %+v", out)
+			}
+			if sub := withFailedHolds([]scanner.Result{web}, []scanner.Result{db, web}, st, scanGate()); len(sub) != 2 {
+				t.Fatalf("the urgent subset must carry the held db along, got %d", len(sub))
+			}
+		})
+	}
+	// Not held: re-approved after the failure, recreated since, or the
+	// failed digest is what runs now.
+	for name, adjust := range map[string]func(*store.Store, *scanner.Result){
+		"re-approved":    func(st *store.Store, db *scanner.Result) { approveAt(t, st, "db", failedDigest, time.Now().UTC()) },
+		"recreated":      func(_ *store.Store, db *scanner.Result) { db.Container.CreatedAt = time.Now().UTC() },
+		"running digest": func(_ *store.Store, db *scanner.Result) { db.LocalDigest = failedDigest },
+	} {
+		t.Run("released when "+name, func(t *testing.T) {
+			st, db, _ := setup(t, "demo")
+			adjust(st, &db)
+			if why := erroredScanHold(db, st); why != "" {
+				t.Fatalf("must not hold: %s", why)
+			}
+		})
+	}
+	// Unknown creation time does not release (fail closed), and an errored
+	// scan with no failure on record holds nothing (a locally built image
+	// whose registry lookup always fails must not freeze its stack).
+	st, db, _ := setup(t, "demo")
+	db.Container.CreatedAt = time.Time{}
+	if erroredScanHold(db, st) == "" {
+		t.Fatal("an unknown creation time must not release the hold")
+	}
+	clean, _ := store.Open(t.TempDir())
+	if why := erroredScanHold(db, clean); why != "" {
+		t.Fatalf("no failure on record: no hold, got %q", why)
+	}
+	// Unreadable failure memory holds.
+	bad, _ := store.Open(t.TempDir())
+	if err := os.WriteFile(filepath.Join(bad.DataDir, "failed-applies.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if erroredScanHold(db, bad) == "" {
+		t.Fatal("unreadable failure memory must hold")
+	}
+}
+
+// Item 4: a Trivy report with no Results, or a Grype report with no matches
+// field, is not a clean scan: a pinned update is blocked, never applied.
+func TestU10n_EmptyScannerReportBlocks(t *testing.T) {
+	ref := pinnedRef(u10eResult(types.RiskSafe))
+	reports := map[string]struct {
+		src  func(dir string) cve.Source
+		body string
+	}{
+		"trivy no Results":   {func(d string) cve.Source { return cve.TrivyDirSource{Dir: d} }, `{"ArtifactName":"` + ref + `"}`},
+		"trivy null Results": {func(d string) cve.Source { return cve.TrivyDirSource{Dir: d} }, `{"ArtifactName":"` + ref + `","Results":null}`},
+		"trivy [] Results":   {func(d string) cve.Source { return cve.TrivyDirSource{Dir: d} }, `{"ArtifactName":"` + ref + `","Results":[]}`},
+		"grype no matches":   {func(d string) cve.Source { return cve.GrypeDirSource{Dir: d} }, `{"source":{"target":{"userInput":"` + ref + `"}}}`},
+	}
+	for name, tc := range reports {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "r.json"), []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			st, _ := store.Open(t.TempDir())
+			approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
+			gate := scanGate()
+			gate.Vulns = tc.src(dir)
+			stub := u10eStub(docker.HealthHealthy)
+			out := applyEligibleUpdates(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, u10eUpdater(stub), st, nil, quietLogger(), gate, api.NewMetrics(), nil)
+			if oc := out["sonarr"]; !oc.Blocked || atomic.LoadInt32(&stub.pulls) != 0 {
+				t.Fatalf("an empty report must block, got %+v pulls=%d", oc, stub.pulls)
+			}
+		})
+	}
+}
+
+// Item 5: the failure memory is keyed by digest. A container recreated under
+// a new name and ID (a compose project rename, say) still finds the digest
+// held, and so does another container that would move onto it.
+func TestU10n_FailureHoldFollowsDigestNotName(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC().Add(-time.Hour))
+	stub := u10eStub(docker.HealthUnhealthy)
+	upd := u10eUpdater(stub)
+	r := u10eResult(types.RiskSafe)
+	if oc := applyEligibleUpdates(context.Background(), []scanner.Result{r}, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)["sonarr"]; !oc.RolledBack {
+		t.Fatalf("setup: must roll back, got %+v", oc)
+	}
+	rec, err := st.LookupFailedDigest(u10eDigest)
+	if err != nil || rec == nil || rec.ContainerID != "old-id" || rec.ContainerName != "sonarr" {
+		t.Fatalf("the failure must record container ID and name: %+v %v", rec, err)
+	}
+	renamed := r
+	renamed.Container.ID, renamed.Container.Name = "new-id", "media-sonarr-1"
+	approveAt(t, st, "media-sonarr-1", u10eDigest, time.Now().UTC().Add(-time.Minute)) // approved before the failure
+	if tier, why := applyEligibility(renamed, st, scanGate()); tier != tierFailedHold || !strings.Contains(why, "on container sonarr") {
+		t.Fatalf("renamed container must stay held, got %v %q", tier, why)
+	}
+	approveAt(t, st, "media-sonarr-1", u10eDigest, time.Now().UTC().Add(time.Second))
+	if tier, _ := applyEligibility(renamed, st, scanGate()); tier != tierPinned {
+		t.Fatal("a re-approval after the failure releases it")
+	}
+}

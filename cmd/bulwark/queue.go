@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -65,8 +66,8 @@ distinct registry digest re-opens the question.
 
 Subcommands:
   list     Show pending REVIEW updates and recorded decisions
-  approve  Mark a container's latest pending update as approved
-  reject   Mark a container's latest pending update as rejected
+  approve  Approve the pending update you reviewed (--digest required)
+  reject   Reject a container's pending update
   forget   Remove a single decision (re-opens the question)
   clear    Remove all decisions (next scan re-notifies everything)
 
@@ -138,15 +139,16 @@ func cmdQueueList(args []string, stdout, stderr io.Writer, deps queueDeps) error
 		return nil
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "CONTAINER\tLEVEL\tVERSION\tDECISION\tNOTE")
+	fmt.Fprintln(tw, "CONTAINER\tLEVEL\tVERSION\tDECISION\tDIGEST\tNOTE")
 	for _, r := range rows {
 		version := r.From + " → " + r.To
 		if r.From == "" && r.To == "" {
 			version = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+		// The full digest: `queue approve --digest` binds to exactly this.
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
 			r.Container, nonEmpty(r.Level, "-"), version,
-			r.Decision, nonEmpty(r.Note, ""),
+			r.Decision, nonEmpty(r.RegistryDigest, "-"), nonEmpty(r.Note, ""),
 		)
 	}
 	return tw.Flush()
@@ -238,12 +240,20 @@ func buildQueueRows(st *store.Store, showAll bool) ([]queueRow, error) {
 // cmdQueueDecision implements both `queue approve` and `queue reject`. It
 // resolves the container name to its most recent pending update from scan
 // history, then writes the decision.
+//
+// An approval binds to the digest the reviewer confirmed, never to "whatever
+// the tag points at now": approve requires --digest, and it must be the
+// pending digest exactly. If a newer scan found another digest under the same
+// tag after the review, the approval is refused instead of silently covering
+// an image nobody looked at. A reject may omit --digest (a veto of the
+// pending update is the safe direction), but a given one must match too.
 func cmdQueueDecision(args []string, stdout, stderr io.Writer, deps queueDeps, decision store.ApprovalDecision) error {
 	verb := decision.String()
 	fs := flag.NewFlagSet("queue "+verb, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	note := fs.String("note", "", "optional reason recorded with the decision")
 	by := fs.String("by", os.Getenv("USER"), "name recorded as the decision-maker")
+	digest := fs.String("digest", "", "the full registry digest you reviewed (sha256:...); required to approve")
 	fs.String("data-dir", os.Getenv("BULWARK_DATA_DIR"), "directory holding persistent state")
 	if err := fs.Parse(args); err != nil {
 		return errUsage
@@ -287,6 +297,9 @@ func cmdQueueDecision(args []string, stdout, stderr io.Writer, deps queueDeps, d
 	}
 	if match == nil {
 		return fmt.Errorf("queue: no pending update found for container %q in the latest scan", container)
+	}
+	if err := confirmReviewedDigest(decision, strings.TrimSpace(*digest), match.RegistryDigest); err != nil {
+		return fmt.Errorf("queue: %s: %w", container, err)
 	}
 
 	rec := store.ApprovalRecord{
@@ -371,5 +384,22 @@ func cmdQueueClear(args []string, stdout, stderr io.Writer, deps queueDeps) erro
 		return err
 	}
 	fmt.Fprintf(stdout, "cleared %d decision(s); next scan re-evaluates every pending update.\n", len(before))
+	return nil
+}
+
+// confirmReviewedDigest checks the digest a reviewer confirmed against the
+// pending one. Approve requires it; reject accepts it empty. A given digest
+// must equal the pending digest exactly (no prefix matching: a short prefix
+// can be collided by whoever controls the registry).
+func confirmReviewedDigest(decision store.ApprovalDecision, reviewed, pending string) error {
+	if reviewed == "" {
+		if decision == store.DecisionApproved {
+			return fmt.Errorf("--digest is required: pass the full digest you reviewed (the pending update is %s; see `bulwark queue list`)", pending)
+		}
+		return nil
+	}
+	if reviewed != pending {
+		return fmt.Errorf("the pending update is now %s, not the %s you reviewed: a newer image was found under the same tag; review it and decide again", pending, reviewed)
+	}
 	return nil
 }

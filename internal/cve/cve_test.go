@@ -120,3 +120,33 @@ func TestSecurityAssessmentSummary(t *testing.T) {
 		t.Errorf("empty summary = %q, want \"\"", empty)
 	}
 }
+
+// U10n: a Trivy report with no Results analysed nothing; it is an error, not
+// a clean scan, both from the parser and from the report-dir source.
+func TestTrivy_NoResultsIsNotClean(t *testing.T) {
+	const ref = "ghcr.io/owner/app:1@sha256:feed"
+	for name, body := range map[string]string{
+		"absent": `{"ArtifactName":"` + ref + `"}`,
+		"null":   `{"ArtifactName":"` + ref + `","Results":null}`,
+		"empty":  `{"ArtifactName":"` + ref + `","Results":[]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, v, err := ParseTrivyReport([]byte(body)); err == nil || v != nil {
+				t.Fatalf("parse: want error, got %v %v", v, err)
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "r.json"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			v, err := TrivyDirSource{Dir: dir}.Vulns(context.Background(), ref)
+			if err == nil || v != nil || errors.Is(err, ErrNoReport) {
+				t.Fatalf("source: want a non-ErrNoReport error, got %v %v", v, err)
+			}
+		})
+	}
+	// A clean scan lists its targets with no vulnerabilities: clean, no error.
+	clean := `{"ArtifactName":"` + ref + `","Results":[{"Target":"app (alpine 3.20)","Class":"os-pkgs","Type":"alpine"}]}`
+	if _, v, err := ParseTrivyReport([]byte(clean)); err != nil || len(v) != 0 {
+		t.Fatalf("clean report: %v %v", v, err)
+	}
+}

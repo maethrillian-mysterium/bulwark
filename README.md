@@ -357,7 +357,10 @@ bulwark check lscr.io/linuxserver/sonarr:4.0.9-ls45 4.0.10-ls46 | jq '.level'
 
 # Approval queue: a decision silences notifications about a specific
 # (container, image-digest) pair until the next distinct registry digest.
-bulwark queue approve sonarr --note "tested in dev" --data-dir ./data
+# Approve binds to the digest you reviewed (shown by `queue list`); if a newer
+# image appeared under the tag since, the approval is refused.
+bulwark queue list --data-dir ./data
+bulwark queue approve sonarr --digest sha256:<digest> --note "tested in dev" --data-dir ./data
 
 # Snapshot management. Restore + prune are guarded by --yes (destructive).
 bulwark snapshot list /var/lib/sonarr --config ./bulwark.yaml
@@ -570,7 +573,7 @@ GET    /api/v1/scans               List recent scans (limit query)
 GET    /api/v1/scans/{id}          Full scan record (id="latest" for most recent)
 POST   /api/v1/scans               Trigger an immediate scan (202 Accepted)
 GET    /api/v1/queue               Pending + decided approval rows
-POST   /api/v1/queue               Approve or reject a decision
+POST   /api/v1/queue               Approve or reject (approve needs the reviewed registry_digest)
 DELETE /api/v1/queue/{container}   Forget all decisions for a container
 GET    /api/v1/notifications       Notification dedup state
 DELETE /api/v1/notifications       Clear dedup state (force re-notify)

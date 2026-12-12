@@ -47,12 +47,25 @@ func vulnsFromReport(rep trivyReport) []Vuln {
 	return out
 }
 
+// errTrivyNoResults: a Trivy report with no Results analysed nothing. Trivy
+// lists one Result per scanned target (the OS packages, each language
+// lockfile) even when that target has no vulnerabilities, so a report without
+// any is an image Trivy could not analyse (no detectable OS or packages) or a
+// truncated file. Either way the image is unknown, not clean.
+func errTrivyNoResults(name string) error {
+	return fmt.Errorf("cve: trivy report for %q has no Results (nothing was analysed, or the file is truncated) - unknown, not clean", name)
+}
+
 // ParseTrivyReport parses one Trivy JSON report, returning the artifact name
-// it describes and the de-duplicated vulnerabilities it contains.
+// it describes and the de-duplicated vulnerabilities it contains. A report
+// with no Results is an error (fail closed), never an empty clean list.
 func ParseTrivyReport(data []byte) (artifact string, vulns []Vuln, err error) {
 	var rep trivyReport
 	if err := json.Unmarshal(data, &rep); err != nil {
 		return "", nil, fmt.Errorf("cve: parse trivy report: %w", err)
+	}
+	if len(rep.Results) == 0 {
+		return rep.ArtifactName, nil, errTrivyNoResults(rep.ArtifactName)
 	}
 	return rep.ArtifactName, vulnsFromReport(rep), nil
 }
@@ -66,7 +79,9 @@ type TrivyDirSource struct {
 }
 
 // Vulns scans the report directory for a report describing ref and returns its
-// vulnerabilities. No matching report yields ErrNoReport: the image was not scanned.
+// vulnerabilities. No matching report yields ErrNoReport: the image was not
+// scanned. A matching report with no Results yields an error too: nothing was
+// analysed, so the image is unknown, not clean.
 func (t TrivyDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, error) {
 	if t.Dir == "" {
 		return nil, fmt.Errorf("cve: trivy report_dir is empty")
@@ -91,6 +106,9 @@ func (t TrivyDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, error) {
 			continue
 		}
 		if matchArtifact(ref, rep.ArtifactName, rep.Metadata.RepoDigests, rep.Metadata.RepoTags) {
+			if len(rep.Results) == 0 {
+				return nil, errTrivyNoResults(ref)
+			}
 			return vulnsFromReport(rep), nil
 		}
 	}

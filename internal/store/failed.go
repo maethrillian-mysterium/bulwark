@@ -8,35 +8,51 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 )
 
 // Failed-apply memory. An update that failed or rolled back must not be
 // retried on the next cycle: every retry stops the service, snapshots,
 // recreates, fails and restores again. The apply pipeline records each failed
-// (container, digest) pair here and holds that digest until a human approves
-// it again (an approval decided AFTER the failure).
+// update here and holds that digest until a human approves it again (an
+// approval decided AFTER the failure).
 //
 // The file lives at <DataDir>/failed-applies.json. Reads fail closed: a file
 // that exists but cannot be read or parsed is an error, and the caller holds
 // the update rather than treating the state as "never failed".
-
-// FailedApplyKey identifies one failed update: the container NAME (stable
-// across the rollback and across Compose recreates, unlike the container ID)
-// and the registry digest that failed.
-type FailedApplyKey struct {
-	ContainerName  string `json:"container_name"`
-	RegistryDigest string `json:"registry_digest"`
-}
+//
+// A hold is keyed by the registry DIGEST: an image that failed or rolled back
+// is held for every container that would move onto it, not only the one it
+// failed on, and a container that is renamed or recreated under another name
+// or ID cannot shed the hold. The container ID and name are kept to report
+// where it failed and to find a container's own failures when its scan errors
+// and no candidate digest is known (FailedAppliesForContainer).
+//
+// Writers in different processes (the daemon and `bulwark scan --apply`
+// sharing one data dir) serialise on an flock of <DataDir>/failed-applies.lock,
+// so neither can drop the other's record. Readers need no lock: the file is
+// replaced atomically by rename.
 
 // FailedApplyRecord is the persisted form of one failed update.
 type FailedApplyRecord struct {
-	FailedApplyKey
-	Image      string    `json:"image,omitempty"`
-	RolledBack bool      `json:"rolled_back,omitempty"`
-	Detail     string    `json:"detail,omitempty"`
-	FailedAt   time.Time `json:"failed_at"`
-	Attempts   int       `json:"attempts"`
+	// ContainerID and ContainerName identify the container the update failed
+	// on. At least one is required; both are recorded when known. Files
+	// written before the ID was recorded carry the name only.
+	ContainerID    string    `json:"container_id,omitempty"`
+	ContainerName  string    `json:"container_name"`
+	RegistryDigest string    `json:"registry_digest"`
+	Image          string    `json:"image,omitempty"`
+	RolledBack     bool      `json:"rolled_back,omitempty"`
+	Detail         string    `json:"detail,omitempty"`
+	FailedAt       time.Time `json:"failed_at"`
+	Attempts       int       `json:"attempts"`
+}
+
+// sameContainer reports whether r was recorded for the container with the
+// given ID or name (either matching is enough).
+func (r FailedApplyRecord) sameContainer(id, name string) bool {
+	return (id != "" && r.ContainerID == id) || (name != "" && r.ContainerName == name)
 }
 
 const failedSchemaVersion = 1
@@ -46,12 +62,34 @@ type failedFile struct {
 	Entries []FailedApplyRecord `json:"entries"`
 }
 
-// failedMu serialises the load-modify-write of the failed-applies file, so two
-// overlapping cycles in one process cannot drop each other's record.
+// failedMu serialises the load-modify-write within one process; the flock
+// (lockFailed) serialises it across processes.
 var failedMu sync.Mutex
 
 func (s *Store) failedPath() string {
 	return filepath.Join(s.DataDir, "failed-applies.json")
+}
+
+func (s *Store) failedLockPath() string {
+	return filepath.Join(s.DataDir, "failed-applies.lock")
+}
+
+// lockFailed takes an exclusive advisory lock (flock) on the failed-applies
+// lock file and returns the function that releases it. bulwark ships for
+// Linux only; flock is also available on the BSDs and macOS.
+func (s *Store) lockFailed() (func(), error) {
+	f, err := os.OpenFile(s.failedLockPath(), os.O_RDWR|os.O_CREATE, 0o600) // #nosec G304 -- fixed name under the data dir
+	if err != nil {
+		return nil, fmt.Errorf("store: open failed-applies lock: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil { // #nosec G115 -- a file descriptor fits in int
+		_ = f.Close()
+		return nil, fmt.Errorf("store: lock failed applies: %w", err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) // #nosec G115 -- a file descriptor fits in int
+		_ = f.Close()
+	}, nil
 }
 
 func (s *Store) loadFailed() ([]FailedApplyRecord, error) {
@@ -72,21 +110,27 @@ func (s *Store) loadFailed() ([]FailedApplyRecord, error) {
 	return f.Entries, nil
 }
 
-// RecordFailedApply remembers that rec's (container, digest) failed. A repeat
-// failure of the same pair updates the time and detail and bumps Attempts.
-// A nil receiver is a no-op.
+// RecordFailedApply remembers that rec's digest failed on rec's container. A
+// repeat failure of the same digest on the same container (same ID or same
+// name) updates the time and detail and bumps Attempts. A nil receiver is a
+// no-op.
 func (s *Store) RecordFailedApply(rec FailedApplyRecord) error {
 	if s == nil {
 		return nil
 	}
-	if rec.ContainerName == "" || rec.RegistryDigest == "" {
-		return errors.New("store: RecordFailedApply requires ContainerName and RegistryDigest")
+	if rec.RegistryDigest == "" || (rec.ContainerID == "" && rec.ContainerName == "") {
+		return errors.New("store: RecordFailedApply requires RegistryDigest and a ContainerID or ContainerName")
 	}
 	if rec.FailedAt.IsZero() {
 		rec.FailedAt = time.Now().UTC()
 	}
 	failedMu.Lock()
 	defer failedMu.Unlock()
+	unlock, err := s.lockFailed()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	entries, err := s.loadFailed()
 	if err != nil {
 		return err
@@ -94,10 +138,16 @@ func (s *Store) RecordFailedApply(rec FailedApplyRecord) error {
 	rec.Attempts = 1
 	found := false
 	for i, e := range entries {
-		if e.FailedApplyKey != rec.FailedApplyKey {
+		if e.RegistryDigest != rec.RegistryDigest || !e.sameContainer(rec.ContainerID, rec.ContainerName) {
 			continue
 		}
 		rec.Attempts = e.Attempts + 1
+		if rec.ContainerID == "" {
+			rec.ContainerID = e.ContainerID
+		}
+		if rec.ContainerName == "" {
+			rec.ContainerName = e.ContainerName
+		}
 		entries[i] = rec
 		found = true
 		break
@@ -116,23 +166,45 @@ func (s *Store) RecordFailedApply(rec FailedApplyRecord) error {
 	return writeAtomic(s.failedPath(), data, 0o600)
 }
 
-// LookupFailedApply returns the failure record for key, or nil when that
-// (container, digest) never failed. A non-nil error means the state is
-// UNKNOWN (unreadable or corrupt file); callers gating an apply on it must
-// hold the update. A nil receiver returns (nil, nil).
-func (s *Store) LookupFailedApply(key FailedApplyKey) (*FailedApplyRecord, error) {
-	if s == nil {
+// LookupFailedDigest returns the newest failure record of digest on ANY
+// container, or nil when that digest never failed. A non-nil error means the
+// state is UNKNOWN (unreadable or corrupt file); callers gating an apply on
+// it must hold the update. A nil receiver returns (nil, nil).
+func (s *Store) LookupFailedDigest(digest string) (*FailedApplyRecord, error) {
+	if s == nil || digest == "" {
 		return nil, nil
 	}
 	entries, err := s.loadFailed()
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range entries {
-		if e.FailedApplyKey == key {
-			rec := e
-			return &rec, nil
+	var newest *FailedApplyRecord
+	for i := range entries {
+		e := entries[i]
+		if e.RegistryDigest == digest && (newest == nil || e.FailedAt.After(newest.FailedAt)) {
+			newest = &e
 		}
 	}
-	return nil, nil
+	return newest, nil
+}
+
+// FailedAppliesForContainer returns every failure recorded on the container
+// with the given ID or name (either matching is enough), newest first. Errors
+// as LookupFailedDigest. A nil receiver returns (nil, nil).
+func (s *Store) FailedAppliesForContainer(id, name string) ([]FailedApplyRecord, error) {
+	if s == nil || (id == "" && name == "") {
+		return nil, nil
+	}
+	entries, err := s.loadFailed()
+	if err != nil {
+		return nil, err
+	}
+	var out []FailedApplyRecord
+	for _, e := range entries {
+		if e.sameContainer(id, name) {
+			out = append(out, e)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].FailedAt.After(out[j].FailedAt) })
+	return out, nil
 }
