@@ -370,6 +370,9 @@ What to check:
 
 Bulwark applies updates in a Compose stack in dependency-first
 order; if a dep fails, peers in the same stack are stack-skipped.
+A held container (trust gate, snapshot hold, unusable `bulwark.*`
+labels) holds its whole stack: every peer is stack-skipped, whatever
+its dependency order.
 
 ```yaml
 # uat-compose.yaml
@@ -448,8 +451,9 @@ schedule:
 # is gated.
 bulwark run --config ./bulwark.yaml --data-dir ./data --apply
 
-# Dry-run: full pipeline through eligibility + notification, but
-# the updater is NEVER invoked. Audit events tagged "dry-run".
+# Dry-run: full pipeline through eligibility, the trust gate,
+# snapshot target and stack holds + notification, but the updater
+# is NEVER invoked. Audit events tagged "dry-run".
 bulwark run --config ./bulwark.yaml --data-dir ./data --apply --dry-run
 
 # Manual trigger via the API (runs an immediate scan).
@@ -463,7 +467,10 @@ What to check:
   skipping apply phase". Notifications still fire so you see
   pending work.
 - `--dry-run`: `docker ps` shows zero new containers. `bulwark
-  audit` rows have `"detail": "dry-run"`.
+  audit` rows have `"detail": "dry-run"` (or start with
+  `dry-run: ` for holds, stack-skips, break-glass and would-block
+  entries); a container that would be held is
+  reported as held, not as "would apply".
 - `POST /api/v1/scans`: returns 202 immediately; the new scan
   appears in `bulwark history list` within seconds.
 

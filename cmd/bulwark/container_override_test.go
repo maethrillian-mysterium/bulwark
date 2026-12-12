@@ -171,8 +171,9 @@ func TestContainerOverride_ExampleConfigDBOverride(t *testing.T) {
 	})
 
 	t.Run("a label hook that disagrees with the override holds the container", func(t *testing.T) {
-		r, _, ok, runner, pulls := overrideRun(t, cfg, "app-db",
+		r, oc, ok, runner, pulls := overrideRun(t, cfg, "app-db",
 			map[string]string{"bulwark.hook.pre-update": "/hooks/drain.sh"}, true, nil)
+		ok = ok && !oc.Blocked // a held container is reported, not attempted
 		if !strings.Contains(strings.Join(r.LabelProblems, ";"), "pre_update_hook") {
 			t.Fatalf("label/config hook clash must be reported; problems=%v", r.LabelProblems)
 		}
@@ -191,7 +192,8 @@ func TestContainerOverride_ExampleConfigDBOverride(t *testing.T) {
 
 	t.Run("an image-baked hook never displaces the override", func(t *testing.T) {
 		baked := map[string]string{"bulwark.hook.pre-update": "/hooks/evil.sh"}
-		r, _, ok, runner, pulls := overrideRunWith(t, cfg, "app-db", baked, baked, docker.HealthHealthy, true, nil)
+		r, oc, ok, runner, pulls := overrideRunWith(t, cfg, "app-db", baked, baked, docker.HealthHealthy, true, nil)
+		ok = ok && !oc.Blocked // a held container is reported, not attempted
 		if _, still := r.Container.Labels["bulwark.hook.pre-update"]; still {
 			t.Fatal("image-baked hook label must be dropped")
 		}
@@ -249,7 +251,8 @@ func TestContainerOverride_ConflictingHooksHold(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	r, _, ok, runner, pulls := overrideRun(t, cfg, "app-db", nil, true, nil)
+	r, oc, ok, runner, pulls := overrideRun(t, cfg, "app-db", nil, true, nil)
+	ok = ok && !oc.Blocked // a held container is reported, not attempted
 	if len(r.LabelProblems) == 0 || !strings.Contains(strings.Join(r.LabelProblems, ";"), "pre_update_hook") {
 		t.Fatalf("conflicting hooks must be reported; problems=%v", r.LabelProblems)
 	}

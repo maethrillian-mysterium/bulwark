@@ -17,7 +17,6 @@ import (
 	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/hooks"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/internal/releasenotes"
@@ -25,6 +24,7 @@ import (
 	"github.com/ranklancer/bulwark/internal/snapshot"
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/internal/verify"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -192,6 +192,7 @@ Flags:`)
 	}
 
 	var upd *updater.Updater
+	var verifyGate *verify.Gate
 	if *apply {
 		// scan.go's one-shot CLI doesn't have a daemon-owned configstore;
 		// pass nil so only yaml is consulted. Enforced before the client
@@ -206,29 +207,27 @@ Flags:`)
 		// *docker.Client provides. Production paths construct a real client
 		// when --apply is set; tests inject one via deps.
 		if dc, ok := dockerClient.(*docker.Client); ok {
-			upd = &updater.Updater{
-				Docker:        dc,
-				Snapshots:     snapBackend,
-				Hooks:         hooks.ExecRunner{HooksRoot: hooksRoot(loaded)},
-				Logger:        logger,
-				HealthTimeout: *healthTimeout,
-			}
-			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"))
+			var err error
+			upd, err = newApplyUpdater(dc, snapBackend, loaded, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
 			if err != nil {
 				return fmt.Errorf("scan: health settings: %w", err)
-			}
-			hs.applyTo(upd)
-			// verify-before-pull (the verify-before-pull design): --apply must respect the same trust
-			// gate the daemon uses; without this, scan --apply would silently
-			// pull unverified images.
-			if err := attachVerifyGate(upd, loaded); err != nil {
-				return fmt.Errorf("scan: verify: %w", err)
 			}
 		} else if deps.Updater != nil {
 			upd = deps.Updater
 		} else {
 			return errors.New("scan: --apply requires a real Docker client; pass --docker-host or run inside a container with the socket mounted")
 		}
+		// verify-before-pull (the verify-before-pull design): --apply must
+		// respect the same trust gate the daemon uses; without this, scan
+		// --apply would silently pull unverified images. The same gate is
+		// the deploy-time check of the apply phase, as in `bulwark run`: a
+		// block holds the container (and its compose stack) before anything
+		// is pulled, and dry-run previews the verdict.
+		g, err := attachVerifyGate(upd, loaded)
+		if err != nil {
+			return fmt.Errorf("scan: verify: %w", err)
+		}
+		verifyGate = g
 	}
 
 	logger.Info("starting scan", "all", *all, "concurrency", *concurrency, "store", st != nil, "apply", *apply, "dry_run", *dryRun)
@@ -240,6 +239,7 @@ Flags:`)
 		Updater:            upd,
 		Apply:              *apply,
 		DryRun:             *dryRun,
+		Gate:               verifyGate,
 		MaintenanceWindows: parseMaintenanceWindows(loaded, logger),
 		DigestBuffer:       deps.DigestBuffer,
 		Now:                now,
@@ -882,18 +882,16 @@ func isLikelyTTY(w io.Writer) bool {
 }
 
 // attachVerifyGate wires the verify-before-pull trust gate onto upd when the
-// config enables verification, so `scan --apply` cannot silently bypass the
-// gate the daemon uses. It is a no-op when upd or loaded is nil or when
-// verification is disabled, and fails closed (returns the error) on a broken
-// gate build.
-func attachVerifyGate(upd *updater.Updater, loaded *config.Config) error {
+// config enables verification, and returns it (nil when disabled) so the
+// apply phase uses the same gate as its deploy-time check.
+func attachVerifyGate(upd *updater.Updater, loaded *config.Config) (*verify.Gate, error) {
 	if upd == nil || loaded == nil || !loaded.Verify.Enabled {
-		return nil
+		return nil, nil
 	}
 	gate, err := buildVerifyGate(loaded)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	upd.Verify = gate
-	return nil
+	return gate, nil
 }

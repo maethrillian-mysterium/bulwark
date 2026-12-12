@@ -19,7 +19,6 @@ import (
 	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/hooks"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/reconcile"
 	"github.com/ranklancer/bulwark/internal/registry"
@@ -279,15 +278,6 @@ Flags:`)
 	// If --apply is set we need a concrete *docker.Client (write methods).
 	// Tests inject deps.Updater; production constructs one when dockerClient
 	// is the real *docker.Client we built earlier.
-	// Load the host's mount table once at startup so auto-snapshot
-	// inference doesn't re-stat /proc/mounts on every apply. Failures
-	// are logged + downgraded — auto-inference silently falls back to
-	// "no target inferred" when the table is unavailable.
-	mountTable, mtErr := detect.LoadMountTable()
-	if mtErr != nil {
-		logger.Warn("run: load mount table failed; auto-snapshot disabled", "err", mtErr)
-	}
-
 	snapBackend, snapErr := enforceSnapshotApply(*apply, loaded, configStore, logger)
 	if snapErr != nil {
 		return fmt.Errorf("run: %w", snapErr)
@@ -295,19 +285,11 @@ Flags:`)
 	var upd *updater.Updater
 	if *apply {
 		if dc, ok := dockerClient.(*docker.Client); ok {
-			upd = &updater.Updater{
-				Docker:        dc,
-				Snapshots:     snapBackend,
-				Hooks:         hooks.ExecRunner{HooksRoot: hooksRoot(loaded)},
-				Logger:        logger,
-				HealthTimeout: *healthTimeout,
-				MountTable:    mountTable,
-			}
-			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"))
+			var err error
+			upd, err = newApplyUpdater(dc, snapBackend, loaded, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
 			if err != nil {
 				return fmt.Errorf("run: health settings: %w", err)
 			}
-			hs.applyTo(upd)
 		} else if deps.Updater != nil {
 			upd = deps.Updater
 		} else {
@@ -358,7 +340,7 @@ Flags:`)
 		upd.Verify = verifyGate
 	}
 
-	scanJob := func(ctx context.Context) error {
+	scans := serializeScans(func(ctx context.Context) error {
 		if dockerClient == nil {
 			return nil
 		}
@@ -374,8 +356,8 @@ Flags:`)
 			effectiveClassifier = effective.ClassifierConfig()
 		}
 		// Health settings: push the merged health.* values onto the
-		// long-lived Updater. Scans run sequentially in a single
-		// goroutine, so this write is race-free in practice; the
+		// long-lived Updater. serializeScans runs one cycle at a time
+		// (scheduler and manual trigger alike), so this write is race-free; the
 		// updater reads these fresh in its waitForHealthy helper.
 		// Precedence for the timeout: explicit --health-timeout > dashboard
 		// (UI) override > config file > built-in default.
@@ -450,7 +432,8 @@ Flags:`)
 			"security_urgent", securityUrgent,
 		)
 		return nil
-	}
+	})
+	scanJob := scans.Run
 
 	// digestJob is the cron-driven flush that runs in its own scheduler
 	// goroutine when digest mode is configured.
@@ -549,8 +532,8 @@ Flags:`)
 		Logger:           logger,
 		Auth:             wrappedAuth,
 		Sessions:         sessions,
-		SessionInnerAuth: auth,    // bare; cookie can't renew itself
-		TriggerScan:      scanJob, // POST /api/v1/scans queue-jumps the next periodic firing
+		SessionInnerAuth: auth,         // bare; cookie can't renew itself
+		TriggerScan:      scans.TryRun, // POST /api/v1/scans queue-jumps the next periodic firing; skipped while a scan runs
 		Dispatcher:       dispatcher,
 		Registry:         notifierRegistry,
 		LoadedConfig:     loaded,
@@ -563,6 +546,9 @@ Flags:`)
 		// classification changes propagate automatically; the only
 		// subsystem that needs a kick is the cron scheduler.
 		PinnedSettings: pinnedSettings(schedFlags, flagPassed(fs, "health-timeout"), flagPassed(fs, "v")),
+		CheckEffective: func(c *config.Config) error {
+			return checkHealthWithFlag(c, *healthTimeout, flagPassed(fs, "health-timeout"))
+		},
 		ReloadConfig: func() {
 			if schedulerSetCron == nil || configStore == nil {
 				return
@@ -899,6 +885,62 @@ func resolveHealth(effective *config.Config, flagTimeout time.Duration, flagSet 
 	}
 	out.HealthSettings = hs
 	return out, nil
+}
+
+// errScanRunning is returned by a manual scan trigger while a scan runs.
+var errScanRunning = errors.New("a scan is already running; this trigger was skipped")
+
+// serializedScans makes scan cycles run one at a time. The scheduler and
+// POST /api/v1/scans both run the scan job; without this a manual scan
+// could overlap a scheduled one and apply (or roll back) the same
+// container twice, and both would write the shared updater's health
+// settings.
+type serializedScans struct {
+	sem chan struct{}
+	job func(context.Context) error
+}
+
+func serializeScans(job func(context.Context) error) *serializedScans {
+	return &serializedScans{sem: make(chan struct{}, 1), job: job}
+}
+
+// Run waits for a running cycle (the scheduler), giving up when ctx ends.
+func (s *serializedScans) Run(ctx context.Context) error {
+	select {
+	case s.sem <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for the running scan: %w", ctx.Err())
+	}
+	defer func() { <-s.sem }()
+	return s.job(ctx)
+}
+
+// TryRun runs a cycle only when none is running (a manual trigger): the
+// running cycle is already current, and queueing triggers behind it would
+// pile up goroutines and start each scan with part of its deadline spent.
+func (s *serializedScans) TryRun(ctx context.Context) error {
+	select {
+	case s.sem <- struct{}{}:
+	default:
+		return errScanRunning
+	}
+	defer func() { <-s.sem }()
+	return s.job(ctx)
+}
+
+// checkHealthWithFlag reports whether the health settings of c still work
+// with the --health-timeout flag the daemon was started with. When the flag
+// pins the timeout, a dashboard interval/threshold/grace that only fits a
+// longer timeout would otherwise be accepted and then dropped at every
+// scan (resolveHealth fails and the previous values stay in effect).
+func checkHealthWithFlag(c *config.Config, flagTimeout time.Duration, flagSet bool) error {
+	if _, err := resolveHealth(c, flagTimeout, flagSet); err != nil {
+		if flagSet {
+			return fmt.Errorf("%w (health.timeout is pinned to %s by the --health-timeout command-line flag)", err, flagTimeout)
+		}
+		return err
+	}
+	return nil
 }
 
 // checkHealthTimeoutFlag bounds --health-timeout like health.timeout and

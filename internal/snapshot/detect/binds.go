@@ -101,14 +101,6 @@ func parseBindEntry(entry string) (BindMount, bool) {
 	return BindMount{Source: src, Destination: dest, ReadOnly: ro}, true
 }
 
-// InferTargetFromBinds returns the single snapshot target the
-// container's writable binds resolve to (see ResolveTarget), ignoring
-// other containers. ok is false when there is none or more than one.
-func InferTargetFromBinds(binds []BindMount, tbl *MountTable) (target string, ok bool) {
-	t, err := ResolveTarget(binds, nil, tbl, "")
-	return t, err == nil
-}
-
 // ErrNoTarget means none of the container's writable bind mounts lives
 // on a filesystem bulwark can snapshot (or the host path could not be
 // mapped).
