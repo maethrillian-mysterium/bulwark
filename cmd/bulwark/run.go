@@ -402,6 +402,10 @@ Flags:`)
 			CVE:           cveSource,
 			CVEThreshold:  cveThreshold,
 			TrustedLabels: trusted,
+			Now:           deps.Now,
+		}
+		if st != nil {
+			scn.FirstSeen = st.FirstSeen
 		}
 		// snapshotOverrides lets the apply pipeline read per-container
 		// UI overrides from the configstore. A nil configstore yields

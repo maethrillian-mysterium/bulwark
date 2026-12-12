@@ -45,6 +45,7 @@ var notImplemented = []notImplementedKey{
 	{"overrides.stacks.*.health_timeout", "per-stack health timeout"},
 	{"overrides.stacks.*.snapshot_dataset", "per-stack snapshot dataset"},
 	{"overrides.stacks.*.classification_policy", "per-stack classification policy"},
+	{"overrides.stacks.*.cooldown", "per-stack cooldown (use cooldown.min_age or overrides.containers.*.cooldown)"},
 
 	// Shoutrrr notification URLs.
 	{"notifications.shoutrrr", "shoutrrr notification channel"},
