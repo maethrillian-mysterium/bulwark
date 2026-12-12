@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -290,5 +291,42 @@ func TestDryRun_BlockedParentReportedAsHeld(t *testing.T) {
 	}
 	if stub.stops != 0 || stub.pulls != 0 {
 		t.Errorf("dry-run touched containers: stops=%d pulls=%d", stub.stops, stub.pulls)
+	}
+}
+
+func TestDependentsHoldReason_OwnContainerIsNotADependentsHold(t *testing.T) {
+	own := fmt.Errorf("%w: %w; update it by hand", updater.ErrDependentsUnverifiable, updater.ErrOwnNetnsParent)
+	got := dependentsHoldReason(own)
+	if strings.HasPrefix(got, "shared-network dependents:") || !strings.Contains(got, "bulwark's own container") || !strings.Contains(got, "by hand") {
+		t.Errorf("own-container reason = %q", got)
+	}
+	other := fmt.Errorf("%w: x is a leftover", updater.ErrDependentsUnverifiable)
+	if got := dependentsHoldReason(other); !strings.HasPrefix(got, "shared-network dependents: ") {
+		t.Errorf("reason = %q", got)
+	}
+}
+
+func TestApplyOne_LeftoverOldDependentWarnedInAudit(t *testing.T) {
+	st := openStore(t)
+	results, stub := ndPhase()
+	results = results[1:] // only the parent has an update
+	stub.failRemoveID = "d-id"
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, ndUpdater(stub), st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
+	if !out["parent"].Success {
+		t.Fatalf("parent: %+v", out["parent"])
+	}
+	events, err := st.ReadAudit(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range events {
+		if e.Container == "parent" && e.Action == store.ActionApplied && strings.Contains(e.Detail, "remove side-bulwark-old by hand") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no applied audit event warns about the leftover: %+v", events)
 	}
 }

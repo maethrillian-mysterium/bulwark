@@ -42,6 +42,16 @@ type applyOutcome struct {
 	Dependents     []updater.DependentResult
 }
 
+// dependentsHoldReason is the hold reason for an update refused by the
+// shared-network pre-flight. Bulwark's own container is a distinct case: it
+// is not about dependents at all.
+func dependentsHoldReason(err error) string {
+	if errors.Is(err, updater.ErrOwnNetnsParent) {
+		return "bulwark's own container (or one sharing its network namespace): update it by hand"
+	}
+	return "shared-network dependents: " + notifier.FailureReason(err)
+}
+
 // snapshotOverrideLookup yields the per-container override for the
 // given container name. nil-safe: a daemon running without a
 // configstore returns a zero override and the apply pipeline falls
@@ -270,7 +280,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		if rec.dryRun {
 			if err := u.CheckDependents(ctx, r.Container.ID); err != nil {
 				// The real run would refuse this update: report the hold.
-				detail := "shared-network dependents: " + notifier.FailureReason(err)
+				detail := dependentsHoldReason(err)
 				out[r.Container.Name] = applyOutcome{Blocked: true, HoldReason: detail, OldImage: r.Container.Image, NewImage: r.Reference.String()}
 				logger.Warn("apply (dry-run): would be blocked", "container", r.Container.Name, "reason", detail)
 				rec.record(r, store.ActionApplyBlocked, api.EventApplyBlocked, detail)
@@ -459,7 +469,7 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 	if res.DependentsBlocked {
 		// Nothing was touched: a hold re-evaluated every cycle, not a failure.
 		oc.Blocked = true
-		oc.HoldReason = "shared-network dependents: " + notifier.FailureReason(res.Err)
+		oc.HoldReason = dependentsHoldReason(res.Err)
 	}
 	if res.VerifyBlocked {
 		// The updater's own verify-before-pull refused the image: nothing
@@ -480,6 +490,10 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		ev.Detail = fmt.Sprintf("%s → %s", res.OldImage, res.NewImage)
 		if len(res.Dependents) > 0 {
 			ev.Detail += "; re-attached shared-network dependents: " + dependentNames(res.Dependents)
+		}
+		for _, w := range res.Warnings {
+			ev.Detail += "; WARNING: " + w
+			logger.Warn("apply: "+w, "container", r.Container.Name)
 		}
 		liveType = api.EventApplySuccess
 		logger.Info("apply: success", "container", r.Container.Name, "new_id", res.NewContainerID)

@@ -213,6 +213,8 @@ type Result struct {
 	// Dependents lists the shared-network dependents recreated onto the new
 	// container; set only when the update was applied.
 	Dependents []DependentResult
+	// Warnings are non-fatal conditions the operator should act on.
+	Warnings []string
 
 	Err error
 }
@@ -527,12 +529,13 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// Also re-lists right before the old parent is removed (race check).
 	results, late, cause, undoErr := u.repointDependents(ctx, insp, deps, newID, logger)
 	if cause != nil {
-		deps = append(deps, late...) // restarted after the rollback, like the rest
+		deps = append(deps, late...) // restarted after the rollback if running
 		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, cause, joinRollbackErrs(undoErr, rbErr))
 		return res
 	}
 	res.Dependents = results
+	res.Warnings = append(res.Warnings, dependentWarnings(results)...)
 
 	// --- 8. Cleanup: remove the preserved old container + snapshot --------
 	if err := u.Docker.RemoveContainer(ctx, insp.ID, true); err != nil {

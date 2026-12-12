@@ -96,6 +96,8 @@ type fakeDocker struct {
 	hook func(op string)
 	// removed lists the containers whose removal succeeded.
 	removed []string
+	// imageHook runs at the start of every InspectImage call.
+	imageHook func(ref string)
 	// healthUntil reports HealthStarting for a container ID until the time.
 	healthUntil map[string]time.Time
 }
@@ -179,6 +181,9 @@ func (f *fakeDocker) InspectContainer(_ context.Context, id string) (*docker.Con
 
 func (f *fakeDocker) InspectImage(_ context.Context, id string) (*docker.ImageInspect, error) {
 	f.ops = append(f.ops, "inspect-image:"+id)
+	if f.imageHook != nil {
+		f.imageHook(id)
+	}
 	if err := f.failurePoints["inspect-image"]; err != nil {
 		return nil, err
 	}

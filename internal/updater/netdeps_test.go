@@ -507,6 +507,7 @@ func TestNetDeps_MidUpdateJoinerWithoutDependentsFails(t *testing.T) {
 	u, fd := ndFixture(true)
 	fd.listed = []docker.Container{{ID: "p-id", Name: "app", NetworkMode: "default"}}
 	delete(fd.containers, "d-id")
+	fd.containers["n-id"] = sampleInspect("n-id", "latecomer", "example.com/late:1") // stopped
 	fd.listFn = func(call int) []docker.Container {
 		if call < 3 {
 			return fd.listed
@@ -629,5 +630,138 @@ func TestCheckDependents_ReadOnly(t *testing.T) {
 		if strings.HasPrefix(o, "stop:") || strings.HasPrefix(o, "pull:") || strings.HasPrefix(o, "create:") {
 			t.Errorf("CheckDependents mutated: %v", fd.ops)
 		}
+	}
+}
+
+// A dependent that was stopped at the pre-flight but started during the pull
+// must be restarted when the parent then rolls back early (no repoint ran).
+func TestNetDeps_StartedDuringPullRestartedOnEarlyRollback(t *testing.T) {
+	u, fd := ndFixture(false)
+	fd.healthByID = map[string]docker.HealthStatus{"new-app": docker.HealthUnhealthy}
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			fd.containers["d-id"].Running = true
+		}
+	}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if lastOpIndex(fd.ops, "start:d-id") < lastOpIndex(fd.ops, "start:p-id") {
+		t.Errorf("running dependent left on the dead network: %v", fd.ops)
+	}
+}
+
+// The reverse: a dependent the operator stopped meanwhile stays stopped.
+func TestNetDeps_StoppedDuringPullNotStartedOnEarlyRollback(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.healthByID = map[string]docker.HealthStatus{"new-app": docker.HealthUnhealthy}
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			fd.containers["d-id"].Running = false
+		}
+	}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "start:d-id") >= 0 || opIndex(fd.ops, "stop:d-id") >= 0 {
+		t.Errorf("a dependent the operator stopped was touched: %v", fd.ops)
+	}
+}
+
+// An untouched dependent that cannot be inspected at rollback time is not
+// confirmed restored: rollback_failed, never a clean rollback.
+func TestNetDeps_UntouchedDependentUninspectableIsRollbackFailed(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.healthByID = map[string]docker.HealthStatus{"new-app": docker.HealthUnhealthy}
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			delete(fd.containers, "d-id")
+		}
+	}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRollbackFailed || res.RolledBack || !errors.Is(res.Err, ErrRollbackFailed) {
+		t.Fatalf("outcome %s rolledBack %v err %v", res.Outcome, res.RolledBack, res.Err)
+	}
+}
+
+// The image is checked again right before the create: a tag that moves
+// between repointOne's first check and the create must not move the dependent.
+func TestNetDeps_ImageMovedBeforeCreateAborts(t *testing.T) {
+	u, fd := ndFixture(true)
+	calls := 0
+	fd.imageHook = func(ref string) {
+		if ref != ndDepImg {
+			return
+		}
+		calls++
+		// 1: pre-flight, 2: repointOne's first check, 3: right before create
+		if calls == 3 {
+			fd.imageIDs[ndDepImg] = "sha256:moved"
+		}
+	}
+	res := ndApply(u)
+	if calls < 3 {
+		t.Fatalf("only %d dependent image checks ran", calls)
+	}
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack || !strings.Contains(res.Err.Error(), "different image") {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "create:sidecar") >= 0 {
+		t.Errorf("dependent created on a moved image: %v", fd.ops)
+	}
+}
+
+// A dependent whose undo failed must neither be stopped again nor started.
+func TestNetDeps_UndoBadDependentNeverRestarted(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.healthByID = map[string]docker.HealthStatus{"new-sidecar": docker.HealthUnhealthy}
+	fd.failurePoints = map[string]error{"remove:new-sidecar": errors.New("busy")}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRollbackFailed || res.RolledBack {
+		t.Fatalf("outcome %s rolledBack %v err %v", res.Outcome, res.RolledBack, res.Err)
+	}
+	n := 0
+	for _, o := range fd.ops {
+		if o == "stop:d-id" {
+			n++
+		}
+	}
+	if n != 1 || opIndex(fd.ops, "start:d-id") >= 0 {
+		t.Errorf("half-undone dependent was stopped again (%d stops) or started: %v", n, fd.ops)
+	}
+}
+
+func TestNetDeps_OwnContainerHoldIsDistinct(t *testing.T) {
+	u, _ := ndHexFixture()
+	u.procRoot = ndProcRoot(t, ndHexID)
+	res := u.ApplyWithOptions(context.Background(), ndHexID, ndTarget, ApplyOptions{})
+	if !res.DependentsBlocked || !errors.Is(res.Err, ErrOwnNetnsParent) || !errors.Is(res.Err, ErrDependentsUnverifiable) {
+		t.Fatalf("blocked=%v err=%v", res.DependentsBlocked, res.Err)
+	}
+	// an ordinary unverifiable dependent set is not the own-container case
+	u2, fd2 := ndFixture(true)
+	fd2.listed = append(fd2.listed, docker.Container{ID: "o-id", Name: "sidecar-bulwark-old", NetworkMode: "bridge"})
+	res = ndApply(u2)
+	if !res.DependentsBlocked || errors.Is(res.Err, ErrOwnNetnsParent) {
+		t.Fatalf("blocked=%v err=%v", res.DependentsBlocked, res.Err)
+	}
+}
+
+// A failed removal of the preserved old dependent is surfaced to the operator.
+func TestNetDeps_LeftoverOldDependentWarns(t *testing.T) {
+	u, fd := ndFixture(false)
+	fd.failurePoints = map[string]error{"remove:d-id": errors.New("busy")}
+	res := ndApply(u)
+	if res.Outcome != OutcomeApplied || len(res.Dependents) != 1 || !res.Dependents[0].OldNotRemoved {
+		t.Fatalf("outcome %s deps %+v err %v", res.Outcome, res.Dependents, res.Err)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "sidecar-bulwark-old") || !strings.Contains(res.Warnings[0], "by hand") {
+		t.Errorf("warnings = %v", res.Warnings)
+	}
+	u2, _ := ndFixture(false)
+	if res := ndApply(u2); len(res.Warnings) != 0 {
+		t.Errorf("clean update warned: %v", res.Warnings)
 	}
 }

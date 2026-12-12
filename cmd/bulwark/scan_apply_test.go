@@ -31,6 +31,8 @@ type stubUpdaterDocker struct {
 	inspects int32
 
 	failPull bool
+	// failRemoveID makes RemoveContainer fail for that container ID.
+	failRemoveID string
 
 	// containers stores containers by ID. Fresh containers added by
 	// CreateContainer end up here too.
@@ -110,8 +112,11 @@ func (s *stubUpdaterDocker) StartContainer(_ context.Context, id string) error {
 	}
 	return nil
 }
-func (s *stubUpdaterDocker) RemoveContainer(_ context.Context, _ string, _ bool) error {
+func (s *stubUpdaterDocker) RemoveContainer(_ context.Context, id string, _ bool) error {
 	atomic.AddInt32(&s.removes, 1)
+	if s.failRemoveID != "" && id == s.failRemoveID {
+		return errors.New("remove refused")
+	}
 	return nil
 }
 func (s *stubUpdaterDocker) RenameContainer(_ context.Context, id, newName string) error {

@@ -23,6 +23,10 @@ import (
 // found and prepared for re-attachment. Nothing was touched.
 var ErrDependentsUnverifiable = errors.New("shared-network dependents cannot be verified")
 
+// ErrOwnNetnsParent is wrapped (together with ErrDependentsUnverifiable) when
+// the target is bulwark's own container or shares bulwark's network namespace.
+var ErrOwnNetnsParent = errors.New("bulwark's own container (or one sharing its network namespace)")
+
 // DependentResult records one shared-network dependent that was recreated
 // onto the updated container's network namespace.
 type DependentResult struct {
@@ -33,6 +37,10 @@ type DependentResult struct {
 	// Restarted is true when the dependent was running and was started
 	// again (and passed its health wait) on the new network namespace.
 	Restarted bool
+	// OldNotRemoved is true when the preserved "<Name>-bulwark-old" could
+	// not be removed after the update: remove it by hand; until then
+	// updates of the parent are held.
+	OldNotRemoved bool
 }
 
 // netDependent is a container that joins the target's network namespace.
@@ -47,7 +55,7 @@ type netDependent struct {
 
 	healthTimeout time.Duration // the dependent's own bulwark.health.timeout; 0 = default
 
-	touched     bool   // a stop or rename was attempted: the old name must be confirmed
+	touched     bool   // a stop or rename was attempted: d.running is its live state from then
 	preserved   string // name the old container is to be (or was) renamed to
 	createTried bool   // a create was attempted; its ack may have been lost
 	newID       string // new container, once created
@@ -164,7 +172,7 @@ func (u *Updater) findDependents(ctx context.Context, parent *docker.ContainerIn
 	// bulwark itself shares (or is) this container's network namespace: the
 	// update would cut its own connection to the engine.
 	if owner := u.netnsOwnerID(); owner != "" && owner == parent.ID {
-		return fail("this is bulwark's own container (or shares its network namespace); update it by hand")
+		return nil, fmt.Errorf("%w: %w; update it by hand", ErrDependentsUnverifiable, ErrOwnNetnsParent)
 	}
 	parentName := parent.NameWithoutSlash()
 	names := make(map[string]bool, len(all))
@@ -265,7 +273,9 @@ func (u *Updater) checkDependentImage(ctx context.Context, d *netDependent) erro
 // original name, stopped); cause is why, undoErr any step that could not be
 // undone. The caller rolls the parent back and then calls
 // restartDependents; late are containers found joined to the old parent that
-// were never prepared, to be restarted the same way. Undo and cleanup run on a fresh context: ctx may be
+// were never prepared. Their value is forcing this rollback before the old
+// parent is removed; like every untouched dependent they are restarted only
+// if they are running at that point. Undo and cleanup run on a fresh context: ctx may be
 // the very thing that was cancelled.
 func (u *Updater) repointDependents(ctx context.Context, parent *docker.ContainerInspect, deps []*netDependent, newParentID string, logger *slog.Logger) (results []DependentResult, late []*netDependent, cause, undoErr error) {
 	for _, d := range deps {
@@ -286,10 +296,11 @@ func (u *Updater) repointDependents(ctx context.Context, parent *docker.Containe
 	rctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
 	defer cancel()
 	for _, d := range deps {
-		if err := u.Docker.RemoveContainer(rctx, d.oldID, true); err != nil {
-			logger.Warn("updater: failed to remove preserved old dependent", "dependent", d.name, "id", d.oldID, "err", err)
+		rmErr := u.Docker.RemoveContainer(rctx, d.oldID, true)
+		if rmErr != nil {
+			logger.Warn("updater: failed to remove preserved old dependent", "dependent", d.name, "id", d.oldID, "err", rmErr)
 		}
-		results = append(results, DependentResult{Name: d.name, OldID: d.oldID, NewID: d.newID, Restarted: d.running})
+		results = append(results, DependentResult{Name: d.name, OldID: d.oldID, NewID: d.newID, Restarted: d.running, OldNotRemoved: rmErr != nil})
 	}
 	return results, nil, nil, nil
 }
@@ -469,45 +480,24 @@ func (u *Updater) undoDependents(deps []*netDependent) error {
 	return rollbackErrors(errs)
 }
 
-// restartDependents restarts the dependents that were running, after the
+// restartDependents restarts the dependents that are running, after the
 // original parent is back: their network namespace died with its stop, so
-// they only rejoin through a stop and start. Every touched dependent must
-// carry its original name again; any dependent that could not be confirmed
-// is an error.
+// they only rejoin through a stop and start. A dependent bulwark stopped is
+// restarted if it was running before; one it never touched is inspected live
+// and restarted iff it is running now (it may have been started or stopped
+// since the pre-flight; a container in a dead netns still reports Running).
+// Any dependent that could not be confirmed is an error. A touched
+// dependent's name needs no check here: undoDependents already restored it
+// (the rename is recorded before it is attempted) or marked it undoBad.
 func (u *Updater) restartDependents(deps []*netDependent, logger *slog.Logger) error {
 	var errs []error
 	for _, d := range deps {
-		if !d.running && !d.touched {
-			continue
-		}
 		if d.undoBad {
 			errs = append(errs, fmt.Errorf("dependent %s: not restarted: its undo failed", d.name))
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
-		var err error
-		if d.touched {
-			// An unacknowledged rename may still have been applied.
-			err = u.ensureName(ctx, d.oldID, d.name)
-		}
-		if err == nil && d.running {
-			if err = u.Docker.StopContainer(ctx, d.oldID, u.StopTimeoutSec); err != nil {
-				err = fmt.Errorf("stop: %w", err)
-			} else if err = u.startAndConfirm(ctx, d.oldID); err != nil {
-				err = fmt.Errorf("restart: %w", err)
-			} else {
-				var grace time.Duration
-				if d.insp != nil {
-					grace, _ = d.insp.HealthcheckStartPeriod()
-				}
-				healthy, status, herr := u.waitForHealthyWithTimeout(ctx, d.oldID, grace, d.healthTimeout)
-				if herr != nil {
-					err = fmt.Errorf("restart: health: %w", herr)
-				} else if !healthy {
-					err = fmt.Errorf("restart: not healthy: status=%s", status)
-				}
-			}
-		}
+		err := u.restartDependent(ctx, d)
 		cancel()
 		if err != nil {
 			logger.Error("updater: shared-network dependent could not be restored", "dependent", d.name, "err", err)
@@ -518,6 +508,40 @@ func (u *Updater) restartDependents(deps []*netDependent, logger *slog.Logger) e
 		return nil
 	}
 	return rollbackErrors(errs)
+}
+
+func (u *Updater) restartDependent(ctx context.Context, d *netDependent) error {
+	if !d.touched {
+		live, err := u.Docker.InspectContainer(ctx, d.oldID)
+		if err != nil {
+			return fmt.Errorf("inspect: %w", err)
+		}
+		if live == nil {
+			return errors.New("inspect: container is gone")
+		}
+		d.running = live.Running
+	}
+	if !d.running {
+		return nil
+	}
+	if err := u.Docker.StopContainer(ctx, d.oldID, u.StopTimeoutSec); err != nil {
+		return fmt.Errorf("stop: %w", err)
+	}
+	if err := u.startAndConfirm(ctx, d.oldID); err != nil {
+		return fmt.Errorf("restart: %w", err)
+	}
+	var grace time.Duration
+	if d.insp != nil {
+		grace, _ = d.insp.HealthcheckStartPeriod()
+	}
+	healthy, status, herr := u.waitForHealthyWithTimeout(ctx, d.oldID, grace, d.healthTimeout)
+	if herr != nil {
+		return fmt.Errorf("restart: health: %w", herr)
+	}
+	if !healthy {
+		return fmt.Errorf("restart: not healthy: status=%s", status)
+	}
+	return nil
 }
 
 // settleDependents runs after the parent was stopped (or a stop attempted)
@@ -544,6 +568,17 @@ func (u *Updater) settleDependents(res *Result, deps []*netDependent, logger *sl
 	}
 	res.Outcome = OutcomeRollbackFailed
 	res.Err = fmt.Errorf("%w; %w: %w", res.Err, ErrRollbackFailed, err)
+}
+
+// dependentWarnings lists operator-facing warnings for an applied update.
+func dependentWarnings(results []DependentResult) []string {
+	var w []string
+	for _, r := range results {
+		if r.OldNotRemoved {
+			w = append(w, fmt.Sprintf("remove %s-bulwark-old by hand; until then updates of its parent are held", r.Name))
+		}
+	}
+	return w
 }
 
 // joinRollbackErrs combines rollback errors, dropping nils.
