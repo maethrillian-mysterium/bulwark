@@ -55,7 +55,11 @@ type scanCycleConfig struct {
 	Metrics *api.Metrics
 	// ApplyOnly, when non-nil, limits the APPLY phase to results it accepts
 	// (a per-image API trigger). The scan, notifications and history still
-	// cover every container; failed-held peers still stack-skip dependents.
+	// cover every container. Unselected peers are never applied, but one that
+	// is failed-held, restarting or has an apply-eligible update (whose trust
+	// gate, labels and snapshot target are NOT evaluated for it) holds the
+	// selected container's compose project and bulwark.depends-on
+	// neighbours: fail closed, see withPeerHolds.
 	// nil is today's behaviour: every eligible update applies.
 	ApplyOnly func(scanner.Result) bool
 	Now       func() time.Time // injected for deterministic tests
@@ -154,7 +158,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 			}
 			logger.Info("apply: per-image trigger limits apply to matching containers",
 				"selected", len(selected), "scanned", len(applyResults))
-			applyResults = withFailedHolds(selected, applyResults, cfg.Store, cfg.Gate)
+			applyResults = withPeerHolds(selected, applyResults, cfg.Store, cfg.Gate)
 		}
 		for _, r := range applyResults {
 			considered[r.Container.Name] = true

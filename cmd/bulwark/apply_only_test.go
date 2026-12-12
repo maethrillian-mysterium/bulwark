@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -67,8 +68,11 @@ func runTwoUpdates(t *testing.T, only *api.ScanFilter) (pulled []string, results
 	if err != nil {
 		t.Fatal(err)
 	}
-	if atomic.LoadInt32(&stub.pulls) < 0 {
-		t.Fatal("unreachable")
+	stub.pullMu.Lock()
+	n, pulls := len(stub.pullOrder), atomic.LoadInt32(&stub.pulls)
+	stub.pullMu.Unlock()
+	if int(pulls) != n {
+		t.Fatalf("pull counter %d disagrees with the pull log (%d)", pulls, n)
 	}
 	stub.pullMu.Lock()
 	defer stub.pullMu.Unlock()
@@ -91,7 +95,7 @@ func TestRunScanCycle_ApplyOnlyLimitsApplyButScansEverything(t *testing.T) {
 		t.Fatal(err)
 	}
 	pulled, results := runTwoUpdates(t, &f)
-	if len(pulled) != 1 || !contains(pulled[0], "sonarr") {
+	if len(pulled) != 1 || !strings.Contains(pulled[0], "sonarr") {
 		t.Fatalf("only sonarr may be applied, pulled %v", pulled)
 	}
 	if len(results) != 2 {
@@ -110,15 +114,6 @@ func TestRunScanCycle_ApplyOnlyTagMismatchAppliesNothing(t *testing.T) {
 	if len(pulled) != 0 {
 		t.Fatalf("tag mismatch must apply nothing, pulled %v", pulled)
 	}
-}
-
-func contains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }
 
 func TestApplyOnlyForNilIsNil(t *testing.T) {

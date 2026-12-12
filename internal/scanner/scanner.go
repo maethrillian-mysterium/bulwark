@@ -112,6 +112,10 @@ type Result struct {
 	// no bulwark.hook.* label for that hook. A label and an override that set
 	// the same hook to different paths hold the container instead.
 	Override config.ContainerOverride
+	// HoldOnly marks a peer carried into the apply phase only so that it can
+	// hold its compose project and bulwark.depends-on neighbours (a per-image
+	// trigger's unselected peers). It is never applied or evaluated.
+	HoldOnly bool
 	Err      error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
 }
 

@@ -238,10 +238,16 @@ curl -sX POST -H "Authorization: Bearer $TOKEN" \
 # 202 {"scheduled":true,"images":["ghcr.io/example/app","registry.example.com/team/db:16"]}
 ```
 
-The cycle still scans every container (stack holds, dependencies and history
-stay correct); only the apply step is limited to containers whose image
-repository matches, and whose tag matches when you gave one. A POST without
-`image` is unchanged. Same auth and CSRF rules as a plain trigger.
+The cycle still scans every container (history stays correct); only the apply
+step is limited to containers whose image repository matches, and whose tag
+matches when you gave one. Failing closed, a selected container is
+stack-skipped (and notified as such) whenever an unselected peer in its compose
+project or `bulwark.depends-on` set (either direction) is failed-held,
+restarting, or has an update a full cycle might apply: the trust gate, labels
+and snapshot target of an unselected container are not evaluated, so Bulwark
+cannot know that it would not hold. Select the whole stack, or let the next
+full cycle handle it. A POST without `image` is unchanged. Same auth and CSRF
+rules as a plain trigger.
 
 Then walk the [UAT smoke-test playbook](UAT.md) — sections 1 through 9 are
 read-only; sections 10–12 are destructive (`--apply`) and should be run

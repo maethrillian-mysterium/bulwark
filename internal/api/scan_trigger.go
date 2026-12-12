@@ -30,7 +30,10 @@ func (s ScanSelector) String() string {
 
 // ScanFilter limits the APPLY phase of a triggered cycle to containers whose
 // image matches one of its selectors. The cycle still scans everything, so
-// stack holds, dependencies and history stay correct. The zero value (no
+// history stays correct. Unselected peers (same compose project or
+// bulwark.depends-on set) are not evaluated or applied, but those that are
+// held, restarting or apply-eligible stack-skip the selected container (fail
+// closed: their gate, label and snapshot outcome is unknown). The zero value (no
 // selectors) matches nothing; "no filter" is represented by not passing one.
 type ScanFilter struct {
 	Selectors []ScanSelector
