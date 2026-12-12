@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/ranklancer/bulwark/internal/cve"
 	"github.com/ranklancer/bulwark/internal/verify"
 )
@@ -17,22 +19,27 @@ const (
 	sigVerifierSigstore = "sigstore-go"
 )
 
-// VerifyConfig is the opt-in deploy-time trust gate. When Enabled is false the
-// gate is inert and Bulwark's apply behaviour is unchanged. When true, an image
-// must clear the enabled axes before apply proceeds. Within an active block
-// mode the policy is fail-closed (an axis that cannot be evaluated blocks
-// rather than passes). Per the design notes the initial signature mode on a fresh
-// enable is warn (observe-only), not block; see signatureMode.
+// VerifyConfig is the deploy-time trust gate. With --apply it is on unless the
+// config says `enabled: false` (see ApplyVerifyDefaults); without --apply it is
+// only on when the config enables it. When on, an image must clear the enabled
+// axes before apply proceeds, and the policy is fail-closed (an axis that
+// cannot be evaluated blocks rather than passes). An unset signature mode is
+// block; see signatureMode.
 type VerifyConfig struct {
 	Enabled    bool                   `yaml:"enabled"`
 	Signature  VerifySignatureConfig  `yaml:"signature"`
 	Provenance VerifyProvenanceConfig `yaml:"provenance"`
 	Vuln       VerifyVulnConfig       `yaml:"vuln"`
+
+	// enabledWritten records that the config file wrote verify.enabled, so an
+	// explicit `enabled: false` (operator opted out) can be told apart from an
+	// unset key (default on with --apply). Set by decodeStrict.
+	enabledWritten bool
 }
 
 // VerifySignatureConfig configures cosign signature verification.
 type VerifySignatureConfig struct {
-	Mode       string                 `yaml:"mode"`     // off | warn | block (default warn on fresh enable, the design notes)
+	Mode       string                 `yaml:"mode"`     // off | warn | block (default block)
 	Verifier   string                 `yaml:"verifier"` // cosign (default) | sigstore-go (experimental, not enabled)
 	Identities []VerifyIdentityConfig `yaml:"identities"`
 	Key        string                 `yaml:"key"`    // path/ref to a public key for keyed verify
@@ -76,16 +83,14 @@ type VerifyVulnConfig struct {
 	BlockThreshold string `yaml:"block_threshold"` // off | high | critical
 }
 
-// signatureMode returns the effective signature mode. Per the design notes
-// (progressive enforcement), an UNSET mode resolves to warn: a freshly
-// enabled signature axis observes and reports would-block verdicts rather
-// than halting the fleet. Operators then progress warn -> populate trusted
-// identities -> block. An explicit "block" is honoured unchanged, and
-// verify.enabled defaults to false, so this warn default is only reachable
-// once an operator actively turns the gate on.
+// signatureMode returns the effective signature mode. An UNSET mode resolves
+// to block (maintainer decision C: an update auto-applies only when it is
+// signed by a trusted identity or a human pinned it). Block with no trusted
+// identity or key is valid: no publisher is trusted, so every update waits for
+// a human pin. Operators who want observe-only telemetry set "warn" explicitly.
 func (c *Config) signatureMode() verify.Mode {
 	if strings.TrimSpace(c.Verify.Signature.Mode) == "" {
-		return verify.ModeWarn
+		return verify.ModeBlock
 	}
 	m, _ := verify.ParseMode(c.Verify.Signature.Mode)
 	return m
@@ -184,15 +189,12 @@ func (c *Config) validateVerify() error {
 				return fmt.Errorf("verify.signature.identities[%d].san must not be empty", i)
 			}
 		}
-		// block mode is fail-closed and must be fully specified: a trust
-		// anchor (identity or key) AND a pinned verifier. warn mode is the
-		// the design notes observe-only state, valid with empty identities[] and no
-		// cosign pin; unverifiable images then surface as warn/would-block
-		// telemetry instead of a startup rejection.
-		if sigMode == verify.ModeBlock {
-			if len(c.Verify.Signature.Identities) == 0 && strings.TrimSpace(c.Verify.Signature.Key) == "" {
-				return fmt.Errorf("verify.signature requires at least one identity or a key when mode is block")
-			}
+		// block mode with a trust anchor (identity or key) must name a
+		// pinned verifier: the gate never trusts ambient tooling. block with
+		// NO anchor is valid and fail-closed: no image can pass the axis, so
+		// nothing auto-applies unless a human pinned (approved) its digest.
+		// warn mode is observe-only, valid with no anchor and no cosign pin.
+		if sigMode == verify.ModeBlock && c.signatureAnchored() {
 			if err := c.validateSignatureVerifier(); err != nil {
 				return err
 			}
@@ -204,6 +206,33 @@ func (c *Config) validateVerify() error {
 		return fmt.Errorf("verify.enabled=true but none of the signature, provenance, or vuln axes is active")
 	}
 	return nil
+}
+
+// cveReportDirConfigured reports whether a CVE report source can be built
+// (mirrors buildCVESource: security on and a report_dir for the chosen type).
+func (c *Config) cveReportDirConfigured() bool {
+	if !c.Security.Enabled {
+		return false
+	}
+	s := c.Security.CVESource
+	var dir string
+	switch strings.ToLower(strings.TrimSpace(s.Type)) {
+	case "", "trivy":
+		dir = s.Trivy.ReportDir
+	case "grype":
+		dir = s.Grype.ReportDir
+	case "docker-scout":
+		dir = s.DockerScout.ReportDir
+	case "registry":
+		dir = s.Registry.ReportDir
+	}
+	return strings.TrimSpace(dir) != ""
+}
+
+// signatureAnchored reports whether the signature axis has anything to verify
+// against: at least one trusted identity or a public key.
+func (c *Config) signatureAnchored() bool {
+	return len(c.Verify.Signature.Identities) > 0 || strings.TrimSpace(c.Verify.Signature.Key) != ""
 }
 
 // validateSignatureVerifier enforces backend selection and, for cosign, the
@@ -290,11 +319,12 @@ func (c *Config) VerifyPolicy() verify.Policy {
 }
 
 // SignatureVerifier builds the configured signature verifier, or nil when the
-// signature axis is off (the gate then never invokes it). Assumes validateVerify
-// has already accepted the config; it still returns an error for an unusable
-// backend so a wiring mistake fails closed rather than panicking.
+// signature axis is off or has no trust anchor (nothing could verify, so the
+// gate reports the axis as unverifiable without shelling out). Assumes
+// validateVerify has already accepted the config; it still returns an error for
+// an unusable backend so a wiring mistake fails closed rather than panicking.
 func (c *Config) SignatureVerifier() (verify.SignatureVerifier, error) {
-	if !c.Verify.Enabled || c.signatureMode() == verify.ModeOff {
+	if !c.Verify.Enabled || c.signatureMode() == verify.ModeOff || !c.signatureAnchored() {
 		return nil, nil
 	}
 	switch c.signatureVerifierKind() {
@@ -335,8 +365,76 @@ func (c *Config) VerifyWarnings() []string {
 		return nil
 	}
 	var w []string
+	if c.signatureMode() == verify.ModeBlock && !c.signatureAnchored() {
+		w = append(w, "verify.signature: mode=block with no identities or key trusts no publisher; every update stays REVIEW until a human approves (pins) its digest")
+	}
+	if vm, _ := c.vulnAxis(); vm != verify.ModeBlock {
+		w = append(w, "verify.vuln: no blocking vulnerability scan configured, so NOTHING will auto-apply (approved or not) and --apply only notifies; set verify.vuln.block_threshold and security.cve_source to scan every update")
+	} else if !c.cveReportDirConfigured() {
+		w = append(w, "verify.vuln: block_threshold is set but no CVE source is configured (security.enabled: true and security.cve_source.<type>.report_dir), so every update is blocked as unscanned")
+	}
 	if c.provenanceMode() == verify.ModeBlock && strings.TrimSpace(c.Verify.Provenance.BuilderID) == "" {
 		w = append(w, "verify.provenance: mode=block with an empty builder_id cannot pass and was degraded to warn; populate builder_id to enforce (an internal note)")
 	}
 	return w
+}
+
+// ApplyVerifyDefaults turns the trust gate on for an --apply run unless the
+// config explicitly opted out with `verify.enabled: false` (maintainer
+// decision C: scan every update before it can auto-apply). It then validates
+// the now-active verify block, so a malformed block that was inert while
+// verify was off fails startup instead of silently passing.
+//
+// It returns a non-empty warning when --apply runs with verify explicitly off:
+// nothing is scanned, so nothing auto-applies (approved or not).
+// Without --apply it changes nothing.
+func (c *Config) ApplyVerifyDefaults(apply bool) (warning string, err error) {
+	if !apply {
+		return "", nil
+	}
+	if !c.Verify.Enabled {
+		if c.Verify.enabledWritten {
+			return "verify.enabled is false while --apply is set: no update is scanned, so NOTHING will auto-apply (approved or not); --apply only notifies. Remove `verify.enabled: false` and configure a blocking vulnerability scan to auto-apply.", nil
+		}
+		c.Verify.Enabled = true
+	}
+	if err := c.validateVerify(); err != nil {
+		return "", fmt.Errorf("verify (on by default with --apply; set verify.enabled: false to opt out): %w", err)
+	}
+	return "", nil
+}
+
+// markVerifyEnabledWritten records whether the parsed YAML document wrote an
+// explicit boolean `verify.enabled: false` (or true). Only a real boolean
+// counts: a blank value, `null`, or an env token that expanded to nothing is
+// read as unset, which turns verification ON under --apply (fail closed). A
+// merge key that hides the write is read as unset too, for the same reason.
+func (c *Config) markVerifyEnabledWritten(doc *yaml.Node) {
+	n := mappingValue(doc, "verify", "enabled")
+	c.Verify.enabledWritten = n != nil && n.Kind == yaml.ScalarNode && n.ShortTag() == "!!bool"
+}
+
+// mappingValue returns the YAML node at the nested mapping keys in path, e.g.
+// ("verify", "enabled"), or nil when any key is missing.
+func mappingValue(n *yaml.Node, path ...string) *yaml.Node {
+	if n != nil && n.Kind == yaml.DocumentNode {
+		if len(n.Content) == 0 {
+			return nil
+		}
+		n = n.Content[0]
+	}
+	for _, key := range path {
+		if n == nil || n.Kind != yaml.MappingNode {
+			return nil
+		}
+		var next *yaml.Node
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Value == key {
+				next = n.Content[i+1]
+				break
+			}
+		}
+		n = next
+	}
+	return n
 }

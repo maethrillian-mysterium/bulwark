@@ -56,10 +56,12 @@ func severityFromScore(score string) Severity {
 // refMatchesFilename is a fallback for reports that do not declare their image
 // in content: it matches ref against the report's base filename (minus a
 // .json/.sarif[.json] suffix) under the common convention of sanitizing "/" and
-// ":" to "_". It never matches an empty ref.
+// ":" to "_". It never matches an empty ref, and never a digest-pinned ref: a
+// filename cannot prove which digest was scanned, so a report written for an
+// older digest of the same tag must not vouch for a new one.
 func refMatchesFilename(ref, filename string) bool {
 	ref = strings.TrimSpace(ref)
-	if ref == "" {
+	if ref == "" || digestOf(ref) != "" {
 		return false
 	}
 	base := filename

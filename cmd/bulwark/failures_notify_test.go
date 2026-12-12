@@ -69,7 +69,7 @@ func TestFilterByApproval_RollbackOfApprovedUpdateIsDelivered(t *testing.T) {
 	failed := avail
 	failed.Action = types.ActionFailed
 
-	kept, decided := filterByApproval(st, []notifier.Event{avail, rb, failed}, failureTestLogger())
+	kept, decided := filterByApproval(st, []notifier.Event{avail, rb, failed}, nil, nil, failureTestLogger())
 	if decided != 1 || len(kept) != 2 {
 		t.Fatalf("kept=%d decided=%d, want 2/1 (only the non-failure event silenced)", len(kept), decided)
 	}

@@ -9,6 +9,10 @@ import (
 func TestVerifyWarnings_ProvenanceBlockEmptyBuilder(t *testing.T) {
 	c := &Config{}
 	c.Verify.Enabled = true
+	c.Verify.Signature.Mode = "off"
+	c.Verify.Vuln.BlockThreshold = "critical"
+	c.Security.Enabled = true
+	c.Security.CVESource.Trivy.ReportDir = "/var/lib/bulwark/trivy"
 	c.Verify.Provenance.Mode = "block" // empty builder_id => degrade => warning
 	w := c.VerifyWarnings()
 	if len(w) != 1 || !strings.Contains(w[0], "degraded to warn") {

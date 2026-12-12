@@ -94,5 +94,5 @@ func (g GrypeDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, error) {
 			return grypeVulns(rep), nil
 		}
 	}
-	return nil, nil
+	return nil, noReport(ref)
 }

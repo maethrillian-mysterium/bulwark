@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ranklancer/bulwark/internal/api"
+	"github.com/ranklancer/bulwark/internal/cve"
 	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/store"
@@ -16,9 +17,9 @@ import (
 )
 
 // TestApplyEligibleUpdates_TrustGateBlocksUnsigned proves the reconcile-time
-// interception: a SAFE (auto-apply-eligible) update whose image fails the
-// signature axis is held before the updater is ever invoked, and the block is
-// stamped into the append-only audit log.
+// interception: a PINNED update whose image fails a block-mode axis the pin
+// does not stand in for (vulnerability) is held before the updater is ever
+// invoked, and the block is stamped into the append-only audit log.
 func TestApplyEligibleUpdates_TrustGateBlocksUnsigned(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
@@ -37,6 +38,7 @@ func TestApplyEligibleUpdates_TrustGateBlocksUnsigned(t *testing.T) {
 		Assessment:     &types.RiskAssessment{Level: types.RiskSafe},
 	}}
 
+	pinResults(t, st, results)
 	gate := &verify.Gate{
 		Policy: verify.Policy{
 			Enabled: true,
@@ -44,8 +46,11 @@ func TestApplyEligibleUpdates_TrustGateBlocksUnsigned(t *testing.T) {
 				Mode:       verify.ModeBlock,
 				Identities: []verify.Identity{{SANRegexp: ".*"}},
 			},
+			Vuln: verify.VulnPolicy{Mode: verify.ModeBlock, BlockThreshold: cve.SeverityHigh},
 		},
 		Signature: &verify.FakeSignatureVerifier{Result: verify.SignatureResult{Verified: false}},
+		// No vulnerability source: the vuln axis cannot be evaluated, which
+		// blocks (fail closed) even for a pinned digest.
 	}
 
 	// A non-nil updater with a nil Docker client: if the gate failed to block,
@@ -74,8 +79,8 @@ func TestApplyEligibleUpdates_TrustGateBlocksUnsigned(t *testing.T) {
 }
 
 // TestApplyEligibleUpdates_TrustGateWarnProceedsAndAudits proves the design notes
-// warn/observe path: a SAFE update whose image fails the signature axis in warn
-// mode is NOT held — the apply proceeds — but the would-block verdict is stamped
+// warn/observe path: a pinned SAFE update whose image fails the signature axis
+// in warn mode is NOT held — the apply proceeds — but the would-block verdict is stamped
 // into the append-only audit log (previously warn was silent apart from the
 // metric counter).
 func TestApplyEligibleUpdates_TrustGateWarnProceedsAndAudits(t *testing.T) {
@@ -96,6 +101,7 @@ func TestApplyEligibleUpdates_TrustGateWarnProceedsAndAudits(t *testing.T) {
 		Assessment:     &types.RiskAssessment{Level: types.RiskSafe},
 	}}
 
+	pinResults(t, st, results)
 	gate := &verify.Gate{
 		Policy: verify.Policy{
 			Enabled: true,
@@ -103,8 +109,10 @@ func TestApplyEligibleUpdates_TrustGateWarnProceedsAndAudits(t *testing.T) {
 				Mode:       verify.ModeWarn,
 				Identities: []verify.Identity{{SANRegexp: ".*"}},
 			},
+			Vuln: verify.VulnPolicy{Mode: verify.ModeBlock, BlockThreshold: cve.SeverityHigh},
 		},
 		Signature: &verify.FakeSignatureVerifier{Result: verify.SignatureResult{Verified: false}},
+		Vulns:     &faultyVulnSource{},
 	}
 
 	// A stub Docker client lets the apply proceed (warn never holds) without a

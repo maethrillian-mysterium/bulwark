@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -162,12 +163,14 @@ func TestScanApply_SafeUpdate_AppliesAndAdjustsAction(t *testing.T) {
 		StartupGrace:   1 * time.Millisecond,
 	}
 
+	pinAll(t, st, fd, fr)
 	deps := scanDeps{
 		Docker:    fd,
 		Registry:  fr,
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -226,6 +229,7 @@ func TestScanApply_BreakingDoesNotApply(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -267,6 +271,7 @@ func TestScanApply_ReviewWithoutApprovalDoesNotApply(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -338,6 +343,7 @@ func TestScanApply_ReviewWithApprovalApplies(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -350,10 +356,10 @@ func TestScanApply_ReviewWithApprovalApplies(t *testing.T) {
 	if got := atomic.LoadInt32(&stubDoc.pulls); got != 1 {
 		t.Errorf("approved REVIEW must auto-apply; pulls = %d, want 1", got)
 	}
-	// However: filterByApproval drops decided events from notifications,
-	// so the recorder shouldn't have been called.
-	if got := atomic.LoadInt32(&rec.calls); got != 0 {
-		t.Errorf("approved decisions silence notifications; calls = %d, want 0", got)
+	// An approval silences the "needs review" notification, but not the
+	// outcome of the apply it allowed: the auto-update is still reported.
+	if got := atomic.LoadInt32(&rec.calls); got != 1 {
+		t.Errorf("an approved update that was applied must still notify its outcome; calls = %d, want 1", got)
 	}
 }
 
@@ -376,12 +382,14 @@ func TestScanApply_DryRunRecordsNoMutation(t *testing.T) {
 	}}
 	stubDoc := &stubUpdaterDocker{}
 	upd := &updater.Updater{Docker: stubDoc}
+	pinAll(t, st, fd, fr)
 	deps := scanDeps{
 		Docker:    fd,
 		Registry:  fr,
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 
@@ -406,7 +414,7 @@ func TestScanApply_DryRunRecordsNoMutation(t *testing.T) {
 	events, _ := st.ReadAudit(0)
 	found := false
 	for _, e := range events {
-		if e.Action == store.ActionApplied && e.Detail == "dry-run" {
+		if e.Action == store.ActionApplied && strings.HasPrefix(e.Detail, "dry-run") {
 			found = true
 			break
 		}
@@ -460,12 +468,14 @@ func TestScanApply_HealthFailureRollsBack(t *testing.T) {
 		StartupGrace:   1 * time.Millisecond,
 	}
 
+	pinAll(t, st, fd, fr)
 	deps := scanDeps{
 		Docker:    fd,
 		Registry:  fr,
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -576,12 +586,14 @@ func TestScanApply_ComposeStack_AppliesDepsBeforeDependents(t *testing.T) {
 		HealthInterval: 1 * time.Millisecond,
 		StartupGrace:   1 * time.Millisecond,
 	}
+	pinAll(t, st, fd, fr)
 	deps := scanDeps{
 		Docker:    fd,
 		Registry:  fr,
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -623,12 +635,14 @@ func TestScanApply_ComposeStack_StopsOnFailure_PeerStackSkipped(t *testing.T) {
 		HealthInterval: 1 * time.Millisecond,
 		StartupGrace:   1 * time.Millisecond,
 	}
+	pinAll(t, st, fd, fr)
 	deps := scanDeps{
 		Docker:    fd,
 		Registry:  fr,
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -776,12 +790,14 @@ func TestScanApply_ComposeStack_FailureDoesNotBlockOtherStacks(t *testing.T) {
 		HealthInterval: 1 * time.Millisecond,
 		StartupGrace:   1 * time.Millisecond,
 	}
+	pinAll(t, st, fd, fr)
 	deps := scanDeps{
 		Docker:    fd,
 		Registry:  fr,
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer

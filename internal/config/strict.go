@@ -176,6 +176,7 @@ func decodeStrict(src []byte, cfg *Config) error {
 	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
+	cfg.markVerifyEnabledWritten(&doc)
 	// Only one document is supported: anything after the first would be
 	// silently ignored.
 	// A trailing empty/null document (a stray closing '---') is harmless and

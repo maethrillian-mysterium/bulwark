@@ -1,6 +1,9 @@
 package cve
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNewScanSource_TrivyAndGrypeReportDir(t *testing.T) {
 	for _, tc := range []struct{ provider, want string }{
@@ -42,4 +45,15 @@ func TestNewScanSource_Errors(t *testing.T) {
 // A ScanSource is a Source (drops into verify.Gate unchanged).
 func TestScanSource_IsSource(t *testing.T) {
 	var _ Source = NewTrivyReportDir("/reports")
+}
+
+// A filename-only report cannot prove which digest it scanned: a digest-pinned
+// lookup must not match it (an old digest's report must not vouch for a new one).
+func TestRefMatchesFilename_DigestPinnedNeverMatches(t *testing.T) {
+	if !refMatchesFilename("ghcr.io/owner/app:1.2.3", "ghcr.io_owner_app_1.2.3.sarif.json") {
+		t.Fatal("tag ref should match its filename")
+	}
+	if refMatchesFilename("ghcr.io/owner/app:1.2.3@sha256:"+strings.Repeat("a", 64), "ghcr.io_owner_app_1.2.3.sarif.json") {
+		t.Fatal("a digest-pinned ref must not match a filename-only report")
+	}
 }
