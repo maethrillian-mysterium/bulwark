@@ -155,16 +155,16 @@ func withNetworkMode(cfg docker.CreateContainerConfig, mode string) (docker.Crea
 // recovery knows about them.
 func (u *Updater) findDependents(ctx context.Context, parent *docker.ContainerInspect) ([]*netDependent, error) {
 	fail := func(format string, args ...any) ([]*netDependent, error) {
-		return nil, fmt.Errorf("%w: %s", ErrDependentsUnverifiable, fmt.Sprintf(format, args...))
+		return nil, fmt.Errorf("%w: "+format, append([]any{ErrDependentsUnverifiable}, args...)...)
 	}
 	all, err := u.Docker.ListContainers(ctx, true)
 	if err != nil {
-		return fail("list containers: %v", err)
+		return fail("list containers: %w", err)
 	}
 	// bulwark itself shares (or is) this container's network namespace: the
 	// update would cut its own connection to the engine.
 	if owner := u.netnsOwnerID(); owner != "" && owner == parent.ID {
-		return fail("bulwark shares this container's network namespace; update it by hand")
+		return fail("this is bulwark's own container (or shares its network namespace); update it by hand")
 	}
 	parentName := parent.NameWithoutSlash()
 	names := make(map[string]bool, len(all))
@@ -187,7 +187,7 @@ func (u *Updater) findDependents(ctx context.Context, parent *docker.ContainerIn
 			}
 			dep, err := u.prepareDependent(ctx, c)
 			if err != nil {
-				return fail("%s: %v", c.Name, err)
+				return fail("%s: %w", c.Name, err)
 			}
 			deps = append(deps, dep)
 		} else {
@@ -245,30 +245,43 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht}, nil
 }
 
+// checkDependentImage fails when the reference the dependent was created
+// from no longer resolves to the image it runs: recreating it would silently
+// move it onto another image.
+func (u *Updater) checkDependentImage(ctx context.Context, d *netDependent) error {
+	img, err := u.Docker.InspectImage(ctx, d.insp.ImageRef)
+	if err != nil {
+		return fmt.Errorf("inspect image %s: %w", d.insp.ImageRef, err)
+	}
+	if img == nil || img.ID != d.insp.Image {
+		return fmt.Errorf("image %s changed during the update; the dependent would move onto a different image", d.insp.ImageRef)
+	}
+	return nil
+}
+
 // repointDependents recreates every dependent against newParentID. On
 // success the old dependents are removed and the results returned. On
 // failure every dependent is put back as it was (old container under its
 // original name, stopped); cause is why, undoErr any step that could not be
 // undone. The caller rolls the parent back and then calls
-// restartDependents. Undo and cleanup run on a fresh context: ctx may be
+// restartDependents; late are containers found joined to the old parent that
+// were never prepared, to be restarted the same way. Undo and cleanup run on a fresh context: ctx may be
 // the very thing that was cancelled.
-func (u *Updater) repointDependents(ctx context.Context, parent *docker.ContainerInspect, deps []*netDependent, newParentID string, logger *slog.Logger) (results []DependentResult, cause, undoErr error) {
-	fail := func(err error) ([]DependentResult, error, error) {
-		cause = fmt.Errorf("shared-network dependent: %w", err)
-		logger.Warn("updater: dependent re-attach failed; undoing", "err", err)
-		return nil, cause, u.undoDependents(deps)
-	}
+func (u *Updater) repointDependents(ctx context.Context, parent *docker.ContainerInspect, deps []*netDependent, newParentID string, logger *slog.Logger) (results []DependentResult, late []*netDependent, cause, undoErr error) {
 	for _, d := range deps {
 		if err := u.repointOne(ctx, d, newParentID); err != nil {
 			cause = fmt.Errorf("shared-network dependent %s: %w", d.name, err)
 			logger.Warn("updater: dependent re-attach failed; undoing", "dependent", d.name, "err", err)
-			return nil, cause, u.undoDependents(deps)
+			return nil, nil, cause, u.undoDependents(deps)
 		}
 	}
 	// Right before the old parent goes away, confirm nothing joined it while
 	// the update ran (a container started on its network would be orphaned).
-	if err := u.recheckDependents(ctx, parent, deps); err != nil {
-		return fail(err)
+	late, err := u.recheckDependents(ctx, parent, deps)
+	if err != nil {
+		cause = fmt.Errorf("shared-network dependent: %w", err)
+		logger.Warn("updater: dependent re-attach failed; undoing", "err", err)
+		return nil, late, cause, u.undoDependents(deps)
 	}
 	rctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
 	defer cancel()
@@ -278,38 +291,91 @@ func (u *Updater) repointDependents(ctx context.Context, parent *docker.Containe
 		}
 		results = append(results, DependentResult{Name: d.name, OldID: d.oldID, NewID: d.newID, Restarted: d.running})
 	}
-	return results, nil, nil
+	return results, nil, nil, nil
 }
 
-// recheckDependents lists containers again: any container still joined to
-// the old parent that was not prepared as a dependent, or a dependent whose
-// state no longer matches what it was prepared with, fails the update.
-func (u *Updater) recheckDependents(ctx context.Context, parent *docker.ContainerInspect, deps []*netDependent) error {
+// joinersOf lists the containers other than parent that are joined to its
+// network namespace right now.
+func (u *Updater) joinersOf(ctx context.Context, parent *docker.ContainerInspect) ([]docker.Container, error) {
 	all, err := u.Docker.ListContainers(ctx, true)
 	if err != nil {
-		return fmt.Errorf("re-list containers before removing the old parent: %w", err)
-	}
-	byID := make(map[string]*netDependent, len(deps))
-	for _, d := range deps {
-		byID[d.oldID] = d
+		return nil, err
 	}
 	parentName := parent.NameWithoutSlash()
+	var out []docker.Container
 	for _, c := range all {
-		if c.ID == parent.ID || !joinsNetworkOf(c.NetworkMode, parent.ID, parentName) {
-			continue
+		if c.ID != parent.ID && joinsNetworkOf(c.NetworkMode, parent.ID, parentName) {
+			out = append(out, c)
 		}
-		d, ok := byID[c.ID]
-		if !ok {
-			return fmt.Errorf("%s joined the network of %s during the update", c.Name, parentName)
-		}
-		if c.State == "running" {
-			return fmt.Errorf("%s is running again on the old network during the update", d.name)
+	}
+	return out, nil
+}
+
+func knownDependent(deps []*netDependent, id string) *netDependent {
+	for _, d := range deps {
+		if d.oldID == id {
+			return d
 		}
 	}
 	return nil
 }
 
+// checkDependentSet is the re-check right before the parent is stopped:
+// a container that joined it since the pre-flight (during a hook or the
+// pull) was not prepared, and would lose its network. Nothing is touched yet,
+// so the update is refused as ErrDependentsUnverifiable.
+func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.ContainerInspect, deps []*netDependent) error {
+	joiners, err := u.joinersOf(ctx, parent)
+	if err != nil {
+		return fmt.Errorf("%w: re-list containers before stopping: %w", ErrDependentsUnverifiable, err)
+	}
+	for _, c := range joiners {
+		if knownDependent(deps, c.ID) == nil {
+			return fmt.Errorf("%w: %s joined the network of %s since the pre-flight", ErrDependentsUnverifiable, c.Name, parent.NameWithoutSlash())
+		}
+	}
+	return nil
+}
+
+// recheckDependents lists containers again, right before the old parent is
+// removed: a container still joined to it that was not prepared as a
+// dependent (returned, so the caller can restart it after the parent is back),
+// or a dependent that is running again on the old network, fails the update.
+func (u *Updater) recheckDependents(ctx context.Context, parent *docker.ContainerInspect, deps []*netDependent) (late []*netDependent, err error) {
+	joiners, err := u.joinersOf(ctx, parent)
+	if err != nil {
+		return nil, fmt.Errorf("re-list containers before removing the old parent: %w", err)
+	}
+	var bad error
+	for _, c := range joiners {
+		d := knownDependent(deps, c.ID)
+		if d == nil {
+			late = append(late, &netDependent{name: c.Name, oldID: c.ID, running: c.State == "running"})
+			if bad == nil {
+				bad = fmt.Errorf("%s joined the network of %s during the update", c.Name, parent.NameWithoutSlash())
+			}
+		} else if c.State == "running" && bad == nil {
+			bad = fmt.Errorf("%s is running again on the old network during the update", d.name)
+		}
+	}
+	return late, bad
+}
+
 func (u *Updater) repointOne(ctx context.Context, d *netDependent, newParentID string) error {
+	// Live state, not the pre-flight's: the dependent may have been started
+	// or stopped while the parent was pulled, and the image its reference
+	// resolves to may have moved (the parent's pull can move a shared tag).
+	live, err := u.Docker.InspectContainer(ctx, d.oldID)
+	if err != nil {
+		return fmt.Errorf("re-inspect: %w", err)
+	}
+	if live == nil {
+		return errors.New("re-inspect: container is gone")
+	}
+	d.running = live.Running
+	if err := u.checkDependentImage(ctx, d); err != nil {
+		return err
+	}
 	d.touched = true
 	if err := u.Docker.StopContainer(ctx, d.oldID, u.StopTimeoutSec); err != nil {
 		return fmt.Errorf("stop: %w", err)
@@ -322,6 +388,10 @@ func (u *Updater) repointOne(ctx context.Context, d *netDependent, newParentID s
 	}
 	cfg, err := withNetworkMode(d.cfg, "container:"+newParentID)
 	if err != nil {
+		return err
+	}
+	// Immediately before the create: the image must still be the one it runs.
+	if err := u.checkDependentImage(ctx, d); err != nil {
 		return err
 	}
 	d.createTried = true
@@ -425,6 +495,17 @@ func (u *Updater) restartDependents(deps []*netDependent, logger *slog.Logger) e
 				err = fmt.Errorf("stop: %w", err)
 			} else if err = u.startAndConfirm(ctx, d.oldID); err != nil {
 				err = fmt.Errorf("restart: %w", err)
+			} else {
+				var grace time.Duration
+				if d.insp != nil {
+					grace, _ = d.insp.HealthcheckStartPeriod()
+				}
+				healthy, status, herr := u.waitForHealthyWithTimeout(ctx, d.oldID, grace, d.healthTimeout)
+				if herr != nil {
+					err = fmt.Errorf("restart: health: %w", herr)
+				} else if !healthy {
+					err = fmt.Errorf("restart: not healthy: status=%s", status)
+				}
 			}
 		}
 		cancel()
@@ -477,4 +558,9 @@ func joinRollbackErrs(errs ...error) error {
 		return nil
 	}
 	return out
+}
+
+// isCtxErr reports whether err is a cancelled or expired context.
+func isCtxErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }

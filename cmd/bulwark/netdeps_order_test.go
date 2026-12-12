@@ -36,27 +36,6 @@ func names(rs []scanner.Result) string {
 	return strings.Join(n, ",")
 }
 
-func TestOrderNetworkParentsFirst(t *testing.T) {
-	in := []scanner.Result{
-		ndResult("c-id", "c", "bridge"),
-		ndResult("d-id", "side", "container:p-id"),
-		ndResult("b-id", "byname", "container:parent"),
-		ndResult("p-id", "parent", "default"),
-		ndResult("e-id", "e", "container:not-scanned"),
-	}
-	if got := names(orderNetworkParentsFirst(in)); got != "c,parent,e,side,byname" {
-		t.Errorf("order = %s", got)
-	}
-	plain := []scanner.Result{ndResult("a", "a", "bridge"), ndResult("b", "b", "host")}
-	if got := names(orderNetworkParentsFirst(plain)); got != "a,b" {
-		t.Errorf("plain order = %s", got)
-	}
-	cycle := []scanner.Result{ndResult("a", "a", "container:b"), ndResult("b", "b", "container:a")}
-	if got := names(orderNetworkParentsFirst(cycle)); got != "a,b" {
-		t.Errorf("cycle order = %s", got)
-	}
-}
-
 func TestNetIDs_Substitute(t *testing.T) {
 	n := newNetIDs()
 	n.learn("p-id", applyOutcome{NewContainerID: "p2", Dependents: []updater.DependentResult{{Name: "side", OldID: "d-id", NewID: "d2"}}})
@@ -89,7 +68,8 @@ func ndPhase() ([]scanner.Result, *stubUpdaterDocker) {
 			"side": sampleUpdaterInspect("x", "side", "example.com/side:1"),
 		},
 	}
-	// dependent scanned first: ordering must still put the parent first
+	stub.trackCreates = true
+	// dependent scanned first: the apply order is the scan order
 	results := []scanner.Result{ndResult("d-id", "side", "container:p-id"), ndResult("p-id", "parent", "default")}
 	return results, stub
 }
@@ -101,6 +81,7 @@ func ndUpdater(stub *stubUpdaterDocker) *updater.Updater {
 func TestApplyPhase_ParentFirstThenDependentOnNewID(t *testing.T) {
 	st := openStore(t)
 	results, stub := ndPhase()
+	results = []scanner.Result{results[1], results[0]} // parent scanned first
 	pinResults(t, st, results)
 	out := applyEligibleUpdates(context.Background(), results, ndUpdater(stub), st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 
@@ -111,15 +92,15 @@ func TestApplyPhase_ParentFirstThenDependentOnNewID(t *testing.T) {
 		t.Fatalf("parent dependents = %+v", got)
 	}
 	if len(stub.pullOrder) != 2 || !strings.Contains(stub.pullOrder[0], "parent") {
-		t.Errorf("pull order = %v, want the parent first", stub.pullOrder)
+		t.Errorf("pull order = %v, want the scan order (parent first)", stub.pullOrder)
 	}
 	// the dependent's own update ran against the container created for it
 	stub.inspectMu.Lock()
-	defer stub.inspectMu.Unlock()
 	late := false
 	for _, id := range stub.inspectIDs {
 		late = late || id == "new-side"
 	}
+	stub.inspectMu.Unlock()
 	if !late {
 		t.Errorf("dependent's own update did not use its new ID: %v", stub.inspectIDs)
 	}
@@ -129,6 +110,79 @@ func TestApplyPhase_ParentFirstThenDependentOnNewID(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("no audit naming re-attached dependents: %v", auditDetails(t, st))
+	}
+}
+
+// A dependent scanned before its parent is updated first, as ordered; the
+// parent's update then lists fresh and re-points the container it finds.
+func TestApplyPhase_DependentFirstThenParentRepointsNewContainer(t *testing.T) {
+	st := openStore(t)
+	results, stub := ndPhase() // dependent first
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, ndUpdater(stub), st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
+
+	if !out["parent"].Success || !out["side"].Success {
+		t.Fatalf("outcomes: parent %+v, side %+v", out["parent"], out["side"])
+	}
+	if len(stub.pullOrder) != 2 || !strings.Contains(stub.pullOrder[0], "side") {
+		t.Errorf("pull order = %v, want the scan order (dependent first)", stub.pullOrder)
+	}
+	deps := out["parent"].Dependents
+	if len(deps) != 1 || deps[0].OldID != "new-side" {
+		t.Errorf("parent must re-point the dependent's new container, got %+v", deps)
+	}
+}
+
+// The reorder that moved dependents after their parent broke compose
+// depends_on: bweb depends_on bdep, which shares aparent's network.
+func TestApplyPhase_ComposeDependsOnOrderPreserved(t *testing.T) {
+	st := openStore(t)
+	web := ndResult("w-id", "bweb", "bridge")
+	dep := ndResult("d-id", "bdep", "container:a-id")
+	par := ndResult("a-id", "aparent", "default")
+	for _, r := range []*scanner.Result{&web, &dep, &par} {
+		r.Container.Labels = map[string]string{"com.docker.compose.project": "p", "com.docker.compose.service": r.Container.Name}
+	}
+	web.Container.Labels["com.docker.compose.depends_on"] = "bdep:service_started:false"
+	results := []scanner.Result{web, par, dep}
+	if got := names(scanner.SortByDependencies(results, slog.Default())); got != "aparent,bdep,bweb" {
+		t.Fatalf("sorted order = %s", got)
+	}
+	stub := &stubUpdaterDocker{
+		startupHealth: docker.HealthHealthy,
+		containers: map[string]*docker.ContainerInspect{
+			"w-id": sampleUpdaterInspect("w-id", "bweb", "example.com/bweb:1"),
+			"d-id": sampleUpdaterInspect("d-id", "bdep", "example.com/bdep:1"),
+			"a-id": sampleUpdaterInspect("a-id", "aparent", "example.com/aparent:1"),
+		},
+		running: []docker.Container{
+			{ID: "w-id", Name: "bweb", NetworkMode: "bridge"},
+			{ID: "a-id", Name: "aparent", NetworkMode: "default"},
+			{ID: "d-id", Name: "bdep", NetworkMode: "container:a-id"},
+		},
+		trackCreates: true,
+		imageIDs:     map[string]string{"example.com/bdep:1": "sha256:old"},
+		createdAs: map[string]*docker.ContainerInspect{
+			"bdep": sampleUpdaterInspect("x", "bdep", "example.com/bdep:1"),
+		},
+	}
+	stub.containers["d-id"].HostConfig = []byte(`{"NetworkMode":"container:a-id"}`)
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, ndUpdater(stub), st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
+	for _, n := range []string{"bweb", "bdep", "aparent"} {
+		if !out[n].Success {
+			t.Fatalf("%s: %+v", n, out[n])
+		}
+	}
+	want := []string{"aparent", "bdep", "bweb"}
+	if len(stub.pullOrder) != 3 {
+		t.Fatalf("pull order = %v", stub.pullOrder)
+	}
+	for i, w := range want {
+		if !strings.Contains(stub.pullOrder[i], w) {
+			t.Errorf("pull order = %v, want %v", stub.pullOrder, want)
+			break
+		}
 	}
 }
 
@@ -159,6 +213,7 @@ func TestApplyPhase_DependentOfFailedParentIsSkipped(t *testing.T) {
 	st := openStore(t)
 	results, stub := ndPhase()
 	stub.running = nil // no live dependents: this is about the scan results
+	results = []scanner.Result{results[1], results[0]}
 	stub.startupHealth = docker.HealthUnhealthy
 	pinResults(t, st, results)
 	out := applyEligibleUpdates(context.Background(), results, ndUpdater(stub), st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)

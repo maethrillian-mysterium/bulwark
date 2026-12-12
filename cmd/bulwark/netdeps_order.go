@@ -31,45 +31,6 @@ func netParentIndex(rs []scanner.Result, self int, ref string) int {
 	return -1
 }
 
-// orderNetworkParentsFirst keeps the order of rs but moves every container
-// that shares another result's network (network_mode: container:X) after
-// that parent, so the parent's update can re-attach it before its own update
-// runs. Stable; a cycle (which the engine cannot create) falls back to the
-// remaining input order.
-func orderNetworkParentsFirst(rs []scanner.Result) []scanner.Result {
-	parent := make([]int, len(rs))
-	any := false
-	for i, r := range rs {
-		parent[i] = netParentIndex(rs, i, netParentRef(r))
-		any = any || parent[i] >= 0
-	}
-	if !any {
-		return rs
-	}
-	out := make([]scanner.Result, 0, len(rs))
-	done := make([]bool, len(rs))
-	for len(out) < len(rs) {
-		progressed := false
-		for i := range rs {
-			if done[i] || (parent[i] >= 0 && !done[parent[i]]) {
-				continue
-			}
-			done[i] = true
-			out = append(out, rs[i])
-			progressed = true
-		}
-		if !progressed {
-			for i := range rs {
-				if !done[i] {
-					done[i] = true
-					out = append(out, rs[i])
-				}
-			}
-		}
-	}
-	return out
-}
-
 // netParentSkip reports the name of the parent whose failed or held update
 // this cycle means r (a container sharing its network) must not be updated:
 // after a parent that failed or rolled back, the dependent's update would be

@@ -143,9 +143,11 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 	// services come up after the things they depend on are already on
 	// their new image. Containers without a Compose project pass through
 	// in scan order — they have no ordering relationship to anything else.
-	// A container sharing another's network (network_mode: container:X) goes
-	// after that parent, whose update re-attaches it.
-	ordered := orderNetworkParentsFirst(scanner.SortByDependencies(results, logger))
+	// Containers sharing another's network (network_mode: container:X) keep
+	// this order: a dependent updated first is re-pointed by its parent's
+	// update (which lists fresh); a parent first re-attaches the dependent,
+	// whose own update then runs on its new ID (netIDs).
+	ordered := scanner.SortByDependencies(results, logger)
 	idmap := newNetIDs()
 	out := make(map[string]applyOutcome)
 	heldStacks := make(map[string]string)   // project → first held peer

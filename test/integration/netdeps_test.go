@@ -165,3 +165,45 @@ func TestNetDeps_UpdatingTheDependentItself(t *testing.T) {
 		t.Errorf("dependent image = %s, want %s", got, d2)
 	}
 }
+
+// The parent's pull moves a tag the dependent shares (an unpinned target):
+// recreating the dependent would silently put it on the new image. The
+// update must roll back and leave the sidecar on the image it ran.
+func TestNetDeps_SharedMovingTagNeverMovesTheDependent(t *testing.T) {
+	const parent, dep = "bulwark-it-ndm-parent", "bulwark-it-ndm-dep"
+	reg := localRegistry(t)
+	ref := reg + "/bulwark-it/ndm:latest"
+	img := func(v string) string {
+		return "FROM busybox:1.36\nLABEL bulwark.it.version=" + v + "\nCMD [\"sh\",\"-c\",\"exec sleep 3600\"]\n"
+	}
+	buildAndPush(t, ref, img("v1"))
+	v1 := dockerCLI(t, "image", "inspect", "-f", "{{.Id}}", ref)
+	keep := reg + "/bulwark-it/ndm:keep-v1" // holds v1 once the tag moves
+	dockerCLI(t, "tag", ref, keep)
+	rmAll(t, dep, parent)
+
+	pid := dockerCLI(t, "run", "-d", "--name", parent, ref)
+	did := dockerCLI(t, "run", "-d", "--name", dep, "--network", "container:"+parent, ref)
+	buildAndPush(t, ref, img("v2")) // the registry now serves v2 under the tag
+	dockerCLI(t, "tag", keep, ref)  // the local tag still names v1 until the pull
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	res := netUpdater().ApplyWithOptions(ctx, pid, ref, updater.ApplyOptions{})
+	if res.Outcome == updater.OutcomeApplied {
+		t.Fatalf("applied with the dependent on a different image: %+v", res)
+	}
+	if res.Outcome != updater.OutcomeRolledBack || !res.RolledBack {
+		t.Fatalf("outcome=%s rolledBack=%v err=%v", res.Outcome, res.RolledBack, res.Err)
+	}
+	if got := dockerCLI(t, "inspect", "-f", "{{.Id}}", parent); got != pid {
+		t.Errorf("parent is %s, want the original %s", got, pid)
+	}
+	if got := dockerCLI(t, "inspect", "-f", "{{.Id}}", dep); got != did {
+		t.Errorf("dependent is %s, want the original %s", got, did)
+	}
+	if got := dockerCLI(t, "inspect", "-f", "{{.Image}}", dep); got != v1 {
+		t.Errorf("dependent image %s, want the original %s", got, v1)
+	}
+	netState(t, dep, pid, "")
+}

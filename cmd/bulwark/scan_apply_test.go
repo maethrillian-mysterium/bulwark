@@ -61,6 +61,8 @@ type stubUpdaterDocker struct {
 	// createdAs gives CreateContainer a ready inspect for a container name
 	// (so a re-created container can be updated in turn).
 	createdAs map[string]*docker.ContainerInspect
+	// trackCreates makes CreateContainer update running (tests only).
+	trackCreates bool
 	// inspectIDs records every InspectContainer id, in order.
 	inspectMu  sync.Mutex
 	inspectIDs []string
@@ -123,6 +125,18 @@ func (s *stubUpdaterDocker) CreateContainer(_ context.Context, name string, cfg 
 	atomic.AddInt32(&s.creates, 1)
 	s.lastCreate = cfg
 	id := "new-" + name
+	if s.trackCreates {
+		// the recreated container replaces the one that held the name
+		var hc struct{ NetworkMode string }
+		_ = json.Unmarshal(cfg.HostConfig, &hc)
+		kept := s.running[:0:0]
+		for _, c := range s.running {
+			if c.Name != name {
+				kept = append(kept, c)
+			}
+		}
+		s.running = append(kept, docker.Container{ID: id, Name: name, NetworkMode: hc.NetworkMode})
+	}
 	if tmpl, ok := s.createdAs[name]; ok {
 		cp := *tmpl
 		cp.ID = id

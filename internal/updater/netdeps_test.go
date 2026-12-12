@@ -303,7 +303,7 @@ func TestNetDeps_BulwarkSharingParentsNetnsRefuses(t *testing.T) {
 	u, fd := ndHexFixture()
 	u.procRoot = ndProcRoot(t, ndHexID) // bulwark is a dependent of (or is) the parent
 	res := u.ApplyWithOptions(context.Background(), ndHexID, ndTarget, ApplyOptions{})
-	if !res.DependentsBlocked || !errors.Is(res.Err, ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "by hand") {
+	if !res.DependentsBlocked || !errors.Is(res.Err, ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "bulwark's own container") || !strings.Contains(res.Err.Error(), "by hand") {
 		t.Fatalf("blocked=%v err=%v", res.DependentsBlocked, res.Err)
 	}
 	for _, o := range fd.ops {
@@ -366,15 +366,42 @@ func TestNetDeps_LostCreateAckUndone(t *testing.T) {
 	}
 }
 
-func TestNetDeps_MidUpdateJoinerFailsAndRollsBack(t *testing.T) {
-	u, fd := ndFixture(true)
+// ndLatecomer lists a container "latecomer" joined to the parent from the
+// given ListContainers call on.
+func ndLatecomer(fd *fakeDocker, from int) {
 	base := append([]docker.Container(nil), fd.listed...)
+	late := sampleInspect("n-id", "latecomer", "example.com/late:1")
+	late.Running = true
+	fd.containers["n-id"] = late
 	fd.listFn = func(call int) []docker.Container {
-		if call == 1 {
+		if call < from {
 			return base
 		}
-		return append(append([]docker.Container(nil), base...), docker.Container{ID: "n-id", Name: "latecomer", NetworkMode: "container:p-id"})
+		return append(append([]docker.Container(nil), base...), docker.Container{ID: "n-id", Name: "latecomer", NetworkMode: "container:p-id", State: "running"})
 	}
+}
+
+// A container that joins after the pre-flight but before the parent stops
+// is refused up front: nothing is touched.
+func TestNetDeps_JoinerBeforeStopBlocksUntouched(t *testing.T) {
+	u, fd := ndFixture(true)
+	ndLatecomer(fd, 2)
+	res := ndApply(u)
+	if !res.DependentsBlocked || !errors.Is(res.Err, ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "latecomer") {
+		t.Fatalf("outcome %s blocked=%v err %v", res.Outcome, res.DependentsBlocked, res.Err)
+	}
+	for _, o := range fd.ops {
+		if strings.HasPrefix(o, "stop:") || strings.HasPrefix(o, "rename:") || strings.HasPrefix(o, "create:") {
+			t.Errorf("side effect %q ran: %v", o, fd.ops)
+		}
+	}
+}
+
+// A joiner that appears between the pre-stop check and the final re-check
+// loses its netns at the parent stop: it must be restarted after the rollback.
+func TestNetDeps_MidUpdateJoinerFailsAndRollsBack(t *testing.T) {
+	u, fd := ndFixture(true)
+	ndLatecomer(fd, 3)
 	res := ndApply(u)
 	if res.Outcome != OutcomeRolledBack || !res.RolledBack || !strings.Contains(res.Err.Error(), "latecomer") {
 		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
@@ -386,6 +413,78 @@ func TestNetDeps_MidUpdateJoinerFailsAndRollsBack(t *testing.T) {
 		if r == "p-id" || r == "d-id" {
 			t.Errorf("old container %s removed despite the race: %v", r, fd.ops)
 		}
+	}
+	stop, start := lastOpIndex(fd.ops, "stop:n-id"), lastOpIndex(fd.ops, "start:n-id")
+	if stop < 0 || start < stop || start < lastOpIndex(fd.ops, "start:p-id") {
+		t.Errorf("latecomer not restarted after the parent rollback: %v", fd.ops)
+	}
+}
+
+func TestNetDeps_MidUpdateJoinerRestartFailureIsRollbackFailed(t *testing.T) {
+	u, fd := ndFixture(true)
+	ndLatecomer(fd, 3)
+	fd.failurePoints = map[string]error{"start:n-id": errors.New("no netns")}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRollbackFailed || res.RolledBack || !strings.Contains(res.Err.Error(), "latecomer") {
+		t.Fatalf("outcome %s rolledBack %v err %v", res.Outcome, res.RolledBack, res.Err)
+	}
+}
+
+// The parent's pull can move a tag the dependent shares: recreating it would
+// silently put it on a new image.
+func TestNetDeps_ImageMovedByPullFailsAndRollsBack(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 { // after the pull
+			fd.imageIDs[ndDepImg] = "sha256:moved"
+		}
+	}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack || !strings.Contains(res.Err.Error(), "different image") {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "create:sidecar") >= 0 {
+		t.Errorf("dependent recreated on a moved image: %v", fd.ops)
+	}
+	if len(res.Dependents) != 0 {
+		t.Errorf("dependents reported: %+v", res.Dependents)
+	}
+}
+
+// A dependent started during the pull must not be left stopped.
+func TestNetDeps_DependentStartedDuringPullIsStarted(t *testing.T) {
+	u, fd := ndFixture(false)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			fd.containers["d-id"].Running = true
+		}
+	}
+	res := ndApply(u)
+	if res.Outcome != OutcomeApplied {
+		t.Fatalf("outcome %s err %v", res.Outcome, res.Err)
+	}
+	if opIndex(fd.ops, "start:new-sidecar") < 0 || !res.Dependents[0].Restarted {
+		t.Errorf("dependent left stopped: %v / %+v", fd.ops, res.Dependents)
+	}
+}
+
+// The restarted dependent must pass its health wait, not just run.
+func TestNetDeps_RestartedDependentMustBeHealthy(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.healthByID = map[string]docker.HealthStatus{"new-app": docker.HealthUnhealthy, "d-id": docker.HealthUnhealthy}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRollbackFailed || res.RolledBack || !strings.Contains(res.Err.Error(), "sidecar") {
+		t.Fatalf("outcome %s rolledBack %v err %v", res.Outcome, res.RolledBack, res.Err)
+	}
+}
+
+// A cancelled context during the pre-flight is not a dependents hold.
+func TestNetDeps_CancelledPreflightIsNotABlock(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.failurePoints = map[string]error{"list": context.Canceled}
+	res := ndApply(u)
+	if res.DependentsBlocked || !errors.Is(res.Err, context.Canceled) || res.Outcome == OutcomeApplied {
+		t.Fatalf("blocked=%v outcome %s err %v", res.DependentsBlocked, res.Outcome, res.Err)
 	}
 }
 
@@ -409,7 +508,7 @@ func TestNetDeps_MidUpdateJoinerWithoutDependentsFails(t *testing.T) {
 	fd.listed = []docker.Container{{ID: "p-id", Name: "app", NetworkMode: "default"}}
 	delete(fd.containers, "d-id")
 	fd.listFn = func(call int) []docker.Container {
-		if call == 1 {
+		if call < 3 {
 			return fd.listed
 		}
 		return append(append([]docker.Container(nil), fd.listed...), docker.Container{ID: "n-id", Name: "latecomer", NetworkMode: "container:p-id"})
@@ -478,7 +577,7 @@ func TestNetDeps_SuccessCleanupSurvivesCancelledContext(t *testing.T) {
 	u, fd := ndFixture(false)
 	ctx, cancel := context.WithCancel(context.Background())
 	fd.hook = func(op string) {
-		if op == "list" && fd.listCalls == 2 { // the re-list before removing the old parent
+		if op == "list" && fd.listCalls == 3 { // the re-list before removing the old parent
 			cancel()
 		}
 	}

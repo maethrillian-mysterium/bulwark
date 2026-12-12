@@ -318,6 +318,7 @@ func TestApply_HappyPath_NoHealthcheck(t *testing.T) {
 		"inspect-image:sha256:old-old-id",
 		"list",
 		"pull:lscr.io/linuxserver/sonarr:4.0.11-ls47",
+		"list", // dependents re-check right before the stop
 		"stop:old-id",
 		"rename:old-id->sonarr-bulwark-old",
 		"create:sonarr",

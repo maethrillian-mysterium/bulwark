@@ -370,6 +370,10 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// recreated onto the new parent, and an unverifiable set blocks the update.
 	deps, err := u.findDependents(ctx, insp)
 	if err != nil {
+		if isCtxErr(err) {
+			res.Err = err
+			return res
+		}
 		res.DependentsBlocked = true
 		res.Err = err
 		logger.Warn("updater: shared-network dependents unverifiable; NOT updating",
@@ -452,6 +456,15 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}
 	}
 
+	// Right before the parent stops: a container that joined it during the
+	// hook or pull would lose its network. Nothing is touched yet.
+	if err := u.checkDependentSet(ctx, insp, deps); err != nil {
+		u.tryDestroySnapshot(ctx, &res, logger)
+		res.Err = err
+		res.DependentsBlocked = !isCtxErr(err)
+		return res
+	}
+
 	// Once the parent may go down, its dependents lose their network: unless
 	// the update ends Applied they are restarted, and a failure to do so
 	// downgrades the outcome.
@@ -512,8 +525,9 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 
 	// --- 7.5. Re-attach shared-network dependents to the new container ----
 	// Also re-lists right before the old parent is removed (race check).
-	results, cause, undoErr := u.repointDependents(ctx, insp, deps, newID, logger)
+	results, late, cause, undoErr := u.repointDependents(ctx, insp, deps, newID, logger)
 	if cause != nil {
+		deps = append(deps, late...) // restarted after the rollback, like the rest
 		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, cause, joinRollbackErrs(undoErr, rbErr))
 		return res
