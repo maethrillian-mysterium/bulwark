@@ -88,12 +88,22 @@ func RedactHost(h string) string {
 	if !ok {
 		return h
 	}
-	// userinfo ends at the last "@" before the first "/" of the path.
-	authority := rest
-	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
-		authority = rest[:i]
+	var at int
+	switch scheme {
+	case "unix", "npipe":
+		// A path: userinfo would end at the first "/", and an "@" later
+		// in the path (/run/user@1000/...) is not a credential.
+		authority := rest
+		if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+			authority = rest[:i]
+		}
+		at = strings.LastIndex(authority, "@")
+	default:
+		// A network host: mask up to the LAST "@" anywhere, so a
+		// credential holding "/", "?" or "#" is still covered. checkHost
+		// refuses a host whose "@" is not userinfo.
+		at = strings.LastIndex(rest, "@")
 	}
-	at := strings.LastIndex(authority, "@")
 	if at < 0 {
 		return h
 	}
@@ -186,8 +196,18 @@ func checkHost(ep Endpoint) error {
 	case "tcp", "http", "https":
 		// Parse now, so a malformed host is refused here with the
 		// redacted form instead of later in a url.Error that quotes it raw.
-		if _, err := url.Parse("http://" + strings.SplitN(ep.Host, "://", 2)[1]); err != nil {
+		u, err := url.Parse("http://" + strings.SplitN(ep.Host, "://", 2)[1])
+		if err != nil {
 			return fmt.Errorf("docker: endpoint %q (from %s) is not a valid URL", h, ep.Source)
+		}
+		// An "@" that url.Parse does not read as userinfo (a credential
+		// holding "/", "?" or "#" unescaped) would be dialled as a host
+		// name and sent nowhere as auth. Refuse; percent-encode instead.
+		if strings.Contains(ep.Host, "@") && (u.User == nil || strings.Contains(u.Host+u.Path+u.RawQuery+u.Fragment, "@")) {
+			return fmt.Errorf("docker: endpoint %q (from %s) has an \"@\" outside its userinfo; percent-encode \"/\", \"?\" and \"#\" in credentials", h, ep.Source)
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("docker: endpoint %q (from %s) must not carry a query or fragment", h, ep.Source)
 		}
 	}
 	switch scheme {

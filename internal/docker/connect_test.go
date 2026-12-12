@@ -585,7 +585,7 @@ func TestConnect_ClassifiesTransientVersusConfig(t *testing.T) {
 func TestRedactHost(t *testing.T) {
 	cases := map[string]string{
 		"https://tok@192.0.2.10:2376":       "https://xxxxx@192.0.2.10:2376",
-		"https://u:p@192.0.2.10/x@y":        "https://xxxxx@192.0.2.10/x@y",
+		"https://u:p@192.0.2.10/x@y":        "https://xxxxx@y", // over-masks; checkHost refuses such a host
 		"tcp://192.0.2.10:2375":             "tcp://192.0.2.10:2375",
 		"unix:///run/user@1000/docker.sock": "unix:///run/user@1000/docker.sock",
 		"/var/run/docker.sock":              "/var/run/docker.sock",
@@ -657,5 +657,34 @@ func TestClient_DoesNotFollowRedirects(t *testing.T) {
 	_, err := New(srv.URL).Negotiate(context.Background())
 	if err == nil || hits != 1 {
 		t.Fatalf("hits = %d, err = %v; want one request and a refusal", hits, err)
+	}
+}
+
+func TestResolve_CredentialsWithReservedCharactersNeverLeak(t *testing.T) {
+	sec := "s3cr" + "notreal"
+	for _, h := range []string{
+		"https://user:" + sec + "#x@192.0.2.10:2376",
+		"https://user:" + sec + "/x@192.0.2.10:2376",
+		"https://" + sec + "?x@192.0.2.10:2376",
+		"tcp://" + sec + "#x@192.0.2.10:2376",
+	} {
+		ep, err := ResolveEndpoint(ConnectOptions{Host: h, TLS: &TLSFiles{}, Getenv: env(nil)})
+		if err == nil {
+			t.Errorf("%s: accepted as %+v", RedactHost(h), ep)
+			continue
+		}
+		if strings.Contains(err.Error(), sec) {
+			t.Errorf("secret leaked: %v", err)
+		}
+		if strings.Contains(RedactHost(h), sec) {
+			t.Errorf("RedactHost leaked: %s", RedactHost(h))
+		}
+	}
+	// Percent-encoded credentials work.
+	if _, err := ResolveEndpoint(ConnectOptions{Host: "https://user:a%2Fb%23c@192.0.2.10:2376", Getenv: env(nil)}); err != nil {
+		t.Errorf("encoded credentials refused: %v", err)
+	}
+	if _, err := ResolveEndpoint(ConnectOptions{Host: "https://192.0.2.10:2376/?x=1", Getenv: env(nil)}); err == nil {
+		t.Error("query accepted")
 	}
 }
