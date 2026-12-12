@@ -32,8 +32,12 @@ type applyOutcome struct {
 	BreakGlass   bool   // trust gate failed but an audited break-glass override applied
 	HoldReason   string // when Blocked by something other than the trust gate (e.g. a snapshot hold): why, and how to unblock
 	Err          error
-	NewImage     string
-	OldImage     string
+	// Outcome is the updater's classified outcome (empty when no apply was
+	// attempted). The dead-man ping reads rollback_failed and
+	// stop_failed_restored from it.
+	Outcome  updater.Outcome
+	NewImage string
+	OldImage string
 }
 
 // snapshotOverrideLookup yields the per-container override for the
@@ -464,6 +468,7 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		Success:    res.Err == nil && !res.RolledBack,
 		RolledBack: res.RolledBack,
 		Err:        res.Err,
+		Outcome:    res.Outcome,
 	}
 	if res.VerifyBlocked {
 		// The updater's own verify-before-pull refused the image: nothing

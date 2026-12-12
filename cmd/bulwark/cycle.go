@@ -83,6 +83,49 @@ type scanCycleResult struct {
 	ApplyGated bool
 	StartedAt  time.Time
 	FinishedAt time.Time
+	// RecordErr is set when the scan could not be persisted to the store.
+	RecordErr error
+}
+
+// cycleHealthError decides whether a completed cycle counts as broken for the
+// dead-man ping (nil: send the success ping). Exactly these rules:
+//
+//   - the scan itself failed (listing containers): err is returned;
+//   - every non-skipped result has a scan error (and at least one exists):
+//     the registry or docker side is down;
+//   - an apply ended rollback_failed or stop_failed_restored (the service
+//     may be down, or the update machinery could not stop the old container);
+//   - the scan could not be recorded to the store.
+//
+// Partial per-container registry errors alone are healthy (they are logged)
+// so one flaky private registry does not page; a good rollback is healthy
+// (it is notified separately).
+func cycleHealthError(res scanCycleResult, err error) error {
+	if err != nil {
+		return err
+	}
+	scanned, errored := 0, 0
+	for _, r := range res.Results {
+		if r.Skipped {
+			continue
+		}
+		scanned++
+		if r.Err != nil {
+			errored++
+		}
+	}
+	if scanned > 0 && errored == scanned {
+		return fmt.Errorf("every scanned container errored (%d)", errored)
+	}
+	for name, oc := range res.Applies {
+		if oc.Outcome == updater.OutcomeRollbackFailed || oc.Outcome == updater.OutcomeStopFailedRestored {
+			return fmt.Errorf("apply of %s ended %s", name, oc.Outcome)
+		}
+	}
+	if res.RecordErr != nil {
+		return fmt.Errorf("scan not recorded: %w", res.RecordErr)
+	}
+	return nil
 }
 
 // runScanCycle executes one full pipeline iteration: scan → events → dedup
@@ -218,6 +261,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		recorded, err := cfg.Store.RecordScan(rec)
 		if err != nil {
 			logger.Warn("could not persist scan record", "err", err)
+			res.RecordErr = err
 		} else {
 			scanID = recorded.ID
 		}

@@ -228,8 +228,10 @@ type NotificationsConfig struct {
 }
 
 // DeadmanConfig is the dead-man ping: after every scan cycle Bulwark GETs URL
-// (cycle completed) or FailURL (cycle returned an error; when empty nothing is
-// sent, so the missing success ping is the alarm). Both URLs embed a secret
+// (cycle healthy) or FailURL (cycle broken; when empty nothing is sent, so the
+// missing success ping is the alarm). Broken means: listing containers failed,
+// every scanned container errored, an apply ended rollback_failed or
+// stop_failed_restored, or the scan could not be recorded. Both URLs embed a secret
 // token (healthchecks.io / Uptime Kuma push style): use ${VAR} / VAR_FILE
 // substitution and never commit them. They are never logged.
 type DeadmanConfig struct {

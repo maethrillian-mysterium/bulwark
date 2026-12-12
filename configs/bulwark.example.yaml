@@ -296,9 +296,14 @@ notifications:
     schedule: "0 8 * * *"
 
   # Dead-man ping (healthchecks.io / Uptime Kuma push style). After every scan
-  # cycle (scheduled or API-triggered) that completes without error Bulwark GETs
-  # url; if the cycle failed it GETs fail_url when set, else sends nothing — the
-  # missing success ping is what raises the alarm. http/https only, 10s timeout.
+  # cycle (scheduled or API-triggered) Bulwark GETs url when the cycle is
+  # healthy, and fail_url (else nothing: the missing success ping raises the
+  # alarm) when it is not. A cycle is NOT healthy when: listing the containers
+  # failed; every scanned (non-skipped) container errored; an apply ended
+  # rollback_failed or stop_failed_restored; or the scan could not be recorded
+  # to the store. Some containers erroring (one flaky registry) and a good
+  # rollback are healthy (the latter is notified separately).
+  # http/https only (use https: the token travels in the URL), 10s timeout.
   # Both URLs embed a secret token: keep them in ${VAR} / VAR_FILE, they are
   # never logged (only the host is) and the dashboard shows them as ***.
   # deadman:

@@ -884,9 +884,14 @@ All are off by default; see `configs/bulwark.example.yaml` for the keys.
   scan (max 1h, shorter than `scan_interval`). API triggers and the startup
   scan are never delayed.
 - **`notifications.deadman.url` / `fail_url`**: healthchecks.io / Uptime Kuma
-  push style. After each scan cycle Bulwark GETs `url` when it completed
-  without error, `fail_url` when it errored (nothing if unset, so the missing
-  ping is the alarm). 10s timeout, http/https only, redirects not followed.
+  push style. After each scan cycle Bulwark GETs `url` when the cycle is
+  healthy and `fail_url` when it is not (nothing if unset, so the missing ping
+  is the alarm). A cycle is unhealthy when: listing the containers failed;
+  every scanned (non-skipped) container errored; an apply ended
+  `rollback_failed` or `stop_failed_restored`; or the scan could not be
+  recorded to the store. Some containers erroring (one flaky private registry)
+  and a good rollback are healthy; they are logged and notified separately.
+  Use `https://` URLs (the token travels in the URL). 10s timeout, http/https only, redirects not followed.
   The URL is a secret: keep it in `${VAR}` / `VAR_FILE`; it is never logged
   (only the host) and the dashboard shows it as `***`.
 - **`docker.include_restarting`**: containers Docker reports as `restarting`

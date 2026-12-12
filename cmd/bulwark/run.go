@@ -438,6 +438,11 @@ Flags:`)
 			All:                *all,
 			ApplyOnly:          applyOnlyFor(only),
 		})
+		for i := range cycle.Results {
+			if r := cycle.Results[i]; !r.Skipped && r.Err != nil {
+				logger.Warn("run: container scan failed", "container", r.Container.Name, "err", r.Err)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -461,7 +466,9 @@ Flags:`)
 			"digest_queued", cycle.DigestQueued,
 			"security_urgent", securityUrgent,
 		)
-		return nil
+		// A cycle that ran but is broken (see cycleHealthError) fails the
+		// job so the dead-man ping goes to fail_url.
+		return cycleHealthError(cycle, nil)
 	}
 	// Dead-man ping after every cycle (scheduled or triggered). Config errors
 	// were already rejected by Validate; a build failure here only disables
@@ -475,13 +482,11 @@ Flags:`)
 		deadman = dm
 		logger.Info("run: dead-man ping enabled", "fail_url", loaded.Notifications.Deadman.FailURL != "")
 	}
-	scans := serializeScans(func(ctx context.Context, only *api.ScanFilter) error {
-		err := scanCycleJob(ctx, only)
-		if dockerClient != nil {
-			deadman.Ping(ctx, err) // nil-safe; bounded by notifier.DeadmanTimeout
-		}
-		return err
-	})
+	pinger := deadman
+	if dockerClient == nil {
+		pinger = nil
+	}
+	scans := serializeScans(withDeadman(scanCycleJob, pinger))
 	scanJob := scans.Run
 
 	// digestJob is the cron-driven flush that runs in its own scheduler
@@ -998,6 +1003,17 @@ type serializedScans struct {
 
 func serializeScans(job func(ctx context.Context, only *api.ScanFilter) error) *serializedScans {
 	return &serializedScans{sem: make(chan struct{}, 1), job: job}
+}
+
+// withDeadman pings dm after every run of job with the job's error (nil
+// success: url; error: fail_url, or nothing when none is configured). A nil
+// dm is a no-op wrapper.
+func withDeadman(job func(context.Context, *api.ScanFilter) error, dm *notifier.Deadman) func(context.Context, *api.ScanFilter) error {
+	return func(ctx context.Context, only *api.ScanFilter) error {
+		err := job(ctx, only)
+		dm.Ping(ctx, err) // nil-safe; bounded by notifier.DeadmanTimeout
+		return err
+	}
 }
 
 // applyOnlyFor adapts a per-image filter to the cycle's apply predicate; nil
