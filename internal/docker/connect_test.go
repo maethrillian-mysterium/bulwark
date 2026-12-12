@@ -636,3 +636,26 @@ func TestConnect_UserinfoNeverInURLAndSentAsBasicAuth(t *testing.T) {
 		t.Errorf("basic auth = %v %q", gotOK, gotUser)
 	}
 }
+
+func TestResolve_MalformedHostRefusedRedacted(t *testing.T) {
+	tok := "tok-" + "notreal"
+	for _, h := range []string{"https://" + tok + "@192.0.2.1%zz", "tcp://" + tok + "@192.0.2.1%zz"} {
+		_, _, _, err := Connect(context.Background(), ConnectOptions{Host: h, TLS: &TLSFiles{}, Getenv: env(nil)})
+		if !errors.Is(err, ErrEndpointConfig) || strings.Contains(err.Error(), tok) {
+			t.Errorf("%s: err = %v", h, err)
+		}
+	}
+}
+
+func TestClient_DoesNotFollowRedirects(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	}))
+	defer srv.Close()
+	_, err := New(srv.URL).Negotiate(context.Background())
+	if err == nil || hits != 1 {
+		t.Fatalf("hits = %d, err = %v; want one request and a refusal", hits, err)
+	}
+}

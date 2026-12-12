@@ -63,6 +63,11 @@ type Client struct {
 	basicAuth *url.Userinfo
 }
 
+// noRedirects stops the client following a redirect: the Docker API never
+// sends one, and following it could carry the basic-auth header to another
+// port or from https to http on the same host name.
+func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 // splitUserinfo removes userinfo from a base URL.
 func splitUserinfo(base string) (string, *url.Userinfo) {
 	u, err := url.Parse(base)
@@ -107,11 +112,11 @@ func newClient(host string, tc *tls.Config) *Client {
 		if tc != nil {
 			scheme = "https://"
 		}
-		c := &Client{HTTPClient: &http.Client{Transport: tcpTransport(tc)}}
+		c := &Client{HTTPClient: &http.Client{Transport: tcpTransport(tc), CheckRedirect: noRedirects}}
 		c.BaseURL, c.basicAuth = splitUserinfo(scheme + strings.TrimRight(strings.TrimPrefix(host, "tcp://"), "/"))
 		return c
 	case strings.HasPrefix(host, "http://"), strings.HasPrefix(host, "https://"):
-		c := &Client{HTTPClient: &http.Client{Transport: tcpTransport(tc)}}
+		c := &Client{HTTPClient: &http.Client{Transport: tcpTransport(tc), CheckRedirect: noRedirects}}
 		c.BaseURL, c.basicAuth = splitUserinfo(strings.TrimRight(host, "/"))
 		return c
 	}

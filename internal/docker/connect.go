@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -180,6 +181,14 @@ func checkHost(ep Endpoint) error {
 	scheme, _, hasScheme := strings.Cut(h, "://")
 	if !hasScheme {
 		scheme = "unix" // a bare path
+	}
+	switch scheme {
+	case "tcp", "http", "https":
+		// Parse now, so a malformed host is refused here with the
+		// redacted form instead of later in a url.Error that quotes it raw.
+		if _, err := url.Parse("http://" + strings.SplitN(ep.Host, "://", 2)[1]); err != nil {
+			return fmt.Errorf("docker: endpoint %q (from %s) is not a valid URL", h, ep.Source)
+		}
 	}
 	switch scheme {
 	case "unix":
