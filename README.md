@@ -236,10 +236,22 @@ reaches the Docker daemon, and who owns its data directory.
 accepts several forms, so a socket proxy is a first-class, supported option —
 not a workaround:
 
-- *(empty)*, a path (`/var/run/docker.sock`), or `unix:///path` — a Unix socket.
+- *(empty)* — found the way the `docker` CLI finds it: `DOCKER_HOST`
+  (with `DOCKER_TLS_VERIFY` / `DOCKER_CERT_PATH`), then `DOCKER_CONTEXT` or
+  the CLI's current context, then `/var/run/docker.sock`.
+- a path (`/var/run/docker.sock`) or `unix:///path` — a Unix socket.
 - `tcp://host:port` — a TCP endpoint, e.g. a
   [`docker-socket-proxy`](https://github.com/Tecnativa/docker-socket-proxy).
+  With `docker.tls.enabled` it becomes TLS; the daemon's certificate is always
+  verified (`docker.tls.ca`, else the system roots), and `docker.tls.cert` /
+  `docker.tls.key` are the client pair for a `--tlsverify` daemon.
 - `http://host` / `https://host` — an HTTP endpoint.
+
+At startup Bulwark asks the daemon for its API version and pins every call to
+it (at least 1.44, Docker Engine 25+; at most the newest version Bulwark is
+tested against). It refuses Podman and any daemon that does not identify as a
+Docker Engine. Behind a socket proxy, allow `VERSION` (on by default) so this
+check can run. `ssh://` endpoints are not supported.
 
 The **recommended** pattern, shown in
 [`docker-compose.example.yaml`](docker-compose.example.yaml), places a

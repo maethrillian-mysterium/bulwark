@@ -62,7 +62,7 @@ Flags:`)
 	listen := fs.String("listen", ":8080", "HTTP listen address (host:port)")
 	configPath := fs.String("config", "", "path to bulwark.yaml (optional)")
 	dataDir := fs.String("data-dir", os.Getenv("BULWARK_DATA_DIR"), "directory for persistent state")
-	dockerHost := fs.String("docker-host", "", "Docker socket path (default /var/run/docker.sock); empty disables Docker integration")
+	dockerHost := fs.String("docker-host", "", dockerHostFlagHelp)
 	noDocker := fs.Bool("no-docker", false, "do not connect to Docker (cross-host DIUN deployments)")
 	diunTokenDefault, err := config.SecretEnv("BULWARK_DIUN_TOKEN")
 	if err != nil {
@@ -139,13 +139,14 @@ Flags:`)
 	case *noDocker:
 		logger.Info("serve: --no-docker set, container matching disabled")
 	default:
-		dc := docker.New(*dockerHost)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := dc.Ping(ctx)
-		cancel()
-		if err != nil {
-			logger.Warn("serve: Docker socket unreachable; running without container matching", "err", err)
-		} else {
+		dc, err := connectDocker(*dockerHost, loaded, logger)
+		switch {
+		case errors.Is(err, docker.ErrUnsupportedRuntime):
+			// Reachable but refused: say so loudly rather than run on.
+			return fmt.Errorf("serve: %w", err)
+		case err != nil:
+			logger.Warn("serve: Docker unreachable; running without container matching", "err", err)
+		default:
 			dockerClient = dc
 		}
 	}

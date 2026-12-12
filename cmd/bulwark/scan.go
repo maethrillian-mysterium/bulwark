@@ -62,7 +62,7 @@ Flags:`)
 		fs.PrintDefaults()
 	}
 
-	dockerHost := fs.String("docker-host", "", "Docker socket path (default /var/run/docker.sock)")
+	dockerHost := fs.String("docker-host", "", dockerHostFlagHelp)
 	configPath := fs.String("config", "", "path to bulwark.yaml (optional)")
 	all := fs.Bool("all", false, "include stopped containers")
 	jsonOut := fs.Bool("json", false, "emit JSON instead of human-readable text")
@@ -113,11 +113,9 @@ Flags:`)
 	// --- Wire up dependencies ------------------------------------------------
 	dockerClient := deps.Docker
 	if dockerClient == nil {
-		dc := docker.New(*dockerHost)
-		// Fail fast with a clean error message if the socket is unreachable.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := dc.Ping(ctx)
-		cancel()
+		// Fail fast with a clean error message if the daemon is unreachable,
+		// unsupported, or speaks too old an API.
+		dc, err := connectDocker(*dockerHost, loaded, logger)
 		if err != nil {
 			return err
 		}

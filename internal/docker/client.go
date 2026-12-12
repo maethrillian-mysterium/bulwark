@@ -10,6 +10,7 @@ package docker
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,9 +50,16 @@ type Client struct {
 	// PullIdleTimeout fails a pull that sends nothing for this long.
 	// Zero means DefaultPullIdleTimeout.
 	PullIdleTimeout time.Duration
+
+	// APIVersion, once Negotiate has set it, prefixes every request path
+	// ("/v1.52/containers/json"), so the daemon answers in the shape this
+	// version documents. Empty sends unversioned paths (the daemon's
+	// newest API); only tests and GET /version itself do that.
+	APIVersion string
 }
 
-// New returns a Client configured to talk to Docker. The host may be:
+// New returns a Client configured to talk to Docker without TLS. The host
+// may be:
 //
 //   - ""                 the local Unix socket at DefaultSocketPath
 //   - "/path/docker.sock" a Unix socket at that path
@@ -62,19 +70,34 @@ type Client struct {
 // TCP/HTTP endpoints let Bulwark reach the daemon through a
 // docker-socket-proxy instead of bind-mounting the raw /var/run/docker.sock,
 // so a compromised Bulwark cannot drive the Docker daemon directly.
+//
+// New does not discover or negotiate. Production code uses Connect, which
+// finds the endpoint like the docker CLI, wires TLS and pins the API
+// version; New stays for tests and for callers that already hold a host.
 func New(host string) *Client {
+	return newClient(host, nil)
+}
+
+// newClient builds the transport for host. A non-nil tc turns tcp:// into
+// https:// and is used for https://; callers (NewForEndpoint) have already
+// refused TLS on unix:// and http://.
+func newClient(host string, tc *tls.Config) *Client {
 	if host == "" {
 		host = DefaultSocketPath
 	}
 	switch {
 	case strings.HasPrefix(host, "tcp://"):
+		scheme := "http://"
+		if tc != nil {
+			scheme = "https://"
+		}
 		return &Client{
-			HTTPClient: &http.Client{Transport: tcpTransport()},
-			BaseURL:    "http://" + strings.TrimPrefix(host, "tcp://"),
+			HTTPClient: &http.Client{Transport: tcpTransport(tc)},
+			BaseURL:    scheme + strings.TrimRight(strings.TrimPrefix(host, "tcp://"), "/"),
 		}
 	case strings.HasPrefix(host, "http://"), strings.HasPrefix(host, "https://"):
 		return &Client{
-			HTTPClient: &http.Client{Transport: tcpTransport()},
+			HTTPClient: &http.Client{Transport: tcpTransport(tc)},
 			BaseURL:    strings.TrimRight(host, "/"),
 		}
 	}
@@ -99,9 +122,10 @@ func New(host string) *Client {
 // dialTimeout bounds connecting to the daemon or socket proxy.
 const dialTimeout = 5 * time.Second
 
-func tcpTransport() *http.Transport {
+func tcpTransport(tc *tls.Config) *http.Transport {
 	return &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
+		TLSClientConfig:     tc,
 		TLSHandshakeTimeout: 10 * time.Second,
 		IdleConnTimeout:     30 * time.Second,
 	}
@@ -201,7 +225,11 @@ func (c *Client) InspectImage(ctx context.Context, idOrRef string) (*ImageInspec
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
+	wirePath := path
+	if c.APIVersion != "" {
+		wirePath = "/v" + c.APIVersion + path
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+wirePath, body)
 	if err != nil {
 		return nil, err
 	}

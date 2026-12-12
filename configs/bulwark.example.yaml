@@ -19,14 +19,17 @@ docker:
   host: tcp://socket-proxy:2375
   # Host-local install without a proxy? Use the raw socket instead:
   # host: unix:///var/run/docker.sock
-  # TLS to the Docker API is NOT IMPLEMENTED YET. Setting docker.tls is a
-  # startup error until it ships; use a docker-socket-proxy on a private
-  # network instead.
+  # Leave host empty to find the daemon the way the docker CLI does:
+  # DOCKER_HOST, then the current docker context, then the default socket.
+  #
+  # TLS to a remote daemon (tcp:// or https://). The daemon's certificate is
+  # always verified: against ca when set, else the system roots. cert and
+  # key are the client pair for a daemon started with --tlsverify.
   # tls:
   #   enabled: true
-  #   cert: ""
-  #   key: ""
-  #   ca: ""
+  #   ca: /certs/ca.pem
+  #   cert: /certs/cert.pem
+  #   key: /certs/key.pem
 
 # When to scan for updates and when to actually apply them.
 # Set EITHER scan_interval OR check, not both (both is a startup error).

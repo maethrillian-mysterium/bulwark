@@ -1,0 +1,363 @@
+package docker
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Connection discovery, the way the docker CLI does it.
+//
+// Order (first match wins):
+//
+//  1. an explicit host: --docker-host, else docker.host in the config file
+//  2. DOCKER_HOST
+//  3. the context named by DOCKER_CONTEXT, else the CLI's current context
+//     (currentContext in $DOCKER_CONFIG/config.json, default ~/.docker)
+//  4. the default socket, unix:///var/run/docker.sock
+//
+// bulwark's own settings rank above the environment, matching its general
+// precedence (flag > config > discovered default). As in the CLI,
+// DOCKER_HOST beats DOCKER_CONTEXT, and the context named "default" means
+// "no context".
+//
+// TLS: docker.tls in the config, when enabled, applies to whichever endpoint
+// was chosen. Otherwise an explicit host or DOCKER_HOST takes TLS from
+// DOCKER_TLS_VERIFY and DOCKER_CERT_PATH, and a context from its own TLS
+// directory. TLS is always verified: a context with SkipTLSVerify and
+// DOCKER_TLS without DOCKER_TLS_VERIFY (the CLI's "encrypt but don't verify")
+// are refused, not honoured.
+
+// TLSFiles names the PEM files for a TLS connection to the daemon. CA empty
+// means the system roots; Cert and Key are the client pair (both or
+// neither).
+type TLSFiles struct {
+	CA   string
+	Cert string
+	Key  string
+}
+
+// ConnectOptions are the inputs to discovery.
+type ConnectOptions struct {
+	// Host is the explicit endpoint (--docker-host or docker.host); empty
+	// means discover.
+	Host string
+	// TLS is docker.tls when enabled; nil otherwise.
+	TLS *TLSFiles
+
+	// Getenv reads the environment; nil means os.Getenv. Tests inject it.
+	Getenv func(string) string
+}
+
+// Endpoint is the outcome of discovery.
+type Endpoint struct {
+	// Host is the endpoint as written by its source.
+	Host string
+	// Source says where Host came from, for the startup log line.
+	Source string
+	// TLS is the TLS material in use, nil for a plain connection.
+	TLS *TLSFiles
+}
+
+const (
+	SourceExplicit = "--docker-host / docker.host"
+	SourceEnv      = "DOCKER_HOST"
+	SourceDefault  = "default socket"
+)
+
+// ResolveEndpoint runs discovery. It reads the environment and the CLI's
+// config directory but makes no network call.
+func ResolveEndpoint(opts ConnectOptions) (Endpoint, error) {
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	// envTLS applies to the CLI's "default context" (an explicit host or
+	// DOCKER_HOST) unless docker.tls is set, which always wins.
+	defaultCtxTLS := func() (*TLSFiles, error) {
+		if opts.TLS != nil {
+			return nil, nil
+		}
+		return envTLS(getenv)
+	}
+	var ep Endpoint
+	switch {
+	case opts.Host != "":
+		ep = Endpoint{Host: opts.Host, Source: SourceExplicit}
+		tf, err := defaultCtxTLS()
+		if err != nil {
+			return Endpoint{}, err
+		}
+		ep.TLS = tf
+	case getenv("DOCKER_HOST") != "":
+		ep = Endpoint{Host: getenv("DOCKER_HOST"), Source: SourceEnv}
+		tf, err := defaultCtxTLS()
+		if err != nil {
+			return Endpoint{}, err
+		}
+		ep.TLS = tf
+	default:
+		cep, ok, err := contextEndpoint(getenv)
+		if err != nil {
+			return Endpoint{}, err
+		}
+		if ok {
+			ep = cep
+		} else {
+			ep = Endpoint{Host: "unix://" + DefaultSocketPath, Source: SourceDefault}
+		}
+	}
+	if opts.TLS != nil {
+		tf := *opts.TLS
+		ep.TLS = &tf
+	}
+	if err := checkHost(ep); err != nil {
+		return Endpoint{}, err
+	}
+	return ep, nil
+}
+
+// checkHost refuses schemes the client cannot speak and TLS on a transport
+// that cannot carry it.
+func checkHost(ep Endpoint) error {
+	h := ep.Host
+	scheme, _, hasScheme := strings.Cut(h, "://")
+	if !hasScheme {
+		scheme = "unix" // a bare path
+	}
+	switch scheme {
+	case "unix":
+		if ep.TLS != nil {
+			return fmt.Errorf("docker: TLS is set but the endpoint %q (from %s) is a Unix socket; TLS needs tcp:// or https://", h, ep.Source)
+		}
+	case "http":
+		if ep.TLS != nil {
+			return fmt.Errorf("docker: TLS is set but the endpoint %q (from %s) is plain http://; use tcp:// or https://", h, ep.Source)
+		}
+	case "tcp", "https":
+	case "ssh":
+		return fmt.Errorf("docker: endpoint %q (from %s): ssh:// is not supported; expose the daemon through a socket proxy over tcp:// (with TLS) instead", h, ep.Source)
+	case "npipe":
+		return fmt.Errorf("docker: endpoint %q (from %s): Windows named pipes are not supported", h, ep.Source)
+	default:
+		return fmt.Errorf("docker: endpoint %q (from %s): unsupported scheme %q (want unix://, tcp://, http:// or https://)", h, ep.Source, scheme)
+	}
+	return nil
+}
+
+// envTLS reads DOCKER_TLS_VERIFY / DOCKER_CERT_PATH as the CLI does: any
+// non-empty DOCKER_TLS_VERIFY turns verified TLS on, with ca.pem, cert.pem
+// and key.pem from DOCKER_CERT_PATH (default ~/.docker).
+func envTLS(getenv func(string) string) (*TLSFiles, error) {
+	if getenv("DOCKER_TLS_VERIFY") == "" {
+		if getenv("DOCKER_TLS") != "" {
+			return nil, errors.New("docker: DOCKER_TLS is set without DOCKER_TLS_VERIFY, which means TLS without checking the daemon's certificate; bulwark refuses that. Set DOCKER_TLS_VERIFY=1 (and DOCKER_CERT_PATH) or configure docker.tls")
+		}
+		return nil, nil
+	}
+	dir := getenv("DOCKER_CERT_PATH")
+	if dir == "" {
+		cd, err := cliConfigDir(getenv)
+		if err != nil {
+			return nil, fmt.Errorf("docker: DOCKER_TLS_VERIFY is set: %w", err)
+		}
+		dir = cd
+	}
+	return pemDirFiles(dir), nil
+}
+
+// pemDirFiles names the CLI's standard file names in dir, keeping only the
+// ones that exist (a CA-only directory verifies the server without a client
+// certificate).
+func pemDirFiles(dir string) *TLSFiles {
+	tf := &TLSFiles{}
+	if fileExists(filepath.Join(dir, "ca.pem")) {
+		tf.CA = filepath.Join(dir, "ca.pem")
+	}
+	if fileExists(filepath.Join(dir, "cert.pem")) {
+		tf.Cert = filepath.Join(dir, "cert.pem")
+	}
+	if fileExists(filepath.Join(dir, "key.pem")) {
+		tf.Key = filepath.Join(dir, "key.pem")
+	}
+	return tf
+}
+
+func fileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+// cliConfigDir is $DOCKER_CONFIG, else $HOME/.docker.
+func cliConfigDir(getenv func(string) string) (string, error) {
+	if d := getenv("DOCKER_CONFIG"); d != "" {
+		return d, nil
+	}
+	home := getenv("HOME")
+	if home == "" {
+		h, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot find the docker CLI config directory: %w", err)
+		}
+		home = h
+	}
+	return filepath.Join(home, ".docker"), nil
+}
+
+// contextMeta mirrors contexts/meta/<id>/meta.json.
+type contextMeta struct {
+	Name      string `json:"Name"`
+	Endpoints map[string]struct {
+		Host          string `json:"Host"`
+		SkipTLSVerify bool   `json:"SkipTLSVerify"`
+	} `json:"Endpoints"`
+}
+
+// contextEndpoint resolves DOCKER_CONTEXT or the CLI's current context.
+// ok is false when neither names a context other than "default".
+func contextEndpoint(getenv func(string) string) (Endpoint, bool, error) {
+	name := getenv("DOCKER_CONTEXT")
+	from := "DOCKER_CONTEXT"
+	dir, dirErr := cliConfigDir(getenv)
+	if name == "" {
+		if dirErr != nil {
+			// No home directory (common in a container): no CLI config,
+			// so no current context.
+			return Endpoint{}, false, nil
+		}
+		cur, err := currentContext(dir)
+		if err != nil {
+			return Endpoint{}, false, err
+		}
+		name, from = cur, "currentContext in "+filepath.Join(dir, "config.json")
+	}
+	if name == "" || name == "default" {
+		return Endpoint{}, false, nil
+	}
+	if dirErr != nil {
+		return Endpoint{}, false, fmt.Errorf("docker: context %q (from %s): %w", name, from, dirErr)
+	}
+	sum := sha256.Sum256([]byte(name))
+	id := hex.EncodeToString(sum[:])
+	metaPath := filepath.Join(dir, "contexts", "meta", id, "meta.json")
+	b, err := os.ReadFile(metaPath) // #nosec G304 -- path built from the CLI config dir and a hash
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return Endpoint{}, false, fmt.Errorf("docker: context %q (from %s) does not exist (no %s)", name, from, metaPath)
+		}
+		return Endpoint{}, false, fmt.Errorf("docker: context %q (from %s): %w", name, from, err)
+	}
+	var meta contextMeta
+	if err := json.Unmarshal(b, &meta); err != nil {
+		return Endpoint{}, false, fmt.Errorf("docker: context %q: parse %s: %w", name, metaPath, err)
+	}
+	dep, ok := meta.Endpoints["docker"]
+	if !ok || dep.Host == "" {
+		return Endpoint{}, false, fmt.Errorf("docker: context %q has no docker endpoint host", name)
+	}
+	source := fmt.Sprintf("docker context %q (from %s)", name, from)
+	if dep.SkipTLSVerify {
+		return Endpoint{}, false, fmt.Errorf("docker: %s sets SkipTLSVerify; bulwark always verifies the daemon's certificate. Recreate the context with a CA (docker context create --docker ca=...)", source)
+	}
+	ep := Endpoint{Host: dep.Host, Source: source}
+	tlsDir := filepath.Join(dir, "contexts", "tls", id, "docker")
+	// A context without TLS material is a plain connection, as in the CLI.
+	if tf := pemDirFiles(tlsDir); *tf != (TLSFiles{}) {
+		ep.TLS = tf
+	}
+	return ep, true, nil
+}
+
+// currentContext reads currentContext from config.json; a missing file means
+// no current context.
+func currentContext(dir string) (string, error) {
+	p := filepath.Join(dir, "config.json")
+	b, err := os.ReadFile(p) // #nosec G304 -- the CLI's own config file
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+			return "", nil
+		}
+		return "", fmt.Errorf("docker: read %s: %w", p, err)
+	}
+	var cfg struct {
+		CurrentContext string `json:"currentContext"`
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return "", fmt.Errorf("docker: parse %s: %w", p, err)
+	}
+	return cfg.CurrentContext, nil
+}
+
+// LoadTLSConfig builds a verifying client tls.Config from tf. The daemon's
+// certificate is always checked: against CA when set, else the system
+// roots. Errors name files, never their contents.
+func LoadTLSConfig(tf *TLSFiles) (*tls.Config, error) {
+	if tf == nil {
+		return nil, nil
+	}
+	if (tf.Cert == "") != (tf.Key == "") {
+		return nil, errors.New("docker: TLS client certificate and key must be set together (docker.tls.cert and docker.tls.key, or cert.pem and key.pem)")
+	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if tf.CA != "" {
+		pem, err := os.ReadFile(tf.CA) // #nosec G304 -- operator-configured CA path
+		if err != nil {
+			return nil, fmt.Errorf("docker: read TLS CA %s: %w", tf.CA, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("docker: TLS CA %s holds no PEM certificate", tf.CA)
+		}
+		cfg.RootCAs = pool
+	}
+	if tf.Cert != "" {
+		pair, err := tls.LoadX509KeyPair(tf.Cert, tf.Key)
+		if err != nil {
+			// The tls error can quote PEM block types but not key bytes.
+			return nil, fmt.Errorf("docker: load TLS client certificate %s / key %s: %w", tf.Cert, tf.Key, err)
+		}
+		cfg.Certificates = []tls.Certificate{pair}
+	}
+	return cfg, nil
+}
+
+// NewForEndpoint builds a Client for a resolved endpoint, with TLS when the
+// endpoint carries it. It makes no network call; see Connect.
+func NewForEndpoint(ep Endpoint) (*Client, error) {
+	if err := checkHost(ep); err != nil {
+		return nil, err
+	}
+	tc, err := LoadTLSConfig(ep.TLS)
+	if err != nil {
+		return nil, err
+	}
+	return newClient(ep.Host, tc), nil
+}
+
+// Connect resolves the endpoint, builds the client and negotiates the API
+// version. The returned client is pinned to the negotiated version. On a
+// refused runtime or version the error wraps ErrUnsupportedRuntime.
+func Connect(ctx context.Context, opts ConnectOptions) (*Client, Endpoint, *ServerVersion, error) {
+	ep, err := ResolveEndpoint(opts)
+	if err != nil {
+		return nil, Endpoint{}, nil, err
+	}
+	c, err := NewForEndpoint(ep)
+	if err != nil {
+		return nil, ep, nil, err
+	}
+	sv, err := c.Negotiate(ctx)
+	if err != nil {
+		return nil, ep, sv, fmt.Errorf("%w (endpoint %s from %s)", err, ep.Host, ep.Source)
+	}
+	return c, ep, sv, nil
+}
