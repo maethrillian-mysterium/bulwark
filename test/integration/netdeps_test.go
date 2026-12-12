@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"strings"
 	"testing"
@@ -236,4 +237,40 @@ func TestNetDeps_DependentExitingOnNetworkLossIsRunningAfterUpdate(t *testing.T)
 		t.Fatalf("apply: outcome=%s err=%v", res.Outcome, res.Err)
 	}
 	netState(t, dep, res.NewContainerID, "v2")
+}
+
+// A dependent already crash-looping under its restart policy reads "running"
+// between restarts; updating its parent would fail the restart watch on both
+// the recreate and the restore. The update is held with the parent untouched.
+func TestNetDeps_CrashLoopingDependentHoldsTheParent(t *testing.T) {
+	const parent, dep = "bulwark-it-nd-cl-parent", "bulwark-it-nd-cl-dep"
+	reg := localRegistry(t)
+	p1, p2 := reg+"/bulwark-it/ndclp:v1", reg+"/bulwark-it/ndclp:v2"
+	depImg := "bulwark-it/nd-cl-dep:v1"
+	buildAndPush(t, p1, netParent("v1", true))
+	buildAndPush(t, p2, netParent("v2", true))
+	buildImage(t, depImg, netDependent(""))
+	rmAll(t, dep, parent)
+
+	pid := dockerCLI(t, "run", "-d", "--name", parent, p1)
+	dockerCLI(t, "run", "-d", "--name", dep, "--restart", "always", "--network", "container:"+parent,
+		"--entrypoint", "sh", depImg, "-c", "sleep 1; exit 1")
+	// let the restart policy restart it at least once
+	deadline := time.Now().Add(30 * time.Second)
+	for dockerCLI(t, "inspect", "-f", "{{.RestartCount}}", dep) == "0" {
+		if time.Now().After(deadline) {
+			t.Fatal("dependent never restarted")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
+	if !res.DependentsBlocked || !errors.Is(res.Err, updater.ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "crash-looping") {
+		t.Fatalf("want a crash-loop hold, got outcome=%s blocked=%v err=%v", res.Outcome, res.DependentsBlocked, res.Err)
+	}
+	if got := dockerCLI(t, "inspect", "-f", "{{.Id}} {{.State.Running}}", parent); got != pid+" true" {
+		t.Errorf("parent touched: %s", got)
+	}
 }

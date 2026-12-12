@@ -60,6 +60,7 @@ type netDependent struct {
 	cfg        docker.CreateContainerConfig
 
 	healthTimeout time.Duration // the dependent's own bulwark.health.timeout; 0 = default
+	restartCount  int           // RestartCount at the pre-flight: a higher one later means a restart since
 
 	touched     bool   // a stop or rename was attempted: d.running is its live state from then
 	preserved   string // name the old container is to be (or was) renamed to
@@ -249,6 +250,15 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	if hc.AutoRemove {
 		return nil, errors.New("created with --rm (auto-remove): stopping it would delete it, so it cannot be preserved for a rollback; update the parent by hand")
 	}
+	// A crash-looping dependent can never pass the health wait's restart
+	// check, neither recreated nor restored, so the update would end
+	// rollback_failed with the parent down for nothing. Between restarts the
+	// engine reports a crash-looping container as running, so State.Restarting
+	// alone misses it most of the time: a restart-policy restart within the
+	// stability window counts too (the same window the health wait uses).
+	if crashLooping(insp, u.stabilityWindow()) {
+		return nil, errors.New("dependent is crash-looping (restarted by its restart policy within the stability window); fix it before the parent can be updated")
+	}
 	// Never move a dependent to a different image as a side effect: the
 	// reference it was created from must still resolve to the image it runs.
 	img, err := u.Docker.InspectImage(ctx, ref)
@@ -270,7 +280,7 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	}
 	_ = json.Unmarshal(insp.Config, &cc)
 	ht := docker.ParseLabels(docker.OperatorLabels(cc.Labels, img.Labels).Labels).HealthTimeout
-	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, wasRunning: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht}, nil
+	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, wasRunning: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht, restartCount: insp.RestartCount}, nil
 }
 
 // checkDependentImage fails when the reference the dependent was created
@@ -396,6 +406,15 @@ func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.Containe
 	}
 	for _, c := range joiners {
 		if d := knownDependent(deps, c.ID); d != nil {
+			// Started crash-looping during the hook or pull: a restart since
+			// the pre-flight, or one in progress now.
+			live, err := u.Docker.InspectContainer(ctx, d.oldID)
+			if err != nil {
+				return fmt.Errorf("%w: %s: re-inspect before stopping: %w", ErrDependentsUnverifiable, d.name, err)
+			}
+			if c.State == "restarting" || (live != nil && (live.Restarting || live.RestartCount > d.restartCount)) {
+				return fmt.Errorf("%w: %s: dependent is crash-looping (restarted since the pre-flight); fix it before the parent can be updated", ErrDependentsUnverifiable, d.name)
+			}
 			d.wasRunning = d.wasRunning || c.State == "running"
 		} else {
 			return fmt.Errorf("%w: %s joined the network of %s since the pre-flight", ErrDependentsUnverifiable, c.Name, parent.NameWithoutSlash())
@@ -679,4 +698,14 @@ func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*ne
 		strayErr = u.strayJoinersOfNew(newID, originalName, deps)
 	}
 	return joinRollbackErrs(strayErr, u.rollbackPreserved(parent.ID, originalName, preservedName, newID, snapshotID, restoreGuard, hctx, rollbackHook, hookRunner, logger))
+}
+
+// crashLooping reports whether a container is mid restart-policy restart, or
+// was restarted by its restart policy within window: either way it cannot
+// pass the health wait's restart check right now.
+func crashLooping(c *docker.ContainerInspect, window time.Duration) bool {
+	if c.Restarting {
+		return true
+	}
+	return c.RestartCount > 0 && !c.StartedAt.IsZero() && time.Since(c.StartedAt) < window
 }

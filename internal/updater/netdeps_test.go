@@ -244,6 +244,14 @@ func TestNetDeps_PreflightRefusals(t *testing.T) {
 		},
 		"image moved": func(fd *fakeDocker) { fd.imageIDs[ndDepImg] = "sha256:other" },
 		"image gone":  func(fd *fakeDocker) { delete(fd.imageIDs, ndDepImg) },
+		"crash-looping dependent": func(fd *fakeDocker) {
+			fd.containers["d-id"].Restarting = true
+		},
+		// between restarts the engine reports a crash loop as running
+		"recently restarted by policy": func(fd *fakeDocker) {
+			fd.containers["d-id"].RestartCount = 3
+			fd.containers["d-id"].StartedAt = time.Now().Add(-2 * time.Second)
+		},
 		"auto-remove dependent": func(fd *fakeDocker) {
 			fd.containers["d-id"].HostConfig = json.RawMessage(`{"NetworkMode":"container:p-id","AutoRemove":true}`)
 		},
@@ -411,6 +419,63 @@ func TestNetDeps_JoinerBeforeStopBlocksUntouched(t *testing.T) {
 		if strings.HasPrefix(o, "stop:") || strings.HasPrefix(o, "rename:") || strings.HasPrefix(o, "create:") {
 			t.Errorf("side effect %q ran: %v", o, fd.ops)
 		}
+	}
+}
+
+// A dependent that starts crash-looping during the hook or pull is held
+// before the parent is stopped.
+func TestNetDeps_DependentCrashLoopingBeforeStopBlocksUntouched(t *testing.T) {
+	u, fd := ndFixture(true)
+	base := fd.listFn
+	fd.listFn = func(n int) []docker.Container {
+		out := base(n)
+		if n < 2 {
+			return out
+		}
+		for i := range out {
+			if out[i].ID == "d-id" {
+				out[i].State = "restarting"
+			}
+		}
+		return out
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !errors.Is(res.Err, ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "crash-looping") {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+	for _, o := range fd.ops {
+		if strings.HasPrefix(o, "stop:") || strings.HasPrefix(o, "rename:") || strings.HasPrefix(o, "create:") {
+			t.Errorf("side effect %q ran: %v", o, fd.ops)
+		}
+	}
+}
+
+// A dependent restarted by its policy during the hook or pull (it reads
+// "running" again by the pre-stop re-list) is held before the parent stop.
+func TestNetDeps_DependentRestartedSincePreflightBlocksUntouched(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			fd.containers["d-id"].RestartCount++
+		}
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "crash-looping") {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "stop:p-id") >= 0 {
+		t.Errorf("parent stopped: %v", fd.ops)
+	}
+}
+
+// A restart long ago is not a crash loop: the update proceeds.
+func TestNetDeps_OldPolicyRestartIsNotACrashLoop(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.containers["d-id"].RestartCount = 5
+	fd.containers["d-id"].StartedAt = time.Now().Add(-time.Hour)
+	res := ndApply(u)
+	if res.Outcome != OutcomeApplied {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
 	}
 }
 
