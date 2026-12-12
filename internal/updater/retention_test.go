@@ -1,8 +1,10 @@
 package updater
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,12 +211,21 @@ func TestStore_ConcurrentPutKeepsBoth(t *testing.T) {
 	}
 }
 
-func TestStore_PutReplacesSameIDAndValidates(t *testing.T) {
+func TestStore_PutDuplicateKeepsOriginalAndValidates(t *testing.T) {
 	s := NewRetentionStore(t.TempDir())
-	_ = s.Put(RetainedSnapshot{Container: "a", SnapshotID: "s", Backend: "fake", RetainedAt: time.Unix(1, 0)})
-	_ = s.Put(RetainedSnapshot{Container: "a", SnapshotID: "s", Backend: "fake", RetainedAt: time.Unix(2, 0)})
-	if recs, _ := s.List(); len(recs) != 1 || recs[0].RetainedAt.Unix() != 2 {
-		t.Errorf("records = %v", recs)
+	if err := s.Put(RetainedSnapshot{Container: "a", SnapshotID: "s", Backend: "fake", RetainedAt: time.Unix(1, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	err := s.Put(RetainedSnapshot{Container: "b", SnapshotID: "s", Backend: "fake", RetainedAt: time.Unix(2, 0)})
+	if !errors.Is(err, ErrDuplicateSnapshotID) {
+		t.Fatalf("err = %v, want ErrDuplicateSnapshotID", err)
+	}
+	if recs, _ := s.List(); len(recs) != 1 || recs[0].RetainedAt.Unix() != 1 || recs[0].Container != "a" {
+		t.Errorf("original record not kept: %v", recs)
+	}
+	// A different identity is a different snapshot.
+	if err := s.Put(RetainedSnapshot{Container: "c", SnapshotID: "s", Backend: "fake", Identity: "other", RetainedAt: time.Unix(3, 0)}); err != nil {
+		t.Errorf("different identity rejected: %v", err)
 	}
 	if err := s.Put(RetainedSnapshot{Backend: "fake"}); err == nil {
 		t.Error("record without an id accepted")
@@ -247,5 +258,47 @@ func TestStore_CorruptFileIsAnErrorNotAReset(t *testing.T) {
 	_ = os.WriteFile(path, []byte(`{"version":99,"snapshots":[]}`), 0o600)
 	if _, err := s.List(); err == nil {
 		t.Error("unsupported version accepted")
+	}
+}
+
+func TestRetainSnapshot_DuplicateDoesNotDestroy(t *testing.T) {
+	store := NewRetentionStore(t.TempDir())
+	snap := &fakeSnapshotBackend{}
+	u := &Updater{Snapshots: snap, Retention: store, SnapshotRetention: time.Hour}
+	if err := store.Put(RetainedSnapshot{Container: "sonarr", SnapshotID: "snap-dup", Backend: snap.Name(), RetainedAt: time.Unix(1, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	res := &Result{SnapshotID: "snap-dup"}
+	u.retainSnapshot(context.Background(), res, "sonarr", "tank/data/sonarr", slog.New(slog.NewTextHandler(&logs, nil)))
+	if len(snap.destroyed) != 0 {
+		t.Fatalf("duplicate id destroyed the earlier retained snapshot: %v", snap.destroyed)
+	}
+	if res.SnapshotRetained {
+		t.Error("duplicate must not be marked retained")
+	}
+	if !strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), "snapshot id reused") {
+		t.Errorf("want ERROR about reuse, got %q", logs.String())
+	}
+	if recs, _ := store.List(); len(recs) != 1 || recs[0].RetainedAt.Unix() != 1 {
+		t.Errorf("original record changed: %v", recs)
+	}
+}
+
+func TestPrune_StopsOnCancelledContext(t *testing.T) {
+	store := NewRetentionStore(t.TempDir())
+	be := &fakeSnapshotBackend{}
+	for _, id := range []string{"a1", "a2"} {
+		_ = store.Put(RetainedSnapshot{Container: id, SnapshotID: id, Backend: be.Name(), RetainedAt: time.Unix(1, 0)})
+	}
+	var logs bytes.Buffer
+	u := &Updater{Snapshots: be, Retention: store, SnapshotRetention: time.Hour, Logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := u.PruneRetainedSnapshots(ctx, time.Now()); err != nil {
+		t.Errorf("err = %v", err)
+	}
+	if len(be.destroyed) != 0 || logs.Len() != 0 {
+		t.Errorf("destroyed=%v logs=%q, want nothing on shutdown", be.destroyed, logs.String())
 	}
 }

@@ -140,17 +140,17 @@ func (b *ResticBackend) Restore(ctx context.Context, id string) error {
 	return nil
 }
 
-// Destroy runs `restic forget <id> --prune`. Without --prune the
-// snapshot reference is removed but the underlying data is retained
-// until the next prune; for routine cleanup we want the storage back
-// immediately.
+// Destroy runs `restic forget <id>` WITHOUT --prune: pruning a large or
+// remote repository routinely outlives the caller's destroy timeout and the
+// killed prune never reclaims space. Bulwark only forgets the snapshot; the
+// operator's own restic maintenance must run `restic prune` (or
+// `forget --prune`) to release the storage.
 func (b *ResticBackend) Destroy(ctx context.Context, id string) error {
 	if id == "" {
 		return fmt.Errorf("restic: snapshot id is required")
 	}
 	args := append(b.repoArgs(),
 		"forget", id,
-		"--prune",
 	)
 	if _, err := b.Runner.Run(ctx, "restic", args...); err != nil {
 		return fmt.Errorf("restic: forget %s: %w", id, err)

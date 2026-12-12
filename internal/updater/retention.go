@@ -79,15 +79,25 @@ type retentionDoc struct {
 	Snapshots []RetainedSnapshot `json:"snapshots"`
 }
 
-// Put records a retained snapshot. A record with the same backend and ID is
-// replaced.
+// ErrDuplicateSnapshotID is returned by Put when a record with the same
+// backend, identity and snapshot ID already exists. The existing record is
+// kept untouched: replacing it would let a reused ID stand for two snapshots.
+var ErrDuplicateSnapshotID = errors.New("retention: a record with this backend, identity and snapshot id already exists")
+
+// Put records a retained snapshot. A record with the same backend, identity
+// and ID is NOT replaced: Put returns ErrDuplicateSnapshotID.
 func (s *RetentionStore) Put(r RetainedSnapshot) error {
 	if r.SnapshotID == "" || r.Backend == "" {
 		return errors.New("retention: record needs a snapshot id and a backend")
 	}
-	return s.update(func(d *retentionDoc) {
-		d.Snapshots = removeRecord(d.Snapshots, r.Backend, r.SnapshotID)
+	return s.updateErr(func(d *retentionDoc) error {
+		for _, e := range d.Snapshots {
+			if e.Backend == r.Backend && e.Identity == r.Identity && e.SnapshotID == r.SnapshotID {
+				return ErrDuplicateSnapshotID
+			}
+		}
 		d.Snapshots = append(d.Snapshots, r)
+		return nil
 	})
 }
 
@@ -128,12 +138,20 @@ func removeRecord(in []RetainedSnapshot, backend, id string) []RetainedSnapshot 
 }
 
 func (s *RetentionStore) update(mut func(*retentionDoc)) error {
+	return s.updateErr(func(d *retentionDoc) error { mut(d); return nil })
+}
+
+// updateErr is update with a mutation that may refuse; on error nothing is
+// written.
+func (s *RetentionStore) updateErr(mut func(*retentionDoc) error) error {
 	return s.locked(func() error {
 		d, err := s.read()
 		if err != nil {
 			return err
 		}
-		mut(&d)
+		if err := mut(&d); err != nil {
+			return err
+		}
 		return s.write(d)
 	})
 }
@@ -241,7 +259,12 @@ func (u *Updater) retainSnapshot(ctx context.Context, res *Result, container, ta
 	if id, ok := u.Snapshots.(snapshot.Identifier); ok {
 		rec.Identity = id.Identity()
 	}
-	if err := u.Retention.Put(rec); err != nil {
+	if err := u.Retention.Put(rec); errors.Is(err, ErrDuplicateSnapshotID) {
+		// Destroying would delete the earlier retained snapshot that owns
+		// this ID, so the snapshot is left alone.
+		logger.Error("updater: snapshot id reused; the earlier record is kept and this snapshot is NOT destroyed", "id", res.SnapshotID, "container", container, "backend", rec.Backend)
+		return
+	} else if err != nil {
 		logger.Warn("updater: could not record the snapshot for retention; destroying it now", "id", res.SnapshotID, "err", err)
 		u.tryDestroySnapshot(ctx, res, logger)
 		return
@@ -289,6 +312,9 @@ func (u *Updater) PruneRetainedSnapshotsSkipping(ctx context.Context, cycleStart
 	bctx, bcancel := context.WithDeadline(ctx, budgetEnd)
 	defer bcancel()
 	for i, r := range recs {
+		if ctx.Err() != nil {
+			break // shutting down: the remaining records stay for the next run
+		}
 		if time.Now().After(budgetEnd) {
 			logger.Warn("updater: retained-snapshot prune budget used up; the remaining records stay for the next cycle", "budget", retainedPruneBudget.String(), "remaining", len(recs)-i)
 			break

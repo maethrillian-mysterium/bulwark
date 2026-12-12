@@ -109,8 +109,8 @@ func TestWaitForHealthy_ClampedWindowIsUsed(t *testing.T) {
 	fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"x": {ID: "x", Running: true}}}
 	var logs bytes.Buffer
 	u := &Updater{
-		Docker: fd, HealthInterval: 5 * time.Millisecond, StartupGrace: time.Millisecond,
-		StabilityWindow: window, HealthTimeout: 120 * time.Millisecond,
+		Docker: fd, HealthInterval: 50 * time.Millisecond, StartupGrace: time.Millisecond,
+		StabilityWindow: window, HealthTimeout: 1200 * time.Millisecond,
 		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 	}
 	start := time.Now()
@@ -119,10 +119,10 @@ func TestWaitForHealthy_ClampedWindowIsUsed(t *testing.T) {
 	if err != nil || !healthy {
 		t.Fatalf("clamped window must still accept: healthy=%v err=%v", healthy, err)
 	}
-	if took < 100*time.Millisecond || took >= window {
-		t.Errorf("accepted after %s, want about timeout-2*interval (110ms), far below the %s window", took, window)
+	if took < 1000*time.Millisecond || took >= window {
+		t.Errorf("accepted after %s, want about timeout-2*interval (1.1s), far below the %s window", took, window)
 	}
-	if !strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), "effective_window=110ms") {
+	if !strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), "effective_window=1.1s") {
 		t.Errorf("want one clamp ERROR naming the effective window, got %q", logs.String())
 	}
 	if n := strings.Count(logs.String(), "effectively disabled"); n != 1 {
@@ -168,7 +168,7 @@ func logRun(t *testing.T, health docker.HealthStatus, window, timeout time.Durat
 func TestWaitForHealthy_ClampToNearZeroLogsError(t *testing.T) {
 	out := logRun(t, docker.HealthNone, 5*time.Second, 120*time.Millisecond)
 	if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "effectively disabled") ||
-		!strings.Contains(out, "raise health.timeout to at least 5.01s") {
+		!strings.Contains(out, "raise health.timeout to more than 5.01s") {
 		t.Errorf("want the ERROR with the timeout to raise, got %q", out)
 	}
 }

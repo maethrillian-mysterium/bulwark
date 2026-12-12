@@ -108,6 +108,10 @@ snapshots:
   # snapshot is destroyed immediately. Snapshots kept after a FAILED rollback
   # are never auto-destroyed.
   retention: 24h
+  # restic: bulwark only runs `restic forget <id>` (no --prune, which would
+  # outlive the destroy timeout on large/remote repos). Run `restic prune`
+  # yourself as part of your restic maintenance to reclaim the space.
+  # Pruning also happens only in cycles inside the maintenance window.
   restic:
     repository: ""
     password_file: ""

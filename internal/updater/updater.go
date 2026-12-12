@@ -996,7 +996,7 @@ func (u *Updater) logWindowClamp(eff time.Duration, clamped bool, timeout, inter
 	}
 	configured := u.stabilityWindow()
 	if eff < minUsefulWindow && configured > eff {
-		wl.Error(fmt.Sprintf("updater: crash-loop detection for containers without a HEALTHCHECK is effectively disabled: raise health.timeout to at least %s", configured+2*interval),
+		wl.Error(fmt.Sprintf("updater: crash-loop detection for containers without a HEALTHCHECK is effectively disabled: raise health.timeout to more than %s", configured+2*interval),
 			"configured_window", configured.String(), "effective_window", eff.String(), "timeout", timeout.String(), "interval", interval.String())
 		return
 	}

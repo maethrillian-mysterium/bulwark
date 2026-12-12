@@ -81,6 +81,13 @@ func TestPruneRetainedSnapshots_CycleRules(t *testing.T) {
 	if len(rec.destroyed) != 0 {
 		t.Fatalf("pruned in a window-gated cycle: %v", rec.destroyed)
 	}
+	// Outside the window with an urgent-only apply: still no prune.
+	outside := res
+	outside.OutsideWindow = true
+	pruneRetainedSnapshots(context.Background(), scanCycleConfig{Apply: true, Updater: u}, outside, slog.Default())
+	if len(rec.destroyed) != 0 {
+		t.Fatalf("pruned in an outside-window cycle: %v", rec.destroyed)
+	}
 	pruneRetainedSnapshots(context.Background(), scanCycleConfig{Apply: true, Updater: u}, res, slog.Default())
 	if len(rec.destroyed) != 1 || rec.destroyed[0] != "snap-ok" {
 		t.Fatalf("destroyed = %v, want only snap-ok", rec.destroyed)

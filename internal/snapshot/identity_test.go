@@ -3,6 +3,7 @@ package snapshot
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestResticIdentityScrubsCredentials(t *testing.T) {
@@ -37,4 +38,28 @@ func TestProxmoxIdentityHasNoURLOrToken(t *testing.T) {
 	}
 	var _ Identifier = b
 	var _ Identifier = NewRestic("r", "p", nil)
+}
+
+func TestProxmoxSnapshotName_KeepsTimestampAndFits(t *testing.T) {
+	label := "a-very-long-container-name-for-proxmox-x" // 40 chars
+	t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	a := proxmoxSnapshotName(label, t0)
+	b := proxmoxSnapshotName(label, t0.Add(time.Second))
+	if a == b {
+		t.Fatalf("names one second apart must differ, both %q", a)
+	}
+	for _, n := range []string{a, b} {
+		if len(n) > 40 {
+			t.Errorf("%q is %d chars, max 40", n, len(n))
+		}
+	}
+	if !strings.HasSuffix(a, "-20260102T030405Z") || !strings.HasSuffix(b, "-20260102T030406Z") {
+		t.Errorf("full timestamp not kept: %q %q", a, b)
+	}
+	if got := proxmoxSnapshotName("web.app", t0); got != "bulwark-web_app-20260102T030405Z" {
+		t.Errorf("dots must become underscores, got %q", got)
+	}
+	if got := proxmoxSnapshotName("!!!", t0); got != "bulwark-20260102T030405Z" {
+		t.Errorf("empty label: got %q", got)
+	}
 }

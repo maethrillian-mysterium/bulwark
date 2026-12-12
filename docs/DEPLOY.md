@@ -631,6 +631,22 @@ snapshots are recorded in `snapshot-retention.json` under `--data-dir`;
 without a data dir there is nowhere to record them and they are
 destroyed immediately, as before.
 
+Pruning happens only in a cycle that ran inside the maintenance window
+(or when no window is configured). A cycle outside the window, including
+an urgent-only apply (`auto_apply_urgent_safe`), never prunes, so with a
+narrow window retention lasts until the next window.
+
+**restic: Bulwark only forgets.** Destroying a restic snapshot runs
+`restic forget <id>` without `--prune` (a prune of a large or remote
+repository outlives the 2-minute destroy timeout and would be killed). The
+space is reclaimed only when your own restic maintenance runs
+`restic prune` (or `restic forget --prune`) on the repository; schedule it.
+
+Proxmox snapshot and destroy calls only submit the request; Bulwark does not
+wait for or check the result of the asynchronous Proxmox task. Snapshot
+names always keep their full timestamp (only the container label is
+shortened to fit Proxmox's 40-character limit).
+
 A failed destroy is retried next cycle; if the backend lists other
 snapshots for the target but not this one (it was removed by hand), the
 record is dropped. An empty or failed listing (an unmounted dataset, an

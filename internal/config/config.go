@@ -205,8 +205,9 @@ type HealthConfig struct {
 	GracePeriod string `yaml:"grace_period"`
 	// StabilityWindow is how long a container WITHOUT a HEALTHCHECK must
 	// stay Running with no restart before it counts as healthy (default
-	// "60s" when unset or empty). An explicit value must be shorter than
-	// timeout; the default is clamped to the timeout at run time.
+	// "60s" when unset or empty). An explicit value must satisfy
+	// timeout > stability_window + 2*interval (strictly); the default is
+	// clamped to the timeout at run time.
 	StabilityWindow string `yaml:"stability_window"`
 }
 
