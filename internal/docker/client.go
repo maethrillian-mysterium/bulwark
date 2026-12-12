@@ -27,9 +27,28 @@ const DefaultSocketPath = "/var/run/docker.sock"
 
 // Client talks to a Docker Engine over either a Unix socket (production) or
 // an HTTP endpoint (BaseURL — used by tests against an httptest.Server).
+//
+// The HTTP client carries no overall timeout: each call bounds itself
+// (see timeouts.go), because a stop legitimately waits out the
+// container's grace period and a pull streams for as long as it makes
+// progress. A caller's context deadline still applies on top.
 type Client struct {
 	HTTPClient *http.Client
 	BaseURL    string // e.g. "http://docker" for socket transport, or the test server URL
+
+	// ReadTimeout bounds a short read (ping, list, inspect). Zero means
+	// DefaultReadTimeout.
+	ReadTimeout time.Duration
+	// WriteTimeout bounds a container write that does not wait on the
+	// container itself (create, start, rename, remove). Zero means
+	// DefaultWriteTimeout.
+	WriteTimeout time.Duration
+	// StopMargin is added to a stop's grace period to get the stop
+	// call's deadline. Zero means DefaultStopMargin.
+	StopMargin time.Duration
+	// PullIdleTimeout fails a pull that sends nothing for this long.
+	// Zero means DefaultPullIdleTimeout.
+	PullIdleTimeout time.Duration
 }
 
 // New returns a Client configured to talk to Docker. The host may be:
@@ -50,19 +69,13 @@ func New(host string) *Client {
 	switch {
 	case strings.HasPrefix(host, "tcp://"):
 		return &Client{
-			HTTPClient: &http.Client{
-				Transport: &http.Transport{IdleConnTimeout: 30 * time.Second},
-				Timeout:   30 * time.Second,
-			},
-			BaseURL: "http://" + strings.TrimPrefix(host, "tcp://"),
+			HTTPClient: &http.Client{Transport: tcpTransport()},
+			BaseURL:    "http://" + strings.TrimPrefix(host, "tcp://"),
 		}
 	case strings.HasPrefix(host, "http://"), strings.HasPrefix(host, "https://"):
 		return &Client{
-			HTTPClient: &http.Client{
-				Transport: &http.Transport{IdleConnTimeout: 30 * time.Second},
-				Timeout:   30 * time.Second,
-			},
-			BaseURL: strings.TrimRight(host, "/"),
+			HTTPClient: &http.Client{Transport: tcpTransport()},
+			BaseURL:    strings.TrimRight(host, "/"),
 		}
 	}
 	// Unix-socket transport (production default). The "unix://" scheme, if
@@ -70,12 +83,12 @@ func New(host string) *Client {
 	socketPath := strings.TrimPrefix(host, "unix://")
 	t := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socketPath)
+			return (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "unix", socketPath)
 		},
 		IdleConnTimeout: 30 * time.Second,
 	}
 	return &Client{
-		HTTPClient: &http.Client{Transport: t, Timeout: 30 * time.Second},
+		HTTPClient: &http.Client{Transport: t},
 		// The host portion is meaningless for Unix-socket transports; Docker
 		// ignores it. "http://docker" makes it obvious in logs this is the
 		// daemon and not a generic localhost service.
@@ -83,10 +96,23 @@ func New(host string) *Client {
 	}
 }
 
+// dialTimeout bounds connecting to the daemon or socket proxy.
+const dialTimeout = 5 * time.Second
+
+func tcpTransport() *http.Transport {
+	return &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+		IdleConnTimeout:     30 * time.Second,
+	}
+}
+
 // Ping verifies the Docker daemon is reachable. Useful as a health check on
 // startup so we can give a clean error message ("permission denied — add the
 // running user to the docker group") instead of a confusing late failure.
 func (c *Client) Ping(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, c.readTimeout())
+	defer cancel()
 	resp, err := c.do(ctx, "GET", "/_ping", nil)
 	if err != nil {
 		return err
@@ -109,6 +135,8 @@ func (c *Client) ListContainers(ctx context.Context, all bool) ([]Container, err
 	if encoded := q.Encode(); encoded != "" {
 		path += "?" + encoded
 	}
+	ctx, cancel := context.WithTimeout(ctx, c.readTimeout())
+	defer cancel()
 	resp, err := c.do(ctx, "GET", path, nil)
 	if err != nil {
 		return nil, err
@@ -137,6 +165,8 @@ func (c *Client) InspectImage(ctx context.Context, idOrRef string) (*ImageInspec
 	if idOrRef == "" {
 		return nil, errors.New("docker: InspectImage requires a non-empty id or reference")
 	}
+	ctx, cancel := context.WithTimeout(ctx, c.readTimeout())
+	defer cancel()
 	resp, err := c.do(ctx, "GET", "/images/"+url.PathEscape(idOrRef)+"/json", nil)
 	if err != nil {
 		return nil, err
@@ -186,6 +216,12 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*
 	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			// Name the call: a bare "context deadline exceeded" does not
+			// say which step of an update ran out of time.
+			op, _, _ := strings.Cut(path, "?")
+			return nil, fmt.Errorf("docker: %s %s: timed out: %w", method, op, err)
+		}
 		return nil, normalizeNetError(err)
 	}
 	return resp, nil
