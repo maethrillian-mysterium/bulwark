@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +57,16 @@ type StateHandler struct {
 	// invokes, so a POST /api/v1/scans queue-jumps the next periodic
 	// firing. nil omits the route.
 	TriggerScan func(ctx context.Context) error
+
+	// TriggerScanFiltered, when set, serves POST /api/v1/scans?image=...: it
+	// runs one cycle that scans everything but applies only to containers the
+	// filter matches (see scan_trigger.go). Without it an ?image= request is
+	// refused rather than applying everything.
+	TriggerScanFiltered func(ctx context.Context, filter ScanFilter) error
+	// ScanRunning, when set, reports whether a scan cycle is running now. A
+	// per-image trigger probes it synchronously and answers 409 instead of
+	// 202 when a cycle is already running (the trigger would be skipped).
+	ScanRunning func() bool
 
 	// Sessions, when non-nil, enables HTTP-only session cookie auth so
 	// the dashboard can authenticate without a token-in-localStorage
@@ -308,6 +320,33 @@ func (h *StateHandler) getScan(w http.ResponseWriter, r *http.Request) {
 // long-running scans don't tie up the request: the cycle's outcome is
 // observable via the next `GET /api/v1/scans` listing.
 func (h *StateHandler) postScan(w http.ResponseWriter, r *http.Request) {
+	// Fail closed: only `image` is a known parameter. A typo (`?images=`,
+	// `?Image=`) must never silently run a full cycle.
+	// Parse the raw query ourselves: r.URL.Query() silently drops pairs it
+	// cannot parse (a ';' separator, a bad %-escape), which would turn a
+	// malformed ?image= request into a full apply cycle.
+	// The trigger takes no parameters in the body: only an empty body or an
+	// empty JSON object (the dashboard sends "{}") is accepted, so a form body
+	// such as `-d image=nginx` is never silently ignored into a full cycle.
+	if !emptyTriggerBody(r) {
+		writeJSON(w, http.StatusBadRequest, errEnvelope(errors.New("POST /api/v1/scans takes no body parameters; use ?image= to select images")))
+		return
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errEnvelope(errors.New("malformed query string")))
+		return
+	}
+	for k := range q {
+		if k != "image" {
+			writeJSON(w, http.StatusBadRequest, errEnvelope(fmt.Errorf("unknown query parameter %q (only \"image\" is supported)", k)))
+			return
+		}
+	}
+	if q.Has("image") {
+		h.postScanFiltered(w, q["image"])
+		return
+	}
 	if h.TriggerScan == nil {
 		writeJSON(w, http.StatusNotImplemented, errEnvelope(errors.New("scan trigger not configured")))
 		return
@@ -356,8 +395,13 @@ func (h *StateHandler) listQueue(w http.ResponseWriter, r *http.Request) {
 type decisionRequest struct {
 	Container string `json:"container"`
 	Decision  string `json:"decision"` // "approved" | "rejected"
-	Note      string `json:"note"`
-	DecidedBy string `json:"decided_by"`
+	// RegistryDigest is the digest the reviewer saw (the queue row's
+	// registry_digest). Required, and it must still be the
+	// pending digest: an approval binds to the reviewed image, never to
+	// whatever the tag points at by the time the request lands.
+	RegistryDigest string `json:"registry_digest"`
+	Note           string `json:"note"`
+	DecidedBy      string `json:"decided_by"`
 }
 
 func (h *StateHandler) postDecision(w http.ResponseWriter, r *http.Request) {
@@ -407,6 +451,22 @@ func (h *StateHandler) postDecision(w http.ResponseWriter, r *http.Request) {
 	}
 	if match == nil {
 		writeJSON(w, http.StatusNotFound, errEnvelope(fmt.Errorf("no pending update for container %q", req.Container)))
+		return
+	}
+	// Both decisions bind to the reviewed digest: a reject also silences
+	// notifications about the digest it names.
+	reviewed := strings.TrimSpace(req.RegistryDigest)
+	if reviewed == "" {
+		writeJSON(w, http.StatusBadRequest, errEnvelope(errors.New("registry_digest is required: send the digest that was reviewed")))
+		return
+	}
+	if reviewed != match.RegistryDigest {
+		// A newer scan found another image under the same tag since the
+		// reviewer loaded the queue. Refuse rather than approve (or veto)
+		// an image they never saw.
+		// The new digest is deliberately not echoed: a client must reload
+		// and show it for review, not resubmit it from an error.
+		writeJSON(w, http.StatusConflict, errEnvelope(fmt.Errorf("the pending update for %q changed since it was reviewed: reload the queue, review it and decide again", req.Container)))
 		return
 	}
 
@@ -873,4 +933,22 @@ func (h *StateHandler) deleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, ClearCookie(isSecureRequest(r)))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// emptyTriggerBody reports whether the request body is absent, empty, or an
+// empty JSON object. Anything else (or an unreadable body) is not empty.
+const maxEmptyTriggerBody = 64
+
+func emptyTriggerBody(r *http.Request) bool {
+	if r.Body == nil || r.ContentLength == 0 {
+		return true
+	}
+	// Read one byte past the limit: a body longer than the limit is never
+	// "empty", whatever its first bytes look like.
+	b, err := io.ReadAll(io.LimitReader(r.Body, maxEmptyTriggerBody+1))
+	if err != nil || len(b) > maxEmptyTriggerBody {
+		return false
+	}
+	t := strings.Join(strings.Fields(string(b)), "")
+	return t == "" || t == "{}"
 }

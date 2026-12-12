@@ -271,3 +271,57 @@ func TestEvaluate_PureUngradableBlock_ReasonReadsUngradable(t *testing.T) {
 		t.Fatalf("pure-ungradable reason must not report a severity band, got %q", vulnReason)
 	}
 }
+
+// Review M4: the verdict keeps the threshold and the count under it.
+func TestEvaluate_VulnBelowThresholdIsCountedNotClean(t *testing.T) {
+	g := Gate{
+		Policy: Policy{Enabled: true, Vuln: VulnPolicy{Mode: ModeBlock, BlockThreshold: cve.SeverityCritical}},
+		Vulns: fakeSource{vulns: []cve.Vuln{
+			{ID: "CVE-2024-1", Severity: cve.SeverityLow},
+			{ID: "CVE-2024-2", Severity: cve.SeverityHigh},
+		}},
+	}
+	v := g.Evaluate(context.Background(), Input{PinnedRef: "repo@sha256:abc"})
+	if v.Vuln.Threshold != cve.SeverityCritical || v.Vuln.BelowThreshold != 2 || len(v.Vuln.Blocking) != 0 {
+		t.Fatalf("threshold/below = %s/%d blocking=%d", v.Vuln.Threshold, v.Vuln.BelowThreshold, len(v.Vuln.Blocking))
+	}
+}
+
+// U10n: break-glass accepts a known risk, never an unscanned image. With a
+// vulnerability axis that errored (block or warn mode), a valid break-glass
+// is refused whatever else failed; over a known blocking CVE it is still
+// honoured.
+func TestEvaluate_BreakGlassNeverCoversVulnScanError(t *testing.T) {
+	now := time.Date(2026, 7, 6, 0, 0, 0, 0, time.UTC)
+	labels := map[string]string{LabelBreakGlass: "accepted", LabelBreakGlassExpires: "2026-07-07T00:00:00Z"}
+	cases := []struct {
+		name     string
+		sig      *FakeSignatureVerifier
+		vulnMode Mode
+		src      fakeSource
+		want     Decision
+	}{
+		{"scan error only", trustedVerifier(), ModeBlock, fakeSource{err: errors.New("trivy timed out")}, DecisionBlock},
+		{"scan error and untrusted signature", untrustedVerifier(), ModeBlock, fakeSource{err: cve.ErrNoReport}, DecisionBlock},
+		{"known critical CVE", trustedVerifier(), ModeBlock, fakeSource{vulns: []cve.Vuln{{ID: "CVE-1", Severity: cve.SeverityCritical}}}, DecisionBreakGlass},
+		{"warn-mode scan error, untrusted signature", untrustedVerifier(), ModeWarn, fakeSource{err: errors.New("x")}, DecisionBlock},
+		{"clean scan, untrusted signature", untrustedVerifier(), ModeBlock, fakeSource{}, DecisionBreakGlass},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := Gate{
+				Policy:    Policy{Enabled: true, Signature: sigBlockPolicy(), Vuln: VulnPolicy{Mode: tc.vulnMode, BlockThreshold: cve.SeverityHigh}},
+				Signature: tc.sig,
+				Vulns:     tc.src,
+				Now:       func() time.Time { return now },
+			}
+			v := g.Evaluate(context.Background(), Input{PinnedRef: "repo@sha256:abc", Labels: labels})
+			if v.Decision != tc.want {
+				t.Fatalf("decision = %s, want %s (%s)", v.Decision, tc.want, v.Summary())
+			}
+			if tc.want == DecisionBlock && (v.BreakGlass != nil || !strings.Contains(v.Summary(), "break-glass not honoured")) {
+				t.Fatalf("the refusal must say why and attach no override: %s", v.Summary())
+			}
+		})
+	}
+}

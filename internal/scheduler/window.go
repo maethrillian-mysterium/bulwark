@@ -163,3 +163,23 @@ func parseDay(s string) (time.Weekday, error) {
 		return 0, fmt.Errorf("unknown weekday %q", s)
 	}
 }
+
+// JitterEscapes lists, as "<fire time>" strings, the cron fire times in the
+// week after from that are inside a window but whose latest jittered start
+// (fire time + jitter) is no longer inside any window: on those fires a
+// jittered cycle may start after the window closed, and its apply phase is
+// then gated off. Fire times outside every window are not reported. It walks
+// cron's next fire times over one week, so it is cheap.
+func JitterEscapes(cron *CronSchedule, windows []Window, jitter time.Duration, from time.Time) []time.Time {
+	if cron == nil || jitter <= 0 || len(windows) == 0 {
+		return nil
+	}
+	end := from.Add(7 * 24 * time.Hour)
+	var out []time.Time
+	for t := cron.Next(from.Add(-time.Minute)); !t.IsZero() && t.Before(end); t = cron.Next(t) {
+		if AnyActive(t, windows) && !AnyActive(t.Add(jitter), windows) {
+			out = append(out, t)
+		}
+	}
+	return out
+}

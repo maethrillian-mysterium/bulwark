@@ -110,3 +110,44 @@ func TestCmdCanary_RollbackRefusesManagedPin(t *testing.T) {
 		t.Error("a managed pin must NOT be marked rolled-back (false success)")
 	}
 }
+
+func TestCanaryStatusShowsReview(t *testing.T) {
+	dir := t.TempDir()
+	ps := store.OpenPinStore(dir)
+	_ = ps.Set("web/new", store.PinRecord{Ref: "registry.example.com/acme/app:1.2.4", IndexDigest: "sha256:aaa", CanaryState: store.CanaryCandidate,
+		Review: &store.PinReview{Signature: store.ReviewSignatureVerified, SignatureDetail: "ci@example.com", Scan: store.ReviewScanVulnerable,
+			BlockingVulns: 3, HighestSeverity: "high", Changelog: "https://example.com/r/1.2.4", ChangelogText: "Fixes a crash."}})
+	_ = ps.Set("web/legacy", store.PinRecord{Ref: "redis:7", IndexDigest: "sha256:bbb"})
+	_ = ps.Set("web/done", store.PinRecord{Ref: "x:1", IndexDigest: "sha256:ccc", CanaryState: store.CanaryPromoted})
+	var out, eb bytes.Buffer
+	if err := cmdCanary([]string{"status", "--data-dir", dir}, &out, &eb); err != nil {
+		t.Fatal(err)
+	}
+	s := out.String()
+	for _, want := range []string{
+		"signature: verified (ci@example.com)", "scan: vulnerable (3 blocking, highest high)",
+		"changelog: https://example.com/r/1.2.4 - Fixes a crash.",
+		"signature: unknown | scan: not scanned | changelog: none recorded",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("status output missing %q:\n%s", want, s)
+		}
+	}
+	if strings.Count(s, "review:") != 2 {
+		t.Errorf("promoted pin must not print a review:\n%s", s)
+	}
+}
+
+func TestCanaryStatusCleanScanNamesItsThreshold(t *testing.T) {
+	dir := t.TempDir()
+	ps := store.OpenPinStore(dir)
+	_ = ps.Set("web/new", store.PinRecord{Ref: "registry.example.com/acme/app:1.2.4", IndexDigest: "sha256:aaa", CanaryState: store.CanaryCandidate,
+		Review: &store.PinReview{Signature: store.ReviewSignatureVerified, Scan: store.ReviewScanClean, BlockThreshold: "critical"}})
+	var out, eb bytes.Buffer
+	if err := cmdCanary([]string{"status", "--data-dir", dir}, &out, &eb); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "scan: passed (none at or above critical)") {
+		t.Fatalf("status output:\n%s", out.String())
+	}
+}

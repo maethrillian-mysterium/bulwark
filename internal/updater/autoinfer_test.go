@@ -47,9 +47,10 @@ func autoInferUpdater(d DockerClient, snap *fakeSnapshotBackend) *Updater {
 			{Source: "tank/apps", MountPoint: "/mnt/tank/apps", FSType: "zfs"},
 			{Source: "tank/apps/db", MountPoint: "/mnt/tank/apps/db", FSType: "zfs"},
 		}),
-		StartupGrace:   time.Millisecond,
-		HealthInterval: time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		StartupGrace:    time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 }
 
@@ -141,7 +142,8 @@ func TestAutoInfer_FailsClosed(t *testing.T) {
 			return u, fd, snap
 		},
 		"client cannot list": func() (*Updater, *fakeDocker, *fakeSnapshotBackend) {
-			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"s-id": bindInspect("s-id", "sonarr", "/mnt/tank/apps/sonarr")}}
+			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"s-id": bindInspect("s-id", "sonarr", "/mnt/tank/apps/sonarr")},
+				failurePoints: map[string]error{"list": errors.New("no listing")}}
 			snap := &fakeSnapshotBackend{}
 			return autoInferUpdater(fd, snap), fd, snap
 		},
@@ -211,11 +213,12 @@ func TestZFSNewerForeignSnapshot_BlocksRollback(t *testing.T) {
 	r.On("zfs list -H -p -d 1 -t snapshot,bookmark -o name,createtxg -s createtxg tank/apps",
 		[]byte(id+"\t10\ntank/apps@auto-2026-05-01_00-00\t11\n"), nil)
 	u := &Updater{
-		Docker:         fd,
-		Snapshots:      z,
-		StartupGrace:   time.Millisecond,
-		HealthInterval: time.Millisecond,
-		HealthTimeout:  50 * time.Millisecond,
+		Docker:          fd,
+		Snapshots:       z,
+		StartupGrace:    time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  time.Millisecond,
+		HealthTimeout:   50 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "example.com/sonarr:1.1",
 		ApplyOptions{SnapshotTarget: "tank/apps", SnapshotLabel: "sonarr"})

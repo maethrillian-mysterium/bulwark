@@ -36,6 +36,13 @@ type Scheduler struct {
 	Name           string // appears in log lines; defaults to "scheduler"
 	OnError        func(err error)
 
+	// Jitter, when > 0, delays every scheduled firing (interval tick or cron
+	// match, but not the RunImmediately startup run) by a random duration in
+	// [0, Jitter]. JitterSource overrides the random draw in tests; nil uses
+	// crypto/rand.
+	Jitter       time.Duration
+	JitterSource func(max time.Duration) time.Duration
+
 	// Now is overrideable for tests that need deterministic next-tick
 	// computation. Defaults to time.Now.
 	Now func() time.Time
@@ -150,6 +157,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			logger.Info(name+": stopping", "reason", ctx.Err())
 			return ctx.Err()
 		case <-tick:
+			if !s.waitJitter(ctx, logger, name) {
+				logger.Info(name+": stopping", "reason", ctx.Err())
+				return ctx.Err()
+			}
 			s.invoke(ctx, logger, name)
 		}
 	}
@@ -192,6 +203,10 @@ func (s *Scheduler) runCron(ctx context.Context, logger *slog.Logger, name strin
 			logger.Info(name+": stopping", "reason", ctx.Err())
 			return ctx.Err()
 		case <-timer.C:
+			if !s.waitJitter(ctx, logger, name) {
+				logger.Info(name+": stopping", "reason", ctx.Err())
+				return ctx.Err()
+			}
 			s.invoke(ctx, logger, name)
 		case <-s.reload():
 			// Schedule changed mid-sleep — recompute against the new

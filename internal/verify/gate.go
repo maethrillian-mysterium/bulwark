@@ -111,7 +111,7 @@ func (g Gate) Evaluate(ctx context.Context, in Input) Verdict {
 
 	// --- vulnerability axis ---
 	if vp := g.Policy.Vuln; vp.enabled() {
-		vr := VulnResult{Evaluated: true}
+		vr := VulnResult{Evaluated: true, Threshold: vp.BlockThreshold}
 		if g.Vulns == nil {
 			vr.Err = fmt.Errorf("no vulnerability source configured")
 		} else if vulns, err := g.Vulns.Vulns(ctx, in.PinnedRef); err != nil {
@@ -127,6 +127,8 @@ func (g Gate) Evaluate(ctx context.Context, in Input) Verdict {
 					if vu.Severity > vr.Highest {
 						vr.Highest = vu.Severity
 					}
+				} else {
+					vr.BelowThreshold++
 				}
 			}
 		}
@@ -156,11 +158,22 @@ func (g Gate) Evaluate(ctx context.Context, in Input) Verdict {
 		}
 	}
 
+	// A break-glass accepts a KNOWN risk: a named signature, provenance or
+	// vulnerability failure the operator has looked at. A vulnerability axis
+	// that could not scan this digest (no source, no report, an unreadable or
+	// empty report) is not a known risk; nobody knows what the image
+	// contains. Break-glass never covers it, whatever the axis mode and for
+	// any caller of the gate (deploy-time gate, verify-before-pull, admit).
+	vulnUnscanned := v.Vuln.Evaluated && v.Vuln.Err != nil
+
 	// --- combine (block > break-glass > warn > allow) ---
 	switch {
 	case blocking:
 		bg, ok := parseBreakGlass(in.Labels, now())
-		if ok {
+		if ok && vulnUnscanned {
+			v.Decision = DecisionBlock
+			v.Reasons = append(v.Reasons, "break-glass not honoured: the vulnerability scan did not run on this digest (break-glass covers a known risk, never an unscanned image)")
+		} else if ok {
 			v.BreakGlass = &bg
 			v.Decision = DecisionBreakGlass
 			v.Reasons = append(v.Reasons, "break-glass override: "+bg.Reason+" (expires "+bg.Expires.Format(time.RFC3339)+")")

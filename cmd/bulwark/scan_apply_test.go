@@ -31,6 +31,8 @@ type stubUpdaterDocker struct {
 	inspects int32
 
 	failPull bool
+	// failRemoveID makes RemoveContainer fail for that container ID.
+	failRemoveID string
 
 	// containers stores containers by ID. Fresh containers added by
 	// CreateContainer end up here too.
@@ -55,6 +57,17 @@ type stubUpdaterDocker struct {
 	// runningAfterPull is added to running once an image was pulled (a
 	// container that starts during the update).
 	runningAfterPull []docker.Container
+
+	// imageIDs overrides the ID InspectImage reports for a reference.
+	imageIDs map[string]string
+	// createdAs gives CreateContainer a ready inspect for a container name
+	// (so a re-created container can be updated in turn).
+	createdAs map[string]*docker.ContainerInspect
+	// trackCreates makes CreateContainer update running (tests only).
+	trackCreates bool
+	// inspectIDs records every InspectContainer id, in order.
+	inspectMu  sync.Mutex
+	inspectIDs []string
 }
 
 func (s *stubUpdaterDocker) ListContainers(_ context.Context, _ bool) ([]docker.Container, error) {
@@ -76,9 +89,15 @@ func (s *stubUpdaterDocker) PullImage(_ context.Context, ref string) error {
 }
 func (s *stubUpdaterDocker) InspectContainer(_ context.Context, id string) (*docker.ContainerInspect, error) {
 	atomic.AddInt32(&s.inspects, 1)
+	s.inspectMu.Lock()
+	s.inspectIDs = append(s.inspectIDs, id)
+	s.inspectMu.Unlock()
 	return s.containers[id], nil
 }
 func (s *stubUpdaterDocker) InspectImage(_ context.Context, id string) (*docker.ImageInspect, error) {
+	if v, ok := s.imageIDs[id]; ok {
+		return &docker.ImageInspect{ID: v, Config: json.RawMessage(`{}`)}, nil
+	}
 	return &docker.ImageInspect{ID: id, Config: json.RawMessage(`{}`)}, nil
 }
 func (s *stubUpdaterDocker) StopContainer(_ context.Context, _ string, _ int) error {
@@ -93,8 +112,11 @@ func (s *stubUpdaterDocker) StartContainer(_ context.Context, id string) error {
 	}
 	return nil
 }
-func (s *stubUpdaterDocker) RemoveContainer(_ context.Context, _ string, _ bool) error {
+func (s *stubUpdaterDocker) RemoveContainer(_ context.Context, id string, _ bool) error {
 	atomic.AddInt32(&s.removes, 1)
+	if s.failRemoveID != "" && id == s.failRemoveID {
+		return errors.New("remove refused")
+	}
 	return nil
 }
 func (s *stubUpdaterDocker) RenameContainer(_ context.Context, id, newName string) error {
@@ -108,6 +130,25 @@ func (s *stubUpdaterDocker) CreateContainer(_ context.Context, name string, cfg 
 	atomic.AddInt32(&s.creates, 1)
 	s.lastCreate = cfg
 	id := "new-" + name
+	if s.trackCreates {
+		// the recreated container replaces the one that held the name
+		var hc struct{ NetworkMode string }
+		_ = json.Unmarshal(cfg.HostConfig, &hc)
+		kept := s.running[:0:0]
+		for _, c := range s.running {
+			if c.Name != name {
+				kept = append(kept, c)
+			}
+		}
+		s.running = append(kept, docker.Container{ID: id, Name: name, NetworkMode: hc.NetworkMode})
+	}
+	if tmpl, ok := s.createdAs[name]; ok {
+		cp := *tmpl
+		cp.ID = id
+		cp.Running = false
+		s.containers[id] = &cp
+		return id, nil
+	}
 	s.containers[id] = &docker.ContainerInspect{
 		ID:      id,
 		Name:    "/" + name,

@@ -16,13 +16,6 @@ import (
 // it.
 const PreservedSuffix = "-bulwark-old"
 
-func (u *Updater) now() time.Time {
-	if u.Now != nil {
-		return u.Now()
-	}
-	return time.Now()
-}
-
 // journalPut records a phase change and returns the error, logged. The
 // caller decides whether it is fatal: the write before the new container
 // starts is (a stale "recreating" would make recovery destroy the snapshot

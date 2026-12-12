@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // PullImage pulls the image referenced by ref from its registry. The Docker
@@ -141,9 +142,12 @@ func (c *Client) InspectContainer(ctx context.Context, id string) (*ContainerIns
 		HostConfig      json.RawMessage `json:"HostConfig"`
 		NetworkSettings json.RawMessage `json:"NetworkSettings"`
 		Mounts          json.RawMessage `json:"Mounts"`
+		RestartCount    int             `json:"RestartCount"`
 		State           struct {
-			Running bool `json:"Running"`
-			Health  *struct {
+			Running    bool   `json:"Running"`
+			Restarting bool   `json:"Restarting"`
+			StartedAt  string `json:"StartedAt"`
+			Health     *struct {
 				Status string `json:"Status"`
 			} `json:"Health"`
 		} `json:"State"`
@@ -164,7 +168,12 @@ func (c *Client) InspectContainer(ctx context.Context, id string) (*ContainerIns
 		NetworkSettings: raw.NetworkSettings,
 		Mounts:          raw.Mounts,
 		Running:         raw.State.Running,
+		Restarting:      raw.State.Restarting,
+		RestartCount:    raw.RestartCount,
 		Health:          parseHealthStatus(raw.State.Health),
+	}
+	if t, perr := time.Parse(time.RFC3339Nano, raw.State.StartedAt); perr == nil && t.Year() > 1 {
+		out.StartedAt = t
 	}
 	// The Config block contains an "Image" field — extract it for callers
 	// that want the human-readable reference.
@@ -333,6 +342,13 @@ func NewCreateConfigFromInspect(insp *ContainerInspect, oldImage *ImageInspect, 
 
 	if err := subtractImageDefaults(cfg, imgCfg, hostCfg); err != nil {
 		return CreateContainerConfig{}, err
+	}
+	if usesContainerNetwork(hostCfg) {
+		// The engine refuses these on a container that joins another's
+		// network namespace; inspect fills Hostname with the parent's id.
+		for _, k := range []string{"Hostname", "Domainname", "ExposedPorts", "MacAddress"} {
+			delete(cfg, k)
+		}
 	}
 	imgBytes, err := json.Marshal(newImage)
 	if err != nil {
@@ -883,4 +899,14 @@ func (c *Client) expectNoBody(ctx context.Context, method, path string, expected
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 	return fmt.Errorf("docker: %s %s: %s — %s", method, path, resp.Status, strings.TrimSpace(string(body)))
+}
+
+// usesContainerNetwork reports whether HostConfig.NetworkMode joins another
+// container's network namespace ("container:<id or name>").
+func usesContainerNetwork(hostCfg map[string]json.RawMessage) bool {
+	var mode string
+	if raw, ok := hostCfg["NetworkMode"]; ok {
+		_ = json.Unmarshal(raw, &mode)
+	}
+	return strings.HasPrefix(mode, "container:")
 }

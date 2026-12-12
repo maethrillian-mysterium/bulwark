@@ -62,7 +62,7 @@ Flags:`)
 	listen := fs.String("listen", ":8080", "HTTP listen address (host:port)")
 	configPath := fs.String("config", "", "path to bulwark.yaml (optional)")
 	dataDir := fs.String("data-dir", os.Getenv("BULWARK_DATA_DIR"), "directory for persistent state")
-	dockerHost := fs.String("docker-host", "", "Docker socket path (default /var/run/docker.sock); empty disables Docker integration")
+	dockerHost := fs.String("docker-host", "", dockerHostFlagHelp)
 	noDocker := fs.Bool("no-docker", false, "do not connect to Docker (cross-host DIUN deployments)")
 	diunTokenDefault, err := config.SecretEnv("BULWARK_DIUN_TOKEN")
 	if err != nil {
@@ -92,6 +92,9 @@ Flags:`)
 	if *configPath != "" {
 		c, err := config.Load(*configPath)
 		if err != nil {
+			return err
+		}
+		if err := notifier.ValidateShoutrrr(c); err != nil {
 			return err
 		}
 		loaded = c
@@ -139,13 +142,16 @@ Flags:`)
 	case *noDocker:
 		logger.Info("serve: --no-docker set, container matching disabled")
 	default:
-		dc := docker.New(*dockerHost)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := dc.Ping(ctx)
-		cancel()
-		if err != nil {
-			logger.Warn("serve: Docker socket unreachable; running without container matching", "err", err)
-		} else {
+		dc, err := connectDocker(*dockerHost, loaded, logger)
+		switch {
+		case errors.Is(err, docker.ErrUnsupportedRuntime), errors.Is(err, docker.ErrEndpointConfig):
+			// Refused runtime or a broken endpoint/TLS setting: waiting
+			// will not fix it, so fail instead of running on without
+			// Docker. Only an unreachable daemon is a warning.
+			return fmt.Errorf("serve: %w", err)
+		case err != nil:
+			logger.Warn("serve: Docker unreachable; running without container matching", "err", err)
+		default:
 			dockerClient = dc
 		}
 	}
@@ -154,7 +160,9 @@ Flags:`)
 	regClient := deps.Registry
 	if regClient == nil {
 		c := registry.New()
-		c.Auth = buildRegistryAuth(loaded, logger)
+		if err := configureRegistryClient(c, loaded, logger); err != nil {
+			return fmt.Errorf("%s: %w", "registries", err)
+		}
 		regClient = c
 	}
 	_ = githubToken // wired in a future revision once release-notes lookup is added to the receiver

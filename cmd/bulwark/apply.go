@@ -32,8 +32,28 @@ type applyOutcome struct {
 	BreakGlass   bool   // trust gate failed but an audited break-glass override applied
 	HoldReason   string // when Blocked by something other than the trust gate (e.g. a snapshot hold): why, and how to unblock
 	Err          error
-	NewImage     string
-	OldImage     string
+	// Outcome is the updater's classified outcome (empty when no apply was
+	// attempted). The dead-man ping reads rollback_failed and
+	// stop_failed_restored from it.
+	Outcome  updater.Outcome
+	NewImage string
+	OldImage string
+
+	// NewContainerID and Dependents report what an applied update created:
+	// the container's new ID and the shared-network dependents that were
+	// recreated onto it (they have new IDs too).
+	NewContainerID string
+	Dependents     []updater.DependentResult
+}
+
+// dependentsHoldReason is the hold reason for an update refused by the
+// shared-network pre-flight. Bulwark's own container is a distinct case: it
+// is not about dependents at all.
+func dependentsHoldReason(err error) string {
+	if errors.Is(err, updater.ErrOwnNetnsParent) {
+		return "bulwark's own container (or one sharing its network namespace): update it by hand"
+	}
+	return "shared-network dependents: " + notifier.FailureReason(err)
 }
 
 // selfHoldReason is the hold text for bulwark's own container.
@@ -140,24 +160,75 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 	// services come up after the things they depend on are already on
 	// their new image. Containers without a Compose project pass through
 	// in scan order — they have no ordering relationship to anything else.
+	// Containers sharing another's network (network_mode: container:X) keep
+	// this order: a dependent updated first is re-pointed by its parent's
+	// update (which lists fresh); a parent first re-attaches the dependent,
+	// whose own update then runs on its new ID (netIDs).
 	ordered := scanner.SortByDependencies(results, logger)
+	idmap := newNetIDs()
 	out := make(map[string]applyOutcome)
 	heldStacks := make(map[string]string)   // project → first held peer
 	failedStacks := make(map[string]string) // project → first peer that failed in phase 2
+	// heldNames are containers that hold their compose project AND the
+	// containers that name them in bulwark.depends-on. Some have an outcome
+	// of their own (gate holds); others do not (failed holds, errored-scan
+	// holds, restarting containers skipped by the scanner, and hold-only
+	// peers of a per-image trigger). heldDependents is the reverse
+	// direction, used only for hold-only peers: a selected container that a
+	// hold-only peer depends on is skipped too (fail closed).
+	heldNames := make(map[string]bool)
+	heldDependents := make(map[string]string) // dependency name -> hold-only peer depending on it
 	markHeld := func(project, name string) {
+		heldNames[name] = true
 		if _, seen := heldStacks[project]; project != "" && !seen {
 			heldStacks[project] = name
 		}
 	}
+	holdPeer := func(r scanner.Result, project string) { markHeld(project, r.Container.Name) }
 
 	var candidates []applyCandidate
+	hist := newScanHistory(rec.st)
 	for _, r := range ordered {
-		if r.Skipped || r.Err != nil || !r.HasUpdate() || r.Assessment == nil {
+		project := r.Container.ComposeProject()
+		if r.SkippedRestarting() {
+			// Skipped because it is crash-looping (docker.include_restarting
+			// is false): its state is unknown, so like a held update it
+			// holds its compose project and its depends-on dependents.
+			logger.Info("apply: restarting container holds its stack", "container", r.Container.Name, "project", project, "dry_run", rec.dryRun)
+			holdPeer(r, project)
 			continue
 		}
-		project := r.Container.ComposeProject()
 		if r.MonitorOnly {
 			continue // bulwark.monitor-only: scanned and notified, never applied, not a hold
+		}
+		if r.HoldOnly {
+			// A peer carried by a per-image trigger: it is never applied
+			// and its trust gate, labels and snapshot target are not
+			// evaluated (no audit entries, no gate network calls, no side
+			// effects for a container the operator did not select). Whether
+			// it would have held is unknown, so fail closed: it holds.
+			logger.Info("apply: unselected peer with an apply-eligible update holds the selected container's stack", "container", r.Container.Name, "project", project, "dry_run", rec.dryRun)
+			holdPeer(r, project)
+			for _, dep := range r.Dependencies {
+				if _, ok := heldDependents[dep]; !ok {
+					heldDependents[dep] = r.Container.Name
+				}
+			}
+			continue
+		}
+		if r.Err != nil && !r.Skipped {
+			// The scan errored, so there is no candidate to apply. If the
+			// container still carries a failed update nobody approved again,
+			// it is a held dependency all the same: its compose peers and
+			// depends-on dependents must not move on without it.
+			if why := erroredScanHold(r, rec.st, gate, hist); why != "" {
+				logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "reason", why, "dry_run", rec.dryRun)
+				markHeld(project, r.Container.Name)
+			}
+			continue
+		}
+		if r.Skipped || r.Err != nil || !r.HasUpdate() || r.Assessment == nil {
+			continue
 		}
 		if u != nil && u.SelfID != "" && r.Container.ID == u.SelfID {
 			// bulwark never updates its own container: stopping itself would
@@ -183,7 +254,17 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			// dependents must not move onto a new image while this one stays
 			// on the old one.
 			logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "reason", why, "dry_run", rec.dryRun)
-			markHeld(project, r.Container.Name)
+			holdPeer(r, project)
+			continue
+		}
+		// Image cooldown, applied before verify: a digest bulwark has not
+		// known long enough waits, and the verify gate is not even evaluated.
+		// Like REVIEW awaiting approval it is not a hold: it holds no compose
+		// project and yields no outcome entry. A human approval of this exact
+		// digest (tierPinned) bypasses the cooldown: the operator vouches for it.
+		if r.Deferred() && tier != tierPinned {
+			logger.Info("apply: deferred by cooldown", "container", r.Container.Name, "image", r.Container.Image,
+				"reason", r.CooldownReason, "until", r.CooldownUntil.UTC().Format(time.RFC3339), "dry_run", rec.dryRun)
 			continue
 		}
 		// An unpinned SAFE update applies only when the gate VERIFIED a
@@ -230,10 +311,18 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		// bulwark.depends-on: never apply on top of a dependency that did not
 		// apply cleanly this cycle (failed, rolled back, held or skipped).
 		depSkipped := false
-		for _, dep := range r.Dependencies {
-			if doc, ok := out[dep]; ok && !doc.Success {
+		depPeers := append([]string(nil), r.Dependencies...)
+		if peer, ok := heldDependents[r.Container.Name]; ok {
+			depPeers = append(depPeers, peer)
+		}
+		for _, dep := range depPeers {
+			doc, ok := out[dep]
+			if (ok && !doc.Success) || (!ok && heldNames[dep]) {
 				out[r.Container.Name] = applyOutcome{StackSkipped: true, StackPeer: dep, OldImage: r.Container.Image, NewImage: r.Reference.String()}
 				detail := fmt.Sprintf("bulwark.depends-on: dependency %q did not apply cleanly earlier in this cycle", dep)
+				if !ok && heldNames[dep] {
+					detail = fmt.Sprintf("bulwark.depends-on: %q is held or not selected and may not apply cleanly", dep)
+				}
 				logger.Warn("apply: stack-skipped", "container", r.Container.Name, "peer", dep, "reason", detail, "dry_run", rec.dryRun)
 				rec.record(r, store.ActionStackSkipped, api.EventApplyStackSkipped, detail)
 				depSkipped = true
@@ -241,6 +330,15 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			}
 		}
 		if depSkipped {
+			continue
+		}
+		if peer, ok := netParentSkip(r, results, out); ok {
+			// The container shares this peer's network, which did not update
+			// cleanly: leave it as it is, project or not.
+			out[r.Container.Name] = applyOutcome{StackSkipped: true, StackPeer: peer, OldImage: r.Container.Image, NewImage: r.Reference.String()}
+			detail := fmt.Sprintf("shares the network of %q, whose update did not apply cleanly earlier in this cycle", peer)
+			logger.Warn("apply: stack-skipped", "container", r.Container.Name, "peer", peer, "reason", detail, "dry_run", rec.dryRun)
+			rec.record(r, store.ActionStackSkipped, api.EventApplyStackSkipped, detail)
 			continue
 		}
 		if c.project != "" {
@@ -262,6 +360,14 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			rec.record(r, p.action, p.eventType, p.detail)
 		}
 		if rec.dryRun {
+			if err := u.CheckDependents(ctx, r.Container.ID); err != nil {
+				// The real run would refuse this update: report the hold.
+				detail := dependentsHoldReason(err)
+				out[r.Container.Name] = applyOutcome{Blocked: true, HoldReason: detail, OldImage: r.Container.Image, NewImage: r.Reference.String()}
+				logger.Warn("apply (dry-run): would be blocked", "container", r.Container.Name, "reason", detail)
+				rec.record(r, store.ActionApplyBlocked, api.EventApplyBlocked, detail)
+				continue
+			}
 			out[r.Container.Name] = applyOutcome{Success: true, NewImage: r.Reference.String(), OldImage: r.Container.Image}
 			logger.Info("apply (dry-run): would apply", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "snapshot_target", c.opts.SnapshotTarget,
 				"pre_update_hook", c.opts.PreUpdateHook, "post_update_hook", c.opts.PostUpdateHook, "rollback_hook", c.opts.RollbackHook)
@@ -272,7 +378,10 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		if c.pinned {
 			applyU = withPinnedVerifier(u)
 		}
-		oc := applyOne(ctx, r, applyU, rec, c.opts)
+		oc := applyOne(ctx, idmap.substitute(r), applyU, rec, c.opts)
+		if oc.Success {
+			idmap.learn(r.Container.ID, oc)
+		}
 		out[r.Container.Name] = oc
 		if !oc.Success && c.project != "" {
 			// Record this stack as failed so subsequent peers in the
@@ -338,16 +447,9 @@ func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec
 			rec.record(r, store.ActionApplyBlocked, api.EventApplyBlocked, detail)
 			return hold(applyOutcome{Blocked: true})
 		case verify.DecisionBreakGlass:
-			if verdict.Vuln.Evaluated && verdict.Vuln.Err != nil {
-				// Decision C: nothing auto-applies unless a scan actually
-				// ran on this digest. A break-glass label lives on the
-				// container, not on a digest, so it must not wave through
-				// an image nobody scanned.
-				detail := "break-glass ignored: this digest was not scanned - " + verdict.Summary()
-				logger.Warn("apply: blocked by trust gate", "container", r.Container.Name, "image", r.Container.Image, "reason", detail, "dry_run", rec.dryRun)
-				rec.record(r, store.ActionApplyBlocked, api.EventApplyBlocked, detail)
-				return hold(applyOutcome{Blocked: true})
-			}
+			// Never an unscanned digest: the gate itself refuses a
+			// break-glass when the vulnerability scan errored, in any mode
+			// (Decision C), so this verdict always follows a real scan.
 			reason := ""
 			if verdict.BreakGlass != nil {
 				reason = verdict.BreakGlass.Reason
@@ -435,6 +537,15 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		Success:    res.Err == nil && !res.RolledBack,
 		RolledBack: res.RolledBack,
 		Err:        res.Err,
+		Outcome:    res.Outcome,
+
+		NewContainerID: res.NewContainerID,
+		Dependents:     res.Dependents,
+	}
+	if res.DependentsBlocked {
+		// Nothing was touched: a hold re-evaluated every cycle, not a failure.
+		oc.Blocked = true
+		oc.HoldReason = dependentsHoldReason(res.Err)
 	}
 	if res.VerifyBlocked {
 		// The updater's own verify-before-pull refused the image: nothing
@@ -453,8 +564,15 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 	case oc.Success:
 		ev.Action = store.ActionApplied
 		ev.Detail = fmt.Sprintf("%s → %s", res.OldImage, res.NewImage)
+		if len(res.Dependents) > 0 {
+			ev.Detail += "; re-attached shared-network dependents: " + dependentNames(res.Dependents)
+		}
+		for _, w := range res.Warnings {
+			ev.Detail += "; WARNING: " + w
+			logger.Warn("apply: "+w, "container", r.Container.Name)
+		}
 		liveType = api.EventApplySuccess
-		logger.Info("apply: success", "container", r.Container.Name, "new_id", res.NewContainerID)
+		logger.Info("apply: success", "container", r.Container.Name, "new_id", res.NewContainerID, "snapshot_retained", res.SnapshotRetained)
 	case oc.RolledBack:
 		ev.Action = store.ActionRolledBack
 		if res.Err != nil {
@@ -462,6 +580,13 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		}
 		liveType = api.EventApplyRolledBack
 		logger.Warn("apply: rolled back", "container", r.Container.Name, "err", res.Err)
+	case res.DependentsBlocked:
+		// Nothing was touched: a hold, not a failure. (VerifyBlocked keeps
+		// its established failed audit action; a test pins it.)
+		ev.Action = store.ActionApplyBlocked
+		ev.Detail = oc.HoldReason
+		liveType = api.EventApplyBlocked
+		logger.Warn("apply: blocked", "container", r.Container.Name, "reason", oc.HoldReason)
 	default:
 		ev.Action = store.ActionAppliedFailed
 		if res.Err != nil {
@@ -533,15 +658,17 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 	if st == nil {
 		return tierHold, "no data store: approvals (pins) and failed updates cannot be recorded"
 	}
-	key := store.FailedApplyKey{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest}
-	failed, err := st.LookupFailedApply(key)
+	// The failure memory is keyed by digest: a digest that failed on any
+	// container is held for this one too, and renaming or recreating the
+	// container does not shed the hold.
+	failed, err := st.LookupFailedDigest(r.RegistryDigest)
 	if err != nil {
 		return tierHold, "failed-update memory unreadable: " + err.Error()
 	}
 	// The in-memory backstop holds failures that could not be written; the
 	// newer of the two wins, so an older stored failure plus a re-approval
 	// can never mask a newer unrecorded one.
-	if mem := unrecordedFailures.lookup(key); mem != nil && (failed == nil || mem.FailedAt.After(failed.FailedAt)) {
+	if mem := unrecordedFailures.lookupDigest(r.RegistryDigest); mem != nil && (failed == nil || mem.FailedAt.After(failed.FailedAt)) {
 		failed = mem
 	}
 	dec, err := latestDecision(r, st)
@@ -569,7 +696,11 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 		if failed.RolledBack {
 			what = "rolled back"
 		}
-		return tierFailedHold, fmt.Sprintf("this digest %s at %s; approve it again to retry", what, failed.FailedAt.UTC().Format(time.RFC3339))
+		where := ""
+		if failed.ContainerName != "" && failed.ContainerName != r.Container.Name {
+			where = " on container " + failed.ContainerName
+		}
+		return tierFailedHold, fmt.Sprintf("this digest %s%s at %s; approve it again to retry", what, where, failed.FailedAt.UTC().Format(time.RFC3339))
 	}
 	if approved {
 		return tierPinned, ""
@@ -586,33 +717,54 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 // unrecordedFailures backstops the failed-apply memory for the life of the
 // process: a failure whose record could not be written (disk full, read-only
 // data dir) is still not retried until a human approves the digest again.
-var unrecordedFailures = &failureBackstop{m: map[store.FailedApplyKey]store.FailedApplyRecord{}}
+// Like the store, it holds by digest and finds a container's own failures by
+// ID or name.
+var unrecordedFailures = &failureBackstop{}
 
 type failureBackstop struct {
-	mu sync.Mutex
-	m  map[store.FailedApplyKey]store.FailedApplyRecord
+	mu   sync.Mutex
+	recs []store.FailedApplyRecord
 }
 
-func (b *failureBackstop) add(k store.FailedApplyKey, at time.Time, rolledBack bool) {
+func (b *failureBackstop) add(rec store.FailedApplyRecord) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.m[k] = store.FailedApplyRecord{FailedApplyKey: k, FailedAt: at, RolledBack: rolledBack}
+	b.recs = append(b.recs, rec)
 }
 
 // reset clears the backstop (tests).
 func (b *failureBackstop) reset() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.m = map[store.FailedApplyKey]store.FailedApplyRecord{}
+	b.recs = nil
 }
 
-func (b *failureBackstop) lookup(k store.FailedApplyKey) *store.FailedApplyRecord {
+// lookupDigest returns the newest unrecorded failure of digest, or nil.
+func (b *failureBackstop) lookupDigest(digest string) *store.FailedApplyRecord {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if rec, ok := b.m[k]; ok {
-		return &rec
+	var newest *store.FailedApplyRecord
+	for i := range b.recs {
+		if b.recs[i].RegistryDigest == digest && (newest == nil || b.recs[i].FailedAt.After(newest.FailedAt)) {
+			rec := b.recs[i]
+			newest = &rec
+		}
 	}
-	return nil
+	return newest
+}
+
+// forContainer returns the unrecorded failures on the container with the
+// given ID or name.
+func (b *failureBackstop) forContainer(id, name string) []store.FailedApplyRecord {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []store.FailedApplyRecord
+	for _, r := range b.recs {
+		if (id != "" && r.ContainerID == id) || (name != "" && r.ContainerName == name) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // withFailedHolds returns subset plus every result in all that is held by
@@ -620,20 +772,205 @@ func (b *failureBackstop) lookup(k store.FailedApplyKey) *store.FailedApplyRecor
 // phase lets it stack-skip their compose dependents when only a subset (the
 // urgent updates outside the maintenance window) is being applied.
 func withFailedHolds(subset, all []scanner.Result, st *store.Store, gate *verify.Gate) []scanner.Result {
+	return carryPeers(subset, all, st, gate, false)
+}
+
+// withPeerHolds is withFailedHolds for a per-image trigger (ApplyOnly): the
+// unselected containers are not evaluated by phase 1 (that would write audit
+// entries and call the trust gate for containers nobody selected), so every
+// unselected peer with an update that a full cycle might apply rides along
+// as HoldOnly. The apply phase never applies it and treats it as a hold for
+// its compose project and its bulwark.depends-on neighbours, in either
+// direction: the selected container applies only when no such peer could
+// hold it. Peers a full cycle never holds on (BREAKING or REVIEW awaiting
+// approval, monitor-only, no update) are not carried.
+func withPeerHolds(subset, all []scanner.Result, st *store.Store, gate *verify.Gate) []scanner.Result {
+	return carryPeers(subset, all, st, gate, true)
+}
+
+func carryPeers(subset, all []scanner.Result, st *store.Store, gate *verify.Gate, holdOnly bool) []scanner.Result {
 	in := make(map[string]bool, len(subset))
 	for _, r := range subset {
 		in[r.Container.Name] = true
 	}
 	out := append([]scanner.Result(nil), subset...)
+	hist := newScanHistory(st)
 	for _, r := range all {
-		if in[r.Container.Name] || r.Skipped || r.Err != nil || !r.HasUpdate() || r.Assessment == nil {
+		if in[r.Container.Name] {
 			continue
 		}
-		if tier, _ := applyEligibility(r, st, gate); tier == tierFailedHold {
+		if r.SkippedRestarting() {
+			out = append(out, r) // a restarting container holds its stack
+			continue
+		}
+		if r.Skipped {
+			continue
+		}
+		if r.Err != nil {
+			if !r.MonitorOnly && erroredScanHold(r, st, gate, hist) != "" {
+				out = append(out, r)
+			}
+			continue
+		}
+		if !r.HasUpdate() || r.Assessment == nil || r.MonitorOnly {
+			continue
+		}
+		tier, _ := applyEligibility(r, st, gate)
+		switch {
+		case tier == tierFailedHold:
+			out = append(out, r)
+		case holdOnly && tier != tierHold && !(r.Deferred() && tier != tierPinned):
+			// A cooldown-deferred peer is not a hold in a full cycle
+			// either (it waits; it holds nothing), so it is not carried.
+			r.HoldOnly = true
 			out = append(out, r)
 		}
 	}
 	return out
+}
+
+// erroredScanHoldLookback is how many recorded scans are read back to find a
+// container's last known candidate digest.
+const erroredScanHoldLookback = 20
+
+// erroredScanHold decides whether a container whose scan errored this cycle
+// (so no candidate digest is known) is still a held failed dependency. It
+// must agree with applyEligibility on a cycle where the scan succeeds:
+//
+//   - Its last good scan in history (the newest recorded row for this
+//     container ID or name that did not error, within the lookback) gives
+//     its candidate digest. Unless that digest is what runs now,
+//     applyEligibility judges it, so a digest that failed on ANY container
+//     holds this one too, and only a re-approval after the failure releases
+//     it.
+//   - Its own failure records (stored or in the in-memory backstop) hold too,
+//     unless the digest is what runs now, a human approved it again after the
+//     failure, or the failure is older than that last good scan (which then
+//     already reflects it). A failure recorded after the scan history was
+//     last written (a crash before the scan was recorded, or another process)
+//     therefore still holds. Recreating the container releases nothing.
+//
+// Unreadable failure, approval or history state holds (fail closed). A
+// container with no candidate and no failure on record holds nothing, so a
+// locally built image whose registry lookup always fails does not freeze its
+// stack. The returned reason is empty when it is not held.
+func erroredScanHold(r scanner.Result, st *store.Store, gate *verify.Gate, hist *scanHistory) string {
+	if st == nil {
+		return ""
+	}
+	cause := notifier.FailureReason(r.Err)
+	last, err := hist.lastGood(r.Container.ID, r.Container.Name)
+	if err != nil {
+		return fmt.Sprintf("scan failed (%s) and scan history is unreadable: %v", cause, err)
+	}
+	if last != nil && last.row.UpdateAvailable && last.row.RegistryDigest != "" && last.row.RegistryDigest != r.LocalDigest {
+		probe := r
+		probe.Err = nil
+		probe.RegistryDigest = last.row.RegistryDigest
+		probe.Assessment = &types.RiskAssessment{Level: last.row.Level}
+		// Read errors hold here explicitly (applyEligibility reports them as
+		// an ordinary hold, which is not a failed hold).
+		if _, err := st.LookupFailedDigest(probe.RegistryDigest); err != nil {
+			return fmt.Sprintf("scan failed (%s) and the failed-update memory is unreadable: %v", cause, err)
+		}
+		if _, err := latestDecision(probe, st); err != nil {
+			return fmt.Sprintf("scan failed (%s) and the approval state is unreadable: %v", cause, err)
+		}
+		if tier, why := applyEligibility(probe, st, gate); tier == tierFailedHold {
+			return fmt.Sprintf("scan failed (%s); its last known update %s is held: %s", cause, probe.RegistryDigest, why)
+		}
+	}
+	recs, err := st.FailedAppliesForContainer(r.Container.ID, r.Container.Name)
+	if err != nil {
+		return fmt.Sprintf("scan failed (%s) and the failed-update memory is unreadable: %v", cause, err)
+	}
+	recs = append(recs, unrecordedFailures.forContainer(r.Container.ID, r.Container.Name)...)
+	for _, f := range recs {
+		if f.RegistryDigest == r.LocalDigest {
+			continue // that digest is running now
+		}
+		if last != nil && f.FailedAt.Before(last.at) {
+			continue // the last good scan came after it and was judged above
+		}
+		probe := r
+		probe.RegistryDigest = f.RegistryDigest
+		dec, derr := latestDecision(probe, st)
+		if derr != nil {
+			return fmt.Sprintf("scan failed (%s) and the approval state is unreadable: %v", cause, derr)
+		}
+		if dec != nil && dec.Decision == store.DecisionApproved && dec.DecidedAt.After(f.FailedAt) {
+			continue // approved again after the failure
+		}
+		what := "failed"
+		if f.RolledBack {
+			what = "rolled back"
+		}
+		return fmt.Sprintf("scan failed (%s), and its update to %s %s at %s and was not approved again",
+			cause, f.RegistryDigest, what, f.FailedAt.UTC().Format(time.RFC3339))
+	}
+	return ""
+}
+
+// scanHistory reads recorded scans once per apply phase, on first use, for
+// erroredScanHold. A nil *scanHistory reads nothing.
+type scanHistory struct {
+	st     *store.Store
+	loaded bool
+	scans  []*store.ScanRecord // newest first
+	err    error
+}
+
+func newScanHistory(st *store.Store) *scanHistory { return &scanHistory{st: st} }
+
+// goodScan is a container's newest recorded scan row that did not error,
+// with the time that scan started.
+type goodScan struct {
+	row store.ScanResultRecord
+	at  time.Time
+}
+
+func (h *scanHistory) load() {
+	if h.loaded {
+		return
+	}
+	h.loaded = true
+	list, err := h.st.ListScans(erroredScanHoldLookback)
+	if err != nil {
+		h.err = err
+		return
+	}
+	for _, sc := range list {
+		full, err := h.st.GetScan(sc.ID)
+		if err != nil {
+			h.err = err
+			return
+		}
+		h.scans = append(h.scans, full)
+	}
+}
+
+// lastGood returns the container's (by ID or name) newest recorded scan row
+// that did not error or skip, or nil when the lookback has none.
+func (h *scanHistory) lastGood(id, name string) (*goodScan, error) {
+	if h == nil || h.st == nil {
+		return nil, nil
+	}
+	h.load()
+	if h.err != nil {
+		return nil, h.err
+	}
+	for _, sc := range h.scans {
+		for _, row := range sc.Results {
+			if (id == "" || row.ContainerID != id) && row.ContainerName != name {
+				continue
+			}
+			if row.Error != "" || row.Skipped {
+				continue // learned nothing about its candidate
+			}
+			return &goodScan{row: row, at: sc.StartedAt}, nil
+		}
+	}
+	return nil, nil
 }
 
 // latestDecision returns the most recent approval decision for r's container
@@ -721,18 +1058,21 @@ func withPinnedVerifier(u *updater.Updater) *updater.Updater {
 // on the image either. A deadline (e.g. the API-triggered scan timeout)
 // still counts.
 func recordFailure(r scanner.Result, rec applyRecorder, oc applyOutcome, res updater.Result, detail string) {
-	if oc.Success || res.VerifyBlocked || (!res.RolledBack && errors.Is(res.Err, context.Canceled)) {
+	if oc.Success || res.VerifyBlocked || res.DependentsBlocked || (!res.RolledBack && errors.Is(res.Err, context.Canceled)) {
 		return
 	}
-	key := store.FailedApplyKey{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest}
-	if err := rec.st.RecordFailedApply(store.FailedApplyRecord{
-		FailedApplyKey: key,
+	fr := store.FailedApplyRecord{
+		ContainerID:    r.Container.ID,
+		ContainerName:  r.Container.Name,
+		RegistryDigest: r.RegistryDigest,
 		Image:          r.Container.Image,
 		RolledBack:     res.RolledBack,
 		Detail:         detail,
-	}); err != nil {
+		FailedAt:       time.Now().UTC(),
+	}
+	if err := rec.st.RecordFailedApply(fr); err != nil {
 		// Keep it in memory so this process still does not retry it.
-		unrecordedFailures.add(key, time.Now().UTC(), res.RolledBack)
+		unrecordedFailures.add(fr)
 		rec.logger.Error("apply: could not record the failed update; held in memory until restart", "container", r.Container.Name, "err", err)
 	}
 }

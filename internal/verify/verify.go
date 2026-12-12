@@ -122,6 +122,11 @@ type VulnResult struct {
 	Err       error        // non-nil => source could not answer (unknown)
 	Blocking  []cve.Vuln   // vulns at or above the block threshold
 	Highest   cve.Severity // highest severity among Blocking
+	// Threshold is the policy's block threshold this result was judged
+	// against; BelowThreshold counts the known vulnerabilities under it
+	// (not blocking, but not "none found" either).
+	Threshold      cve.Severity
+	BelowThreshold int
 }
 
 // Verdict is the trust engine's answer for one candidate image.

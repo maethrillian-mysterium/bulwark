@@ -233,3 +233,39 @@ func TestAdmitPinState_BareVarBaseFailsClosed(t *testing.T) {
 		t.Fatalf("must not emit a doubled-@/placeholder ref: %q", ref)
 	}
 }
+
+// Review H3c: a reconcile candidate is a proposal, not a pin.
+func TestCmdAdmit_CandidatePinCountsAsUnpinned(t *testing.T) {
+	dir := t.TempDir()
+	cpath := filepath.Join(dir, "compose.yaml")
+	if err := os.WriteFile(cpath, []byte("services:\n  cache:\n    image: redis:7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data := t.TempDir()
+	ps := store.OpenPinStore(data)
+	rec := store.PinRecord{Ref: "redis:7", IndexDigest: "sha256:" + strings.Repeat("b", 64), CanaryState: store.CanaryCandidate, Proposed: true}
+	if err := ps.Set(capture.StackName(cpath)+"/cache", rec); err != nil {
+		t.Fatal(err)
+	}
+	pinned, _, _, err := admitPinState(capture.ImageRef{Raw: "redis:7", Ref: "redis:7", Service: "cache"}, capture.StackName(cpath), ps)
+	if err != nil || pinned {
+		t.Fatalf("a proposed candidate must read as unpinned, got pinned=%v err=%v", pinned, err)
+	}
+	// A captured pin (capture --apply: candidate, not proposed) IS pinned, as
+	// is a legacy record that predates the proposed field.
+	rec.Proposed = false
+	if err := ps.Set(capture.StackName(cpath)+"/cache", rec); err != nil {
+		t.Fatal(err)
+	}
+	if pinned, _, src, _ := admitPinState(capture.ImageRef{Raw: "redis:7", Ref: "redis:7", Service: "cache"}, capture.StackName(cpath), ps); !pinned || src != "store" {
+		t.Fatalf("a captured candidate is pinned, got pinned=%v src=%q", pinned, src)
+	}
+	rec.Proposed = true
+	rec.CanaryState = store.CanaryPromoted
+	if err := ps.Set(capture.StackName(cpath)+"/cache", rec); err != nil {
+		t.Fatal(err)
+	}
+	if pinned, _, src, _ := admitPinState(capture.ImageRef{Raw: "redis:7", Ref: "redis:7", Service: "cache"}, capture.StackName(cpath), ps); !pinned || src != "store" {
+		t.Fatalf("a promoted pin still counts, got pinned=%v src=%q", pinned, src)
+	}
+}

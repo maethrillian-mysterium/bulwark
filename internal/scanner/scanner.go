@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/config"
@@ -79,6 +80,14 @@ type Scanner struct {
 	// record. nil means nothing is recorded: every trust label is ignored
 	// and the container held (fail closed).
 	TrustedLabels func(name string) map[string]string
+
+	// FirstSeen returns when the candidate registry digest of a repository
+	// was first seen (recording now on first sight); store.Store.FirstSeen.
+	// nil means the age cannot be measured: with a cooldown configured the
+	// update is deferred (fail closed). Used only by the image cooldown.
+	FirstSeen func(repository, digest string, now time.Time) (time.Time, error)
+	// Now overrides the clock for the cooldown; nil means time.Now.
+	Now func() time.Time
 }
 
 // Result is the per-container outcome of a scan.
@@ -112,7 +121,16 @@ type Result struct {
 	// no bulwark.hook.* label for that hook. A label and an override that set
 	// the same hook to different paths hold the container instead.
 	Override config.ContainerOverride
-	Err      error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
+	// HoldOnly marks a peer carried into the apply phase only so that it can
+	// hold its compose project and bulwark.depends-on neighbours (a per-image
+	// trigger's unselected peers). It is never applied or evaluated.
+	HoldOnly bool
+	// CooldownUntil is when a cooldown-deferred update becomes eligible; zero
+	// when the age could not be measured. CooldownReason is non-empty when
+	// the image cooldown defers this update (see Deferred).
+	CooldownUntil  time.Time
+	CooldownReason string
+	Err            error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
 }
 
 // HasUpdate reports whether the registry advertises a different digest than
@@ -173,6 +191,18 @@ func (s *Scanner) logger() *slog.Logger {
 		return s.Logger
 	}
 	return slog.Default()
+}
+
+// StateRestarting is the Docker container state of a crash-looping container.
+const StateRestarting = "restarting"
+
+const restartingSkipReason = "container is restarting (crash loop); skipped because docker.include_restarting is false " +
+	"(set it to true to scan and manage restarting containers)"
+
+// SkippedRestarting reports whether r was skipped because it is restarting
+// (and for no other reason): the only skip reason that holds its stack.
+func (r Result) SkippedRestarting() bool {
+	return r.Skipped && r.SkipReason == restartingSkipReason
 }
 
 // scanOne is the per-container pipeline. Pre-network filtering happens first
@@ -309,6 +339,17 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		r.SkipReason = reason
 		return r
 	}
+	// Crash-looping containers: Docker's default list (all=false) includes
+	// them because the daemon counts a restarting container as running. Skip
+	// them unless docker.include_restarting is set, before any registry call.
+	// This comes AFTER the opt-out, opt-in and exclusion checks so a container
+	// that is excluded, opted out or not opted in is skipped for THAT reason
+	// and never holds its stack; only this skip reason is a restarting hold.
+	if c.State == StateRestarting && (s.Config == nil || !s.Config.Docker.IncludeRestarting) {
+		r.Skipped = true
+		r.SkipReason = restartingSkipReason
+		return r
+	}
 	if len(overrides.Problems) > 0 {
 		s.logger().Warn("scan: unusable bulwark label(s) or container override; container held from auto-apply until fixed",
 			"container", c.Name, "problems", strings.Join(overrides.Problems, "; "))
@@ -415,6 +456,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		assessment.Rationale = "HELD from auto-apply, fix container labels or overrides: " +
 			strings.Join(overrides.Problems, "; ") + ". (" + assessment.Rationale + ")"
 	}
+	s.applyCooldown(&r, assessment)
 	r.Assessment = assessment
 	return r
 }

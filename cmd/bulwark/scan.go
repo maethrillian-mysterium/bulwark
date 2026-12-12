@@ -66,7 +66,7 @@ Flags:`)
 		fs.PrintDefaults()
 	}
 
-	dockerHost := fs.String("docker-host", "", "Docker socket path (default /var/run/docker.sock)")
+	dockerHost := fs.String("docker-host", "", dockerHostFlagHelp)
 	configPath := fs.String("config", "", "path to bulwark.yaml (optional)")
 	all := fs.Bool("all", false, "include stopped containers")
 	jsonOut := fs.Bool("json", false, "emit JSON instead of human-readable text")
@@ -81,7 +81,7 @@ Flags:`)
 	notify := fs.Bool("notify", false, "after scanning, dispatch notifications to channels enabled in config")
 	apply := fs.Bool("apply", false, "auto-apply qualifying updates: digests approved via `bulwark queue approve`, plus SAFE updates with a verified trusted signature. Every candidate must clear the verify gate (on by default with --apply). BREAKING never auto-applies.")
 	dryRun := fs.Bool("dry-run", false, "with --apply, log what would be applied without actually pulling/recreating containers")
-	healthTimeout := fs.Duration("health-timeout", 60*time.Second, "how long to wait for the recreated container to become healthy before rolling back")
+	healthTimeout := fs.Duration("health-timeout", 120*time.Second, "how long to wait for the recreated container to become healthy before rolling back")
 	dataDir := fs.String("data-dir", os.Getenv("BULWARK_DATA_DIR"), "directory for persistent state (notification dedup, scan history)")
 	dedupTTL := fs.Duration("dedup-ttl", 24*time.Hour, "minimum interval between repeat notifications for the same (container, digest) pair")
 	verbose := fs.Bool("v", false, "verbose progress logging on stderr")
@@ -106,6 +106,9 @@ Flags:`)
 		if err != nil {
 			return err
 		}
+		if err := notifier.ValidateShoutrrr(c); err != nil {
+			return err
+		}
 		loaded = c
 		cfg = loaded.ClassifierConfig()
 		logger = newLogger(stderr, loaded, *verbose)
@@ -117,11 +120,9 @@ Flags:`)
 	// --- Wire up dependencies ------------------------------------------------
 	dockerClient := deps.Docker
 	if dockerClient == nil {
-		dc := docker.New(*dockerHost)
-		// Fail fast with a clean error message if the socket is unreachable.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := dc.Ping(ctx)
-		cancel()
+		// Fail fast with a clean error message if the daemon is unreachable,
+		// unsupported, or speaks too old an API.
+		dc, err := connectDocker(*dockerHost, loaded, logger)
 		if err != nil {
 			return err
 		}
@@ -131,7 +132,9 @@ Flags:`)
 	regClient := deps.Registry
 	if regClient == nil {
 		c := registry.New()
-		c.Auth = buildRegistryAuth(loaded, logger)
+		if err := configureRegistryClient(c, loaded, logger); err != nil {
+			return fmt.Errorf("%s: %w", "registries", err)
+		}
 		regClient = c
 	}
 
@@ -179,6 +182,10 @@ Flags:`)
 		CVE:           cveSource,
 		CVEThreshold:  cveThreshold,
 		TrustedLabels: trusted,
+		Now:           now,
+	}
+	if st != nil {
+		scn.FirstSeen = st.FirstSeen
 	}
 
 	var dispatcher *notifier.Dispatcher
@@ -217,9 +224,9 @@ Flags:`)
 		// when --apply is set; tests inject one via deps.
 		if dc, ok := dockerClient.(*docker.Client); ok {
 			var err error
-			upd, err = newApplyUpdater(dc, snapBackend, loaded, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
+			upd, err = newApplyUpdater(dc, snapBackend, loaded, *dataDir, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
 			if err != nil {
-				return fmt.Errorf("scan: health settings: %w", err)
+				return fmt.Errorf("scan: apply updater: %w", err)
 			}
 		} else if deps.Updater != nil {
 			upd = deps.Updater
@@ -543,7 +550,7 @@ func filterByApproval(st *store.Store, events []notifier.Event, applied map[stri
 		// covers it: the update is held until approved again, so keep
 		// reminding (dedup TTL still applies) instead of going silent.
 		if rec.Decision == store.DecisionApproved {
-			failed, ferr := st.LookupFailedApply(store.FailedApplyKey{ContainerName: e.Container, RegistryDigest: e.RegistryDigest})
+			failed, ferr := st.LookupFailedDigest(e.RegistryDigest)
 			if ferr != nil || (failed != nil && !rec.DecidedAt.After(failed.FailedAt)) {
 				kept = append(kept, e)
 				continue

@@ -16,6 +16,9 @@ type Container struct {
 	Status    string            // human-readable status, e.g. "Up 2 hours"
 	Labels    map[string]string // never nil; empty map when no labels
 	CreatedAt time.Time
+	// NetworkMode is HostConfig.NetworkMode from the list response; for a
+	// container sharing another's network it is "container:<parent id>".
+	NetworkMode string
 }
 
 // ComposeProject returns the Docker Compose project this container belongs to,
@@ -82,6 +85,9 @@ type ContainerInspect struct {
 	Image           string // e.g. "sha256:abc..."
 	ImageRef        string // the human-readable ref (e.g. "lscr.io/.../sonarr:4.0.10")
 	Running         bool
+	Restarting      bool      // State.Restarting: the engine is mid restart-policy restart
+	RestartCount    int       // top-level RestartCount: restart-policy restarts so far
+	StartedAt       time.Time // State.StartedAt: zero when absent or unparsable
 	Health          HealthStatus
 	Config          json.RawMessage // Cmd, Env, Labels, ExposedPorts, Image, etc.
 	HostConfig      json.RawMessage // Binds, RestartPolicy, NetworkMode, etc.

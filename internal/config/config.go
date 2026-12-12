@@ -16,6 +16,8 @@ import (
 	"strings"
 
 	"github.com/ranklancer/bulwark/internal/classifier"
+	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -37,6 +39,7 @@ type Config struct {
 	Security       SecurityConfig       `yaml:"security"`
 	Verify         VerifyConfig         `yaml:"verify"`
 	Capture        CaptureConfig        `yaml:"capture"`
+	Cooldown       CooldownConfig       `yaml:"cooldown"`
 	Sources        []SourceConfig       `yaml:"sources"`
 }
 
@@ -83,6 +86,13 @@ type RegistriesConfig struct {
 	UseDockerConfig  bool                              `yaml:"use_docker_config"`
 	DockerConfigPath string                            `yaml:"docker_config_path"`
 	Hosts            map[string]RegistryHostCredential `yaml:"hosts"`
+	// PlainHTTP lists registries (bare host[:port], named explicitly) that
+	// Bulwark speaks plain HTTP to instead of HTTPS. InsecureTLS lists
+	// registries whose TLS certificate is not verified. Both default to empty
+	// (off); no wildcards; a host may appear in only one list; Docker Hub is
+	// refused. Each listed host is logged at WARN on startup.
+	PlainHTTP   []string `yaml:"plain_http"`
+	InsecureTLS []string `yaml:"insecure_tls"`
 }
 
 // RegistryHostCredential is a single host's static credentials. Either
@@ -104,7 +114,12 @@ type HooksConfig struct {
 
 type DockerConfig struct {
 	Host string `yaml:"host"`
-	TLS  struct {
+	// IncludeRestarting scans and manages containers whose Docker state is
+	// "restarting" (a crash loop). Default false: they are skipped, because a
+	// crash-looping container cannot pass the post-update health verify and an
+	// update is unlikely to be the cause or the cure (Watchtower parity).
+	IncludeRestarting bool `yaml:"include_restarting"`
+	TLS               struct {
 		Enabled bool   `yaml:"enabled"`
 		Cert    string `yaml:"cert"`
 		Key     string `yaml:"key"`
@@ -113,8 +128,12 @@ type DockerConfig struct {
 }
 
 type ScheduleConfig struct {
-	Check              string              `yaml:"check"`
-	ScanInterval       string              `yaml:"scan_interval"`
+	Check        string `yaml:"check"`
+	ScanInterval string `yaml:"scan_interval"`
+	// Jitter, when set, delays each SCHEDULED cycle by a random duration in
+	// [0, jitter] so a fleet of instances does not hit registries in lockstep.
+	// Empty means no delay. API and manual triggers are never delayed.
+	Jitter             string              `yaml:"jitter"`
 	MaintenanceWindows []MaintenanceWindow `yaml:"maintenance_windows"`
 }
 
@@ -146,6 +165,13 @@ type PolicyConfig struct {
 
 type SnapshotsConfig struct {
 	Backend string `yaml:"backend"`
+	// Retention is how long the pre-update snapshot of a SUCCESSFUL update
+	// is kept (a duration, default "24h"; "0s" = destroy at the next
+	// successful scan cycle). The snapshot is destroyed at the first
+	// successful cycle that starts after it was taken AND once the
+	// retention has elapsed, whichever is later. Needs --data-dir; without
+	// one the snapshot is destroyed immediately as before.
+	Retention RetentionValue `yaml:"retention"`
 	// AllowApplyWithoutBackend permits `--apply` when Backend is
 	// "none". Default false: auto-applied SAFE updates would not be
 	// filesystem-recoverable without a snapshot backend, so Bulwark
@@ -196,6 +222,12 @@ type HealthConfig struct {
 	Interval    string `yaml:"interval"`
 	Threshold   int    `yaml:"threshold"`
 	GracePeriod string `yaml:"grace_period"`
+	// StabilityWindow is how long a container WITHOUT a HEALTHCHECK must
+	// stay Running with no restart before it counts as healthy (default
+	// "60s" when unset or empty). An explicit value must satisfy
+	// timeout > stability_window + 2*interval (strictly); the default is
+	// clamped to the timeout at run time.
+	StabilityWindow string `yaml:"stability_window"`
 }
 
 type NotificationsConfig struct {
@@ -207,6 +239,21 @@ type NotificationsConfig struct {
 	Shoutrrr      ShoutrrrConfig  `yaml:"shoutrrr"`
 	Generic       []GenericConfig `yaml:"generic"`
 	Digest        DigestConfig    `yaml:"digest"`
+	Deadman       DeadmanConfig   `yaml:"deadman"`
+}
+
+// DeadmanConfig is the dead-man ping: after every scan cycle Bulwark GETs URL
+// (cycle healthy) or FailURL (cycle broken; when empty nothing is sent, so the
+// missing success ping is the alarm). Broken means: listing containers failed,
+// every scanned container errored, an apply ended rollback_failed or
+// stop_failed_restored, the scan could not be recorded, or notifications were dispatched
+// but no channel delivered any (including an undelivered rollback/failure alert; no
+// configured notifier is not a failure). Both URLs embed a secret
+// token (healthchecks.io / Uptime Kuma push style): use ${VAR} / VAR_FILE
+// substitution and never commit them. They are never logged.
+type DeadmanConfig struct {
+	URL     string `yaml:"url"`
+	FailURL string `yaml:"fail_url"`
 }
 
 // NtfyConfig configures the ntfy push-notification integration. ServerURL
@@ -275,8 +322,17 @@ type SMTPConfig struct {
 }
 
 type ShoutrrrConfig struct {
-	Enabled bool     `yaml:"enabled"`
-	URLs    []string `yaml:"urls"`
+	Enabled  bool     `yaml:"enabled"`
+	URLs     []string `yaml:"urls"`
+	MinLevel string   `yaml:"min_level"`
+	// Templates are Go text/template strings for the notification title and
+	// body; empty means the built-in default.
+	Templates ShoutrrrTemplates `yaml:"templates"`
+}
+
+type ShoutrrrTemplates struct {
+	Title string `yaml:"title"`
+	Body  string `yaml:"body"`
 }
 
 type DigestConfig struct {
@@ -291,6 +347,7 @@ type Overrides struct {
 
 type Override struct {
 	RiskOverride         string       `yaml:"risk_override"`
+	Cooldown             string       `yaml:"cooldown"`
 	Schedule             string       `yaml:"schedule"`
 	PreUpdateHook        string       `yaml:"pre_update_hook"`
 	PostUpdateHook       string       `yaml:"post_update_hook"`
@@ -429,7 +486,9 @@ func Load(path string) (*Config, error) {
 // configs/bulwark.example.yaml — usable without any user file present.
 func Defaults() *Config {
 	c := &Config{}
-	c.Docker.Host = "unix:///var/run/docker.sock"
+	// Docker.Host is deliberately empty: bulwark then finds the daemon the
+	// way the docker CLI does (DOCKER_HOST, the current context, then
+	// /var/run/docker.sock). See internal/docker/connect.go.
 	// Schedule.Check is deliberately empty: an empty cron means "use
 	// schedule.scan_interval / --scan-interval (default 6h)". A non-empty
 	// default here used to shadow an explicit scan_interval.
@@ -448,10 +507,11 @@ func Defaults() *Config {
 	// Health defaults equal the updater's built-in behaviour and the
 	// --health-timeout flag default, so loading a config never changes
 	// behaviour unless the operator sets a value.
-	c.Health.Timeout = "60s"
+	c.Health.Timeout = "120s"
 	c.Health.Interval = "2s"
 	c.Health.Threshold = 1
 	c.Health.GracePeriod = "5s"
+	c.Snapshots.Retention = "24h"
 	c.API.Enabled = true
 	c.API.Listen = ":8080"
 	c.API.Auth.Type = "none"
@@ -527,6 +587,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("overrides.stacks.%s.risk_override %q is invalid", stack, ov.RiskOverride)
 		}
 	}
+	if _, err := c.SnapshotRetention(); err != nil {
+		return err
+	}
 	switch strings.ToLower(c.Snapshots.Backend) {
 	case "", "none", "zfs", "btrfs", "lvm", "restic", "volume":
 		// ok
@@ -534,6 +597,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("snapshots.backend %q is not a recognized backend", c.Snapshots.Backend)
 	}
 	if err := c.validateNotImplemented(); err != nil {
+		return err
+	}
+	if err := c.validateDocker(); err != nil {
 		return err
 	}
 	if err := c.validateSchedule(); err != nil {
@@ -562,6 +628,42 @@ func (c *Config) Validate() error {
 	}
 	if err := c.validateCapture(); err != nil {
 		return err
+	}
+	if err := c.validateDeadman(); err != nil {
+		return err
+	}
+	if _, _, err := registry.NormalizeInsecureHosts(c.Registries.PlainHTTP, c.Registries.InsecureTLS); err != nil {
+		return err
+	}
+	if err := c.validateCooldown(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateDocker rejects a docker block whose TLS settings would be ignored
+// or cannot work. File contents are checked when bulwark connects.
+func (c *Config) validateDocker() error {
+	t := c.Docker.TLS
+	if !t.Enabled {
+		for name, v := range map[string]string{"cert": t.Cert, "key": t.Key, "ca": t.CA} {
+			if v != "" {
+				return fmt.Errorf("docker.tls.%s is set but docker.tls.enabled is false; enable TLS or remove it", name)
+			}
+		}
+		return nil
+	}
+	if (t.Cert == "") != (t.Key == "") {
+		return errors.New("docker.tls.cert and docker.tls.key must be set together")
+	}
+	h := c.Docker.Host
+	switch {
+	case h == "":
+		// Discovered at startup (DOCKER_HOST or a docker context); the
+		// connect step refuses TLS on a Unix socket.
+	case strings.HasPrefix(h, "tcp://"), strings.HasPrefix(h, "https://"):
+	default:
+		return fmt.Errorf("docker.tls.enabled needs docker.host to be tcp:// or https://, not %q", docker.RedactHost(h))
 	}
 	return nil
 }

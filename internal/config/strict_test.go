@@ -70,15 +70,18 @@ type disposition struct {
 
 var dispositions = []disposition{
 	{"docker.host", "cmd/bulwark/run.go", "Docker.Host"},
-	{"docker.tls", "", ""},
+	{"docker.include_restarting", "internal/scanner/scanner.go", "Docker.IncludeRestarting"},
+	{"docker.tls", "cmd/bulwark/dockerconn.go", "Docker.TLS"},
 	{"schedule.check", "cmd/bulwark/run.go", "Schedule.Check"},
 	{"schedule.scan_interval", "cmd/bulwark/run.go", "Schedule.ScanInterval"},
+	{"schedule.jitter", "cmd/bulwark/run.go", "JitterDuration"},
 	{"schedule.maintenance_windows", "cmd/bulwark/auth.go", "MaintenanceWindows"},
 	{"classification", "internal/config/config.go", "func (c *Config) ClassifierConfig"},
 	{"snapshots.backend", "cmd/bulwark/scan.go", "Snapshots.Backend"},
 	{"snapshots.allow_apply_without_backend", "cmd/bulwark/auth.go", "AllowApplyWithoutBackend"},
 	{"snapshots.restic", "cmd/bulwark/scan.go", "Snapshots.Restic"},
 	{"snapshots.proxmox", "cmd/bulwark/scan.go", "Snapshots.Proxmox"},
+	{"snapshots.retention", "cmd/bulwark/retention.go", "SnapshotRetention"},
 	{"health", "cmd/bulwark/run.go", "resolveHealth"},
 	{"hooks.hooks_root", "cmd/bulwark/auth.go", "Hooks.HooksRoot"},
 	{"notifications.homeassistant", "internal/notifier/fromconfig.go", "Notifications.HomeAssistant"},
@@ -87,15 +90,18 @@ var dispositions = []disposition{
 	{"notifications.smtp", "internal/notifier/fromconfig.go", "Notifications.SMTP"},
 	{"notifications.ntfy", "internal/notifier/fromconfig.go", "Notifications.Ntfy"},
 	{"notifications.generic", "internal/notifier/fromconfig.go", "Notifications.Generic"},
+	{"notifications.deadman", "cmd/bulwark/run.go", "Notifications.Deadman"},
 	{"notifications.digest", "cmd/bulwark/run.go", "Notifications.Digest"},
-	{"notifications.shoutrrr", "", ""},
+	{"notifications.shoutrrr", "internal/notifier/shoutrrr.go", "Notifications.Shoutrrr"},
 	{"overrides.stacks.*.risk_override", "internal/scanner/scanner.go", "Overrides.Stacks"},
 	{"overrides.stacks.*", "", ""},
 	{"overrides.containers.*.risk_override", "internal/scanner/scanner.go", "Overrides.ForContainer"},
 	{"overrides.containers.*.pre_update_hook", "cmd/bulwark/apply.go", "r.Override.PreUpdateHook"},
 	{"overrides.containers.*.post_update_hook", "cmd/bulwark/apply.go", "r.Override.PostUpdateHook"},
 	{"overrides.containers.*.rollback_hook", "cmd/bulwark/apply.go", "r.Override.RollbackHook"},
+	{"overrides.containers.*.cooldown", "internal/scanner/cooldown.go", "Override.CooldownSet"},
 	{"overrides.containers.*", "", ""},
+	{"cooldown.min_age", "internal/scanner/cooldown.go", "Cooldown.MinAge"},
 	{"exclude", "internal/scanner/scanner.go", "Exclude."},
 	{"label_mode", "internal/scanner/scanner.go", "OptIn"},
 	{"api.enabled", "cmd/bulwark/run.go", "API.Enabled"},
@@ -255,7 +261,7 @@ func TestNotImplementedKeysFailStartup(t *testing.T) {
 // A not-implemented key left at its zero value is fine (the example config
 // ships them commented out, but an explicit empty must not brick startup).
 func TestNotImplementedZeroValueAccepted(t *testing.T) {
-	p := writeTemp(t, "docker:\n  tls:\n    enabled: false\nnotifications:\n  shoutrrr:\n    urls: []\noverrides:\n  containers:\n    x: {}\n")
+	p := writeTemp(t, "docker:\n  tls:\n    enabled: false\nsecurity:\n  cve_source:\n    trivy:\n      server_url: \"\"\noverrides:\n  containers:\n    x: {}\n")
 	if _, err := Load(p); err != nil {
 		t.Fatalf("zero-valued not-implemented keys must be accepted: %v", err)
 	}
@@ -274,7 +280,7 @@ func TestLoad_UnknownKeyFailsWithPath(t *testing.T) {
 		{"api:\n  auth:\n    tokn: x\n", `"api.auth.tokn"`},
 		{"overrides:\n  stacks:\n    s:\n      risk_overide: review\n", `"overrides.stacks.s.risk_overide"`},
 		{"sources:\n  - name: a\n    type: compose\n    autodiscover: true\n    pths: [x]\n", `"sources[0].pths"`},
-		{"snapshots:\n  retention:\n    keep_last: 5\n", `snapshots.retention was removed: it never had an effect; delete it`},
+		{"snapshots:\n  retention:\n    keep_last: 5\n", `snapshots.retention must be a duration string`},
 		{"api:\n  rate_limit_per_minute: 60\n", `api.rate_limit_per_minute was removed`},
 		{"capture:\n  require_index: true\n", `use the --require-index flag`},
 		{"capture:\n  apply: true\n", `capture.apply was removed`},
@@ -363,6 +369,40 @@ func TestExampleConfigLoads(t *testing.T) {
 	}
 }
 
+func TestScheduleJitterValidation(t *testing.T) {
+	bad := []string{
+		"schedule:\n  jitter: -5s\n",
+		"schedule:\n  jitter: soon\n",
+		"schedule:\n  jitter: 61m\n",
+		"schedule:\n  scan_interval: 10m\n  jitter: 10m\n",
+		"schedule:\n  scan_interval: 10m\n  jitter: 11m\n",
+	}
+	for _, y := range bad {
+		if _, err := Load(writeTemp(t, y)); err == nil {
+			t.Errorf("Load(%q) must fail", y)
+		}
+	}
+	good := []string{
+		"schedule:\n  jitter: 5m\n",
+		"schedule:\n  jitter: 1h\n",
+		"schedule:\n  scan_interval: 10m\n  jitter: 9m\n",
+		"schedule:\n  check: '0 3 * * *'\n  jitter: 30s\n",
+	}
+	for _, y := range good {
+		if _, err := Load(writeTemp(t, y)); err != nil {
+			t.Errorf("Load(%q): %v", y, err)
+		}
+	}
+	d, _ := Defaults().JitterDuration()
+	if d != 0 {
+		t.Fatalf("default jitter = %s, want 0", d)
+	}
+	var nilCfg *Config
+	if d, err := nilCfg.JitterDuration(); d != 0 || err != nil {
+		t.Fatalf("nil config jitter = %s, %v", d, err)
+	}
+}
+
 func TestScheduleValidation(t *testing.T) {
 	bad := []string{
 		"schedule:\n  check: '0 3 * * *'\n  scan_interval: 6h\n", // both set
@@ -436,6 +476,116 @@ func TestLoad_HooksRootValidated(t *testing.T) {
 	for _, good := range []string{"", "/hooks", "/etc/bulwark/hooks"} {
 		if _, err := Load(writeTemp(t, "hooks:\n  hooks_root: \""+good+"\"\n")); err != nil {
 			t.Errorf("hooks_root %q: unexpected error %v", good, err)
+		}
+	}
+}
+
+func TestDeadmanConfigValidation(t *testing.T) {
+	tok := "tok" + "en-abc123"
+	bad := []string{
+		"notifications:\n  deadman:\n    fail_url: https://hc.example.com/" + tok + "/fail\n",
+		"notifications:\n  deadman:\n    url: ftp://hc.example.com/" + tok + "\n",
+		"notifications:\n  deadman:\n    url: hc.example.com/" + tok + "\n",
+		"notifications:\n  deadman:\n    url: https://hc.example.com/" + tok + "\n    fail_url: file:///" + tok + "\n",
+	}
+	for _, y := range bad {
+		_, err := Load(writeTemp(t, y))
+		if err == nil {
+			t.Errorf("Load(%q) must fail", y)
+			continue
+		}
+		if strings.Contains(err.Error(), tok) {
+			t.Errorf("validation error leaks the URL token: %v", err)
+		}
+	}
+	good := "notifications:\n  deadman:\n    url: https://hc.example.com/" + tok + "\n    fail_url: https://hc.example.com/" + tok + "/fail\n"
+	c, err := Load(writeTemp(t, good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Notifications.Deadman.URL == "" || c.Notifications.Deadman.FailURL == "" {
+		t.Fatalf("deadman not parsed: %+v", c.Notifications.Deadman)
+	}
+}
+
+func TestDeadmanURLSupportsEnvAndFile(t *testing.T) {
+	t.Setenv("HC_PING_URL", "https://hc.example.com/ping/abc")
+	c, err := Load(writeTemp(t, "notifications:\n  deadman:\n    url: ${HC_PING_URL}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Notifications.Deadman.URL != "https://hc.example.com/ping/abc" {
+		t.Fatalf("env not expanded: %q", c.Notifications.Deadman.URL)
+	}
+	t.Setenv("HC_PING_URL", "")
+	f := filepath.Join(t.TempDir(), "url")
+	if err := os.WriteFile(f, []byte("https://hc.example.com/ping/xyz\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HC_PING_URL_FILE", f)
+	os.Unsetenv("HC_PING_URL")
+	c, err = Load(writeTemp(t, "notifications:\n  deadman:\n    url: ${HC_PING_URL}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Notifications.Deadman.URL != "https://hc.example.com/ping/xyz" {
+		t.Fatalf("_FILE not honoured: %q", c.Notifications.Deadman.URL)
+	}
+}
+
+func TestInsecureRegistryConfig(t *testing.T) {
+	bad := []string{
+		"registries:\n  plain_http: ['*']\n",
+		"registries:\n  plain_http: ['*.example.com']\n",
+		"registries:\n  plain_http: ['http://registry.example.com']\n",
+		"registries:\n  insecure_tls: ['registry.example.com/v2']\n",
+		"registries:\n  insecure_tls: ['']\n",
+		"registries:\n  plain_http: ['registry.example.com']\n  insecure_tls: ['registry.example.com']\n",
+		"registries:\n  plain_http: ['docker.io']\n",
+		"registries:\n  insecure_tls: ['registry-1.docker.io']\n",
+	}
+	for _, y := range bad {
+		if _, err := Load(writeTemp(t, y)); err == nil {
+			t.Errorf("Load(%q) must fail", y)
+		}
+	}
+	c, err := Load(writeTemp(t, "registries:\n  plain_http: ['registry.example.com:5000']\n  insecure_tls: ['192.0.2.7']\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Registries.PlainHTTP) != 1 || len(c.Registries.InsecureTLS) != 1 {
+		t.Fatalf("not parsed: %+v", c.Registries)
+	}
+	d := Defaults()
+	if len(d.Registries.PlainHTTP) != 0 || len(d.Registries.InsecureTLS) != 0 {
+		t.Fatal("insecure registry lists must default to empty")
+	}
+}
+
+// Review M3: jitter delays the cycle start and the maintenance window is
+// checked after the delay, so jitter must be shorter than every window.
+func TestScheduleJitterVersusMaintenanceWindows(t *testing.T) {
+	win := func(start, end string) string {
+		return "  maintenance_windows:\n    - start: \"" + start + "\"\n      end: \"" + end + "\"\n"
+	}
+	bad := []string{
+		"schedule:\n  jitter: 30m\n" + win("03:00", "03:30"),
+		"schedule:\n  jitter: 1h\n" + win("03:00", "04:00"),
+		"schedule:\n  jitter: 45m\n" + win("23:30", "00:15"), // wraps midnight: 45m long
+	}
+	for _, y := range bad {
+		if _, err := Load(writeTemp(t, y)); err == nil || !strings.Contains(err.Error(), "maintenance_windows") {
+			t.Errorf("Load(%q) must fail naming the window, got %v", y, err)
+		}
+	}
+	good := []string{
+		"schedule:\n  jitter: 5m\n" + win("03:00", "03:30"),
+		"schedule:\n  jitter: 44m\n" + win("23:30", "00:15"),
+		"schedule:\n" + win("03:00", "03:30"), // no jitter
+	}
+	for _, y := range good {
+		if _, err := Load(writeTemp(t, y)); err != nil {
+			t.Errorf("Load(%q): %v", y, err)
 		}
 	}
 }
