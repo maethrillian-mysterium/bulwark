@@ -88,6 +88,7 @@ var dispositions = []disposition{
 	{"notifications.smtp", "internal/notifier/fromconfig.go", "Notifications.SMTP"},
 	{"notifications.ntfy", "internal/notifier/fromconfig.go", "Notifications.Ntfy"},
 	{"notifications.generic", "internal/notifier/fromconfig.go", "Notifications.Generic"},
+	{"notifications.deadman", "cmd/bulwark/run.go", "Notifications.Deadman"},
 	{"notifications.digest", "cmd/bulwark/run.go", "Notifications.Digest"},
 	{"notifications.shoutrrr", "", ""},
 	{"overrides.stacks.*.risk_override", "internal/scanner/scanner.go", "Overrides.Stacks"},
@@ -472,5 +473,58 @@ func TestLoad_HooksRootValidated(t *testing.T) {
 		if _, err := Load(writeTemp(t, "hooks:\n  hooks_root: \""+good+"\"\n")); err != nil {
 			t.Errorf("hooks_root %q: unexpected error %v", good, err)
 		}
+	}
+}
+
+func TestDeadmanConfigValidation(t *testing.T) {
+	tok := "tok" + "en-abc123"
+	bad := []string{
+		"notifications:\n  deadman:\n    fail_url: https://hc.example.com/" + tok + "/fail\n",
+		"notifications:\n  deadman:\n    url: ftp://hc.example.com/" + tok + "\n",
+		"notifications:\n  deadman:\n    url: hc.example.com/" + tok + "\n",
+		"notifications:\n  deadman:\n    url: https://hc.example.com/" + tok + "\n    fail_url: file:///" + tok + "\n",
+	}
+	for _, y := range bad {
+		_, err := Load(writeTemp(t, y))
+		if err == nil {
+			t.Errorf("Load(%q) must fail", y)
+			continue
+		}
+		if strings.Contains(err.Error(), tok) {
+			t.Errorf("validation error leaks the URL token: %v", err)
+		}
+	}
+	good := "notifications:\n  deadman:\n    url: https://hc.example.com/" + tok + "\n    fail_url: https://hc.example.com/" + tok + "/fail\n"
+	c, err := Load(writeTemp(t, good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Notifications.Deadman.URL == "" || c.Notifications.Deadman.FailURL == "" {
+		t.Fatalf("deadman not parsed: %+v", c.Notifications.Deadman)
+	}
+}
+
+func TestDeadmanURLSupportsEnvAndFile(t *testing.T) {
+	t.Setenv("HC_PING_URL", "https://hc.example.com/ping/abc")
+	c, err := Load(writeTemp(t, "notifications:\n  deadman:\n    url: ${HC_PING_URL}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Notifications.Deadman.URL != "https://hc.example.com/ping/abc" {
+		t.Fatalf("env not expanded: %q", c.Notifications.Deadman.URL)
+	}
+	t.Setenv("HC_PING_URL", "")
+	f := filepath.Join(t.TempDir(), "url")
+	if err := os.WriteFile(f, []byte("https://hc.example.com/ping/xyz\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HC_PING_URL_FILE", f)
+	os.Unsetenv("HC_PING_URL")
+	c, err = Load(writeTemp(t, "notifications:\n  deadman:\n    url: ${HC_PING_URL}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Notifications.Deadman.URL != "https://hc.example.com/ping/xyz" {
+		t.Fatalf("_FILE not honoured: %q", c.Notifications.Deadman.URL)
 	}
 }

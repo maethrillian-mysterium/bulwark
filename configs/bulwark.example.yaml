@@ -281,6 +281,16 @@ notifications:
     enabled:  false
     schedule: "0 8 * * *"
 
+  # Dead-man ping (healthchecks.io / Uptime Kuma push style). After every scan
+  # cycle (scheduled or API-triggered) that completes without error Bulwark GETs
+  # url; if the cycle failed it GETs fail_url when set, else sends nothing — the
+  # missing success ping is what raises the alarm. http/https only, 10s timeout.
+  # Both URLs embed a secret token: keep them in ${VAR} / VAR_FILE, they are
+  # never logged (only the host is) and the dashboard shows them as ***.
+  # deadman:
+  #   url:      "${BULWARK_DEADMAN_URL}"
+  #   fail_url: "${BULWARK_DEADMAN_FAIL_URL}"
+
 # Per-stack policy overrides. Only risk_override is implemented for stacks;
 # the other per-stack fields (schedule, hooks, health_timeout,
 # snapshot_dataset, classification_policy) are startup errors for now.

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -56,6 +57,46 @@ func (c *Config) validateSchedule() error {
 		if _, err := time.ParseDuration(c.API.DIUN.DedupTTL); err != nil {
 			return fmt.Errorf("api.diun.dedup_ttl %q: %w", c.API.DIUN.DedupTTL, err)
 		}
+	}
+	return nil
+}
+
+// validateDeadman checks the dead-man ping URLs. Errors never echo a URL: it
+// embeds a secret token.
+func (c *Config) validateDeadman() error {
+	d := c.Notifications.Deadman
+	if d.URL == "" && d.FailURL == "" {
+		return nil
+	}
+	if d.URL == "" {
+		return fmt.Errorf("notifications.deadman.fail_url is set without notifications.deadman.url")
+	}
+	for key, v := range map[string]string{"url": d.URL, "fail_url": d.FailURL} {
+		if v == "" {
+			continue
+		}
+		if err := validateDeadmanURL(v); err != nil {
+			return fmt.Errorf("notifications.deadman.%s %w", key, err)
+		}
+	}
+	return nil
+}
+
+// validateDeadmanURL mirrors notifier.ValidateDeadmanURL (config cannot import
+// notifier). The returned error never contains raw.
+func validateDeadmanURL(raw string) error {
+	if strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, " \t\r\n") {
+		return fmt.Errorf("must not contain whitespace")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("is not a valid URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("must use the http or https scheme (is a ${VAR} unset?)")
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("has no host")
 	}
 	return nil
 }

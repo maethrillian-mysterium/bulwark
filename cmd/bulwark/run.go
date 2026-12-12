@@ -363,7 +363,7 @@ Flags:`)
 		upd.Verify = verifyGate
 	}
 
-	scans := serializeScans(func(ctx context.Context) error {
+	scanCycleJob := func(ctx context.Context) error {
 		if dockerClient == nil {
 			return nil
 		}
@@ -459,6 +459,25 @@ Flags:`)
 			"security_urgent", securityUrgent,
 		)
 		return nil
+	}
+	// Dead-man ping after every cycle (scheduled or triggered). Config errors
+	// were already rejected by Validate; a build failure here only disables
+	// the ping, loudly. The URL is never logged.
+	var deadman *notifier.Deadman
+	if loaded != nil && loaded.Notifications.Deadman.URL != "" {
+		dm, derr := notifier.NewDeadman(loaded.Notifications.Deadman.URL, loaded.Notifications.Deadman.FailURL, logger)
+		if derr != nil {
+			return fmt.Errorf("run: %w", derr)
+		}
+		deadman = dm
+		logger.Info("run: dead-man ping enabled", "fail_url", loaded.Notifications.Deadman.FailURL != "")
+	}
+	scans := serializeScans(func(ctx context.Context) error {
+		err := scanCycleJob(ctx)
+		if dockerClient != nil {
+			deadman.Ping(ctx, err) // nil-safe; bounded by notifier.DeadmanTimeout
+		}
+		return err
 	})
 	scanJob := scans.Run
 

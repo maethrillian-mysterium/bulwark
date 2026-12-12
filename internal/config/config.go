@@ -211,6 +211,17 @@ type NotificationsConfig struct {
 	Shoutrrr      ShoutrrrConfig  `yaml:"shoutrrr"`
 	Generic       []GenericConfig `yaml:"generic"`
 	Digest        DigestConfig    `yaml:"digest"`
+	Deadman       DeadmanConfig   `yaml:"deadman"`
+}
+
+// DeadmanConfig is the dead-man ping: after every scan cycle Bulwark GETs URL
+// (cycle completed) or FailURL (cycle returned an error; when empty nothing is
+// sent, so the missing success ping is the alarm). Both URLs embed a secret
+// token (healthchecks.io / Uptime Kuma push style): use ${VAR} / VAR_FILE
+// substitution and never commit them. They are never logged.
+type DeadmanConfig struct {
+	URL     string `yaml:"url"`
+	FailURL string `yaml:"fail_url"`
 }
 
 // NtfyConfig configures the ntfy push-notification integration. ServerURL
@@ -565,6 +576,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.validateCapture(); err != nil {
+		return err
+	}
+	if err := c.validateDeadman(); err != nil {
 		return err
 	}
 	return nil
