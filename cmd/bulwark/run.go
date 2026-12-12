@@ -226,6 +226,14 @@ Flags:`)
 			// only opens now; rebuild the logger from the merged config so it
 			// applies (later changes still need a restart).
 			logger = newLoggerWithOverrides(stderr, loaded, cs, *verbose)
+			if loaded == nil {
+				if sections := dashboardSections(cs.Settings()); len(sections) > 0 {
+					// Before this release these were stored but ignored
+					// without --config; say so now that they take effect.
+					logger.Warn("run: no --config: dashboard settings apply over the built-in defaults",
+						"sections", strings.Join(sections, ","))
+				}
+			}
 		}
 	}
 	// Resolve the startup schedule from the file config merged with the
@@ -798,6 +806,27 @@ func withDashboardSettings(loaded *config.Config, cs *configstore.Store) *config
 		base = config.Defaults()
 	}
 	return base.WithUISettings(cs.Settings().ToUISettings())
+}
+
+// dashboardSections names the settings sections the dashboard overrides.
+func dashboardSections(o configstore.SettingsOverride) []string {
+	var out []string
+	if o.Schedule != nil {
+		out = append(out, "schedule")
+	}
+	if o.Classification != nil {
+		out = append(out, "classification")
+	}
+	if o.Health != nil {
+		out = append(out, "health")
+	}
+	if o.Logging != nil {
+		out = append(out, "logging")
+	}
+	if o.Snapshots != nil {
+		out = append(out, "snapshots")
+	}
+	return out
 }
 
 // scheduleFlags is the command-line schedule state captured at startup, so a

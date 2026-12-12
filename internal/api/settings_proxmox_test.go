@@ -95,8 +95,7 @@ func newStateHandlerWithConfigStoreOnly(t *testing.T, cs *configstore.Store) *St
 		Auth:         AnonymousAuth{},
 		LoadedConfig: nil,
 		ConfigStore:  cs,
-		// nil LoadedConfig prevents the /effective endpoint from mounting,
-		// which is fine for tests that only exercise /settings + /{section}.
+		// nil LoadedConfig: /effective merges onto the built-in defaults.
 		ReloadConfig: func() {},
 	}
 }

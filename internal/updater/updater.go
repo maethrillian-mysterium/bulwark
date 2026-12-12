@@ -698,7 +698,9 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 //     (restoreTimeout), before the old container can see the data. For an
 //     auto-inferred target, restoreGuard first re-runs the shared-dataset
 //     check; a refusal skips the restore and leaves the old container
-//     stopped, like a failed restore.
+//     stopped, like a failed restore. The check narrows the window in
+//     which a newly started container can share the dataset; it cannot
+//     close it, since one may still start between the check and Restore.
 //  3. Rename the old container back to its original name.
 //  4. Start the old container and confirm it runs, but ONLY if its data
 //     was restored (or no snapshot was involved). An old container is never
@@ -740,6 +742,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 		fail("old container left stopped under %s: the new container may still be running; snapshot %q not restored", preservedName, snapshotID)
 	default:
 		dataOK := true
+		var restoreRefused error // set when restoreGuard refused the restore
 		// Phase 2: data restore, on its own deadline (H6). Skipped when no
 		// new container was ever created: nothing has written past the
 		// snapshot, and a needless restore that fails would turn a harmless
@@ -759,7 +762,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 			ctx, cancel := context.WithTimeout(context.Background(), u.restoreTimeout())
 			if guardErr != nil {
 				dataOK = false
-				fail("restore snapshot refused: %w", guardErr)
+				restoreRefused = guardErr
 			} else if err := u.Snapshots.Restore(ctx, snapshotID); err != nil {
 				dataOK = false
 				fail("restore snapshot: %w", err)
@@ -785,6 +788,12 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 			} else if runningAs != originalName {
 				fail("old container is running under %s, not %s", preservedName, originalName)
 			}
+		} else if errors.Is(restoreRefused, detect.ErrSharedTarget) {
+			// Telling the operator to "restore by hand" here would point
+			// them at the very restore that was refused.
+			fail("restore snapshot refused: %w; old container left stopped as %s with its data unrestored: stop every container that shares the dataset before restoring snapshot %q, or the restore reverts their data too", restoreRefused, runningAs, snapshotID)
+		} else if restoreRefused != nil {
+			fail("restore snapshot refused: could not re-check that no other container shares the dataset: %w; old container left stopped as %s with its data unrestored: confirm no other running container uses the dataset before restoring snapshot %q", restoreRefused, runningAs, snapshotID)
 		} else {
 			fail("old container left stopped as %s: its data could not be restored; restore snapshot %q by hand before starting it", runningAs, snapshotID)
 		}

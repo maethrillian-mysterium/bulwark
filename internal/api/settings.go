@@ -138,12 +138,16 @@ func stripRedactedProxmoxToken(raw []byte) ([]byte, error) {
 }
 
 func (h *StateHandler) getEffectiveConfig(w http.ResponseWriter, _ *http.Request) {
-	if h.LoadedConfig == nil || h.ConfigStore == nil {
+	if h.ConfigStore == nil {
 		writeJSON(w, http.StatusServiceUnavailable, errEnvelope(errors.New("config not exposed")))
 		return
 	}
+	base := h.LoadedConfig
+	if base == nil {
+		base = config.Defaults()
+	}
 	settings := h.ConfigStore.Settings()
-	merged := h.LoadedConfig.WithUISettings(settings.ToUISettings())
+	merged := base.WithUISettings(settings.ToUISettings())
 
 	// Round-trip through yaml + redact secrets so the dashboard renders
 	// snake_case keys (matching the operator's yaml) and never sees a

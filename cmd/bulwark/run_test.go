@@ -423,7 +423,14 @@ func TestRun_DashboardSettingsApplyWithoutConfig(t *testing.T) {
 	if got, _ := resolveStartupSchedule(nil, cs, scheduleFlags{intervalSet: true, interval: time.Hour}); got != "" {
 		t.Fatalf("--scan-interval must win over the dashboard cron, got cron %q", got)
 	}
+	// So does an explicit --cron.
+	if got, _ := resolveStartupSchedule(nil, cs, scheduleFlags{cronSet: true, cron: "*/5 * * * *"}); got != "*/5 * * * *" {
+		t.Fatalf("--cron must win over the dashboard cron, got %q", got)
+	}
 	if _, err := buildSnapshotBackendStrict(nil, cs, slog.Default()); err == nil {
 		t.Fatal("a dashboard snapshot backend must be built (and here refused) without --config, not ignored")
+	}
+	if got := dashboardSections(cs.Settings()); strings.Join(got, ",") != "schedule,snapshots" {
+		t.Fatalf("dashboardSections = %v, want schedule,snapshots (logged at startup)", got)
 	}
 }
