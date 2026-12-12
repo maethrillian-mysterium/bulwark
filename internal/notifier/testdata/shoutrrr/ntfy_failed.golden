@@ -1,4 +1,5 @@
 POST /
+TARGET https://ntfy.example.com/
 Content-Type: application/json
 
 {

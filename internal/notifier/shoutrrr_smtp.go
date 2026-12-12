@@ -99,6 +99,9 @@ func parseSMTPURL(u *url.URL) (*ShoutrrrChannel, error) {
 	default:
 		return nil, errors.New("parameter \"encryption\" must be Auto, None, ExplicitTLS or ImplicitTLS")
 	}
+	if authMode != "none" && enc == "none" && !isLocalName(host) {
+		return nil, errors.New("credentials need TLS: encryption=None is only allowed for localhost")
+	}
 	subj := strings.NewReplacer("\r", " ", "\n", " ").Replace(q.Get("subject"))
 
 	ch := &ShoutrrrChannel{limits: shoutrrrLimits{Title: 200, Body: 20000}}
@@ -113,7 +116,7 @@ func parseSMTPURL(u *url.URL) (*ShoutrrrChannel, error) {
 		if c.now != nil {
 			now = c.now()
 		}
-		msg := buildPlainMessage(fa.String(), to, oneLine(title), m.Body, now)
+		msg := buildPlainMessage(fa.String(), to, oneLine(title), m.Body, now, m.Urgent)
 		var auth smtp.Auth
 		switch authMode {
 		case "plain":
@@ -121,7 +124,7 @@ func parseSMTPURL(u *url.URL) (*ShoutrrrChannel, error) {
 		case "login":
 			auth = &loginAuth{user, pass, host}
 		case "crammd5":
-			auth = smtp.CRAMMD5Auth(user, pass)
+			auth = &tlsOnlyAuth{smtp.CRAMMD5Auth(user, pass)}
 		}
 		var err error
 		if c.mailSend != nil {
@@ -139,12 +142,15 @@ func parseSMTPURL(u *url.URL) (*ShoutrrrChannel, error) {
 
 func (t *shoutrrrTemplates) hasTitle() bool { return t != nil && t.title != nil }
 
-func buildPlainMessage(from string, to []string, subject, body string, now time.Time) []byte {
+func buildPlainMessage(from string, to []string, subject, body string, now time.Time, urgent bool) []byte {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "From: %s\r\n", from)
 	fmt.Fprintf(&b, "To: %s\r\n", strings.Join(to, ", "))
 	fmt.Fprintf(&b, "Date: %s\r\n", now.Format(time.RFC1123Z))
 	fmt.Fprintf(&b, "Subject: %s\r\n", encodeHeader(subject))
+	if urgent {
+		b.WriteString("Importance: high\r\nX-Priority: 1\r\n")
+	}
 	b.WriteString("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n")
 	b.WriteString(strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\n", "\r\n"))
 	b.WriteString("\r\n")
@@ -207,10 +213,24 @@ func smtpDeliver(ctx context.Context, addr, host, enc string, auth smtp.Auth, fr
 type loginAuth struct{ user, pass, host string }
 
 func (a *loginAuth) Start(si *smtp.ServerInfo) (string, []byte, error) {
-	if !si.TLS && si.Name != "localhost" && si.Name != "127.0.0.1" && si.Name != "::1" {
+	if !si.TLS && !isLocalName(si.Name) {
 		return "", nil, errors.New("refusing LOGIN auth on an unencrypted connection")
 	}
 	return "LOGIN", nil, nil
+}
+
+func isLocalName(n string) bool { return n == "localhost" || n == "127.0.0.1" || n == "::1" }
+
+// tlsOnlyAuth refuses to start the wrapped mechanism on a clear channel
+// (CRAM-MD5 does not send the password but the exchange is still offline-
+// attackable and the message follows in the clear).
+type tlsOnlyAuth struct{ smtp.Auth }
+
+func (a *tlsOnlyAuth) Start(si *smtp.ServerInfo) (string, []byte, error) {
+	if !si.TLS && !isLocalName(si.Name) {
+		return "", nil, errors.New("refusing CRAM-MD5 auth on an unencrypted connection")
+	}
+	return a.Auth.Start(si)
 }
 
 func (a *loginAuth) Next(from []byte, more bool) ([]byte, error) {

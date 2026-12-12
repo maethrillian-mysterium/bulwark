@@ -6,8 +6,9 @@ package notifier
 // cited above each parser below).
 //
 // Strictness: an unknown scheme is an error naming only the scheme; an unknown
-// or unsupported query parameter is an error naming only the parameter. No
-// error ever contains the URL, userinfo or a token.
+// query parameter is named only when it is a known-unsupported shoutrrr key or
+// a near-miss of a supported one (anything else could be secret text, e.g. a
+// bare "?secret"). No error ever contains the URL, userinfo or a token.
 
 import (
 	"context"
@@ -35,8 +36,12 @@ type shoutrrrOut struct {
 	Urgent bool
 }
 
-// shoutrrrLimits are the per-service length caps (in runes).
-type shoutrrrLimits struct{ Title, Body int }
+// shoutrrrLimits are the per-service length caps (runes, or UTF-16 units when UTF16 is set).
+type shoutrrrLimits struct {
+	Title, Body int
+	// UTF16 makes the caps count UTF-16 code units (Telegram) instead of runes.
+	UTF16 bool
+}
 
 // shoutrrrSender delivers one rendered message. Implementations build HTTP
 // requests via the channel's do helper so every error is scrubbed.
@@ -55,6 +60,9 @@ type ShoutrrrChannel struct {
 	// override, when non-empty, replaces scheme+host of every outgoing
 	// request (tests point it at httptest; never set in production).
 	override string
+	// reqHook, when set, sees every request before the override is applied
+	// (test hook: lets golden tests record the production host).
+	reqHook func(*http.Request)
 	// mailSend/now are SMTP test hooks (nil in production).
 	mailSend func(from string, to []string, msg []byte) error
 	now      func() time.Time
@@ -125,6 +133,9 @@ func (c *ShoutrrrChannel) fail(format string, a ...any) error {
 // transport error is reduced to its cause: *url.Error embeds the full request
 // URL, which for Telegram contains the bot token.
 func (c *ShoutrrrChannel) do(req *http.Request) (int, string, error) {
+	if c.reqHook != nil {
+		c.reqHook(req)
+	}
 	if c.override != "" {
 		ov, err := url.Parse(c.override)
 		if err == nil {
@@ -141,7 +152,10 @@ func (c *ShoutrrrChannel) do(req *http.Request) (int, string, error) {
 		return 0, "", c.fail("request failed: %v", err)
 	}
 	defer resp.Body.Close()
-	snippet := readSnippet(io.LimitReader(resp.Body, 512), 256)
+	// Scrub the whole read buffer first, then cut: a secret straddling the cut
+	// would otherwise survive as an unrecognisable partial.
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	snippet := truncRunes(c.scrub(strings.TrimSpace(string(raw))), 256)
 	return resp.StatusCode, snippet, nil
 }
 
@@ -177,12 +191,9 @@ func parseShoutrrr(index int, raw string, min types.RiskLevel, tmpl *shoutrrrTem
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		// net/url errors echo the input; report only the cause.
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
-		return nil, fmt.Errorf("%s: malformed URL: %v", scheme, err)
+		// net/url errors embed fragments of the input (a password containing
+		// "/" ends up in the "invalid port" text), so no part of err is used.
+		return nil, fmt.Errorf("%s: malformed URL (percent-encode special characters in the userinfo)", scheme)
 	}
 	var (
 		ch   *ShoutrrrChannel
@@ -216,7 +227,7 @@ func parseShoutrrr(index int, raw string, min types.RiskLevel, tmpl *shoutrrrTem
 	ch.min = min
 	ch.tmpl = tmpl
 	if ch.client == nil {
-		ch.client = &http.Client{Timeout: 15 * time.Second}
+		ch.client = &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect}
 	}
 	return ch, nil
 }
@@ -262,30 +273,115 @@ func ValidateShoutrrr(c *config.Config) error {
 
 // ---- shared helpers -------------------------------------------------------
 
+// noRedirect stops the client following redirects: a redirect target would
+// receive the request body and custom headers (tokens).
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 // truncRunes cuts s to at most n runes on a rune boundary.
-func truncRunes(s string, n int) string {
-	if n <= 0 || utf8.RuneCountInString(s) <= n {
-		return s
+func truncRunes(s string, n int) string { return truncUnits(s, n, false) }
+
+func runeWidth(r rune, utf16w bool) int {
+	if utf16w && r >= 0x10000 {
+		return 2
 	}
-	r := []rune(s)
-	if n > 1 {
-		return string(r[:n-1]) + "…"
-	}
-	return string(r[:n])
+	return 1
 }
 
-// paramSet validates query parameters: every key must be in allowed.
+// sizeOf measures s in runes, or UTF-16 code units when utf16w is set.
+func sizeOf(s string, utf16w bool) int {
+	if !utf16w {
+		return utf8.RuneCountInString(s)
+	}
+	n := 0
+	for _, r := range s {
+		n += runeWidth(r, true)
+	}
+	return n
+}
+
+// truncUnits cuts s to at most n units (see sizeOf), ending in "…" when cut.
+func truncUnits(s string, n int, utf16w bool) string {
+	if n <= 0 || sizeOf(s, utf16w) <= n {
+		return s
+	}
+	budget := n
+	if n > 1 {
+		budget = n - 1
+	}
+	w := 0
+	var b strings.Builder
+	for _, r := range s {
+		rw := runeWidth(r, utf16w)
+		if w+rw > budget {
+			break
+		}
+		w += rw
+		b.WriteRune(r)
+	}
+	if n > 1 {
+		b.WriteString("…")
+	}
+	return b.String()
+}
+
+var paramNameRe = regexp.MustCompile(`^[a-z_]{1,32}$`)
+
+// unsupportedParams are documented shoutrrr keys this implementation rejects
+// on purpose; they are safe to name.
+var unsupportedParams = map[string]bool{
+	"title": true, "apiurl": true, "skiptlsverify": true, "usehtml": true,
+	"useheader": true, "retry": true, "expire": true, "timestamp": true,
+	"encryptionkey": true, "clienthost": true, "timeout": true, "json": true,
+	"splitlines": true, "mentions": true, "thread_name": true,
+}
+
+// checkParams validates query parameters: every key must be in allowed. The
+// offending key is echoed only when it is a known-unsupported shoutrrr key or
+// within edit distance 2 of an allowed one; otherwise it could be secret text
+// (a "&" inside a token, a bare "?secret"), so the error stays generic.
 func checkParams(q url.Values, allowed ...string) error {
 	ok := map[string]bool{}
 	for _, a := range allowed {
 		ok[a] = true
 	}
 	for k := range q {
-		if !ok[strings.ToLower(k)] {
-			return fmt.Errorf("unknown or unsupported parameter %q", k)
+		lk := strings.ToLower(k)
+		if ok[lk] {
+			continue
 		}
+		if paramNameRe.MatchString(lk) {
+			if unsupportedParams[lk] {
+				return fmt.Errorf("parameter %q is not supported", lk)
+			}
+			for _, a := range allowed {
+				if editDistance(lk, a) <= 2 {
+					return fmt.Errorf("unknown parameter %q (did you mean %q?)", lk, a)
+				}
+			}
+		}
+		return errors.New("an unknown parameter is present")
 	}
 	return nil
+}
+
+func editDistance(a, b string) int {
+	prev := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		cur := make([]int, len(b)+1)
+		cur[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev = cur
+	}
+	return prev[len(b)]
 }
 
 // lowerQuery returns q with lower-cased keys (shoutrrr params are case

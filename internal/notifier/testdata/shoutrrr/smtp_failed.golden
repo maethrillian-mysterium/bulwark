@@ -3,6 +3,8 @@ From: "Bulwark" <bulwark@example.com>
 To: ops@example.com, dev@example.com
 Date: Fri, 02 Jan 2026 03:04:05 +0000
 Subject: Update FAILED: web
+Importance: high
+X-Priority: 1
 MIME-Version: 1.0
 Content-Type: text/plain; charset=utf-8
 Content-Transfer-Encoding: 8bit

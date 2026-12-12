@@ -1,4 +1,5 @@
 POST /in
+TARGET http://hooks.example.com/in
 Content-Type: application/json
 
 {

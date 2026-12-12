@@ -23,7 +23,7 @@ func TestShoutrrrTemplateRendersEveryEventType(t *testing.T) {
 		if note != nil {
 			t.Errorf("%s: %v", e.Action, note)
 		}
-		if !strings.HasPrefix(title, "["+strings.ToUpper(e.Action.String())+"/") || !strings.Contains(body, "registry.example.com/app/web:1.2 1.2.3->1.2.4") {
+		if !strings.Contains(title, "["+strings.ToUpper(e.Action.String())+"/") || e.IsFailure() != strings.HasPrefix(title, strings.SplitN(titleFor(e), ": ", 2)[0]) || !strings.Contains(body, "registry.example.com/app/web:1.2 1.2.3->1.2.4") {
 			t.Errorf("%s: title=%q body=%q", e.Action, title, body)
 		}
 		if e.IsFailure() != strings.HasSuffix(title, "!!") {
@@ -157,9 +157,9 @@ func TestShoutrrrFailureRationaleAlwaysPresent(t *testing.T) {
 func TestShoutrrrServiceLimits(t *testing.T) {
 	long := strings.Repeat("日", 6000)
 	for url, lim := range map[string]shoutrrrLimits{
-		"discord://" + tokDiscord + "@" + idDiscord:                   {256, 2000},
-		"telegram://" + tokTG + "@telegram?chats=1":                   {256, 3800},
-		"pushover://shoutrrr:" + tokPushApp + "@" + keyPushUser + "/": {250, 1024},
+		"discord://" + tokDiscord + "@" + idDiscord:                   {256, 2000, false},
+		"telegram://" + tokTG + "@telegram?chats=1":                   {256, 3800, true},
+		"pushover://shoutrrr:" + tokPushApp + "@" + keyPushUser + "/": {250, 1024, false},
 	} {
 		ch := mustChannel(t, url)
 		if ch.limits != lim {
@@ -167,7 +167,7 @@ func TestShoutrrrServiceLimits(t *testing.T) {
 		}
 		tm, _ := newShoutrrrTemplates(long, long)
 		title, body, _ := tm.render(testEvent(types.ActionAutoUpdated, types.RiskSafe), ch.limits)
-		if utf8.RuneCountInString(title) > lim.Title || utf8.RuneCountInString(body) > lim.Body || !utf8.ValidString(title+body) {
+		if sizeOf(title, lim.UTF16) > lim.Title || sizeOf(body, lim.UTF16) > lim.Body || !utf8.ValidString(title+body) {
 			t.Errorf("%s: caps exceeded", ch.Name())
 		}
 	}

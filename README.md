@@ -492,8 +492,11 @@ security:
 `notifications.shoutrrr` accepts [shoutrrr](https://shoutrrr.nickfedor.com/)-format
 URLs, implemented natively (no shoutrrr dependency). Only the services below
 exist; any other scheme is a **startup error** naming the scheme, as is an
-unknown URL parameter (naming the parameter) or a template that does not parse.
-Errors never echo the URL, so tokens stay out of logs.
+unknown URL parameter or a template that does not parse. A parameter is named
+in the error only when it is a known-unsupported shoutrrr key or a near-miss of
+a supported one; otherwise the error says "an unknown parameter" because the
+text could be part of a secret. Errors never echo the URL, so tokens stay out
+of logs. A password containing `/`, `?` or `#` must be percent-encoded.
 
 ```yaml
 notifications:
@@ -509,7 +512,7 @@ notifications:
 
 | Scheme | URL form | Parameters |
 |---|---|---|
-| `ntfy` | `ntfy://[user:pass@]host[:port]/topic` | `priority` (1-5 or min..max), `tags`, `scheme`, `disabletls`, `token`, `click`, `icon`, `markdown` |
+| `ntfy` | `ntfy://[user:pass@][host[:port]]/topic` (empty host = `ntfy.sh`) | `priority` (1-5 or min..max), `tags`, `scheme`, `disabletls`, `token`, `click`, `icon`, `markdown` |
 | `discord` | `discord://TOKEN@WEBHOOK_ID` | `thread_id`, `username`, `avatar`, `color` |
 | `slack` | `slack://hook:T..-B..-SECRET@webhook` or `slack://xoxb:TOKEN@CHANNEL` | `botname`/`username`, `icon`, `thread_ts` (bot form) |
 | `smtp` | `smtp://[user:pass@]host[:port]/?from=..&to=a,b` | `from`/`fromaddress`, `to`/`toaddresses`, `fromname`, `auth` (None, Plain, Login, CRAMMD5), `encryption` (Auto, None, ExplicitTLS, ImplicitTLS), `subject` |
@@ -519,14 +522,20 @@ notifications:
 | `generic` | `generic://host/path`, `generic+https://...`, `generic+http://...` | `method`, `contenttype`, `template=json`, `titlekey`, `messagekey`, `disabletls` (generic:// only), `@Header=value`, `$extra=value` (JSON only) |
 
 Everything uses HTTPS unless the service has an explicit opt-out (`disabletls`,
-`scheme=http`, `generic+http`). Titles come from templates, so shoutrrr's
+`scheme=http`, `generic+http`). SMTP credentials are only sent over TLS
+(`encryption=None` with `auth` is accepted for localhost only; Plain, Login and
+CRAMMD5 all refuse a clear channel). Redirects are never followed. Titles come from templates, so shoutrrr's
 `title` parameter is not accepted; `skiptlsverify` is not supported.
 
 **Failures always alarm.** Rolled-back, failed and trust-gate-blocked events
 bypass `min_level` and are sent at the service's highest urgency whatever the
 URL says (ntfy priority 5, Gotify 10, Pushover 1, Telegram never silent,
-Discord red). The failure reason is always in the body: if your body template
-leaves it out it is appended. A template that errors at run time or renders
+Discord red, SMTP `Importance: high`). The failure reason is always in the
+body: if your body template leaves it out it is appended, and it survives
+truncation (the rest of the body is cut instead). A failure title always starts
+with the built-in marker (`ROLLBACK`, `Update FAILED`, `Update held, not
+applied`, plus `[SECURITY]`/`[test]`); it is prefixed when your title template
+omits it. A template that errors at run time or renders
 empty falls back to the built-in text for that event and logs a warning; a
 failure alert is never dropped.
 
@@ -535,8 +544,10 @@ From To Kind Confidence Rationale ReleaseURL Changelog NotesSource Timestamp
 Security Synthetic Failure MonitorOnly LocalDigest RegistryDigest DefaultTitle
 DefaultBody`. Functions: `upper lower trim trimPrefix trimSuffix contains
 hasPrefix hasSuffix replace truncate default quote` plus the Go built-ins
-(`printf`, `if`, `eq`...). No environment or file access. Output is capped per
-service (Discord 2000, Telegram 4096, Pushover 1024 characters).
+(`printf`, `if`, `eq`...). `range` is rejected (there are no list fields) and
+each execution has a 1 second budget; on timeout the built-in text is sent. No
+environment or file access. Output is capped per service (Discord 2000,
+Telegram 4096 UTF-16 units, Pushover 1024 characters).
 
 Preview templates without sending anything:
 `bulwark notify-test --config bulwark.yaml --render` renders a synthetic event

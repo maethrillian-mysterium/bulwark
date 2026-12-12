@@ -1,4 +1,5 @@
-PUT <secret>
+PUT /in/<secret>
+TARGET https://hooks.example.com/in/<secret>
 Content-Type: text/plain; charset=utf-8
 X-Token: <secret>
 

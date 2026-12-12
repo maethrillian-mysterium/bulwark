@@ -12,13 +12,14 @@ import (
 
 var ntfyTopicRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-// parseNtfy: ntfy://[user:pass@]host[:port]/topic[?priority=&tags=&scheme=&disabletls=&token=&click=&icon=&markdown=]
+// parseNtfy: ntfy://[user:pass@][host[:port]]/topic (empty host = ntfy.sh)[?priority=&tags=&scheme=&disabletls=&token=&click=&icon=&markdown=]
 // Doc: https://shoutrrr.nickfedor.com/v0.26.0/services/push/ntfy/
 // Not supported (error): title (titles come from templates), base paths,
 // skiptlsverify (weakens TLS), delay/attach/actions/email/cache/firebase.
 func parseNtfy(u *url.URL) (*ShoutrrrChannel, error) {
-	if u.Host == "" {
-		return nil, fmt.Errorf("a host is required")
+	host := u.Host
+	if host == "" {
+		host = "ntfy.sh" // documented default for ntfy:///TOPIC
 	}
 	q := lowerQuery(u.Query())
 	if err := checkParams(q, "priority", "tags", "scheme", "disabletls", "token", "click", "icon", "markdown"); err != nil {
@@ -75,7 +76,6 @@ func parseNtfy(u *url.URL) (*ShoutrrrChannel, error) {
 		pass, _ = u.User.Password()
 	}
 	click, icon := q.Get("click"), q.Get("icon")
-	host := u.Host
 
 	ch := &ShoutrrrChannel{limits: shoutrrrLimits{Title: 250, Body: 3900}}
 	ch.secrets = []string{token, user, pass}

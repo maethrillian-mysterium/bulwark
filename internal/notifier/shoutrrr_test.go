@@ -45,6 +45,14 @@ type recorded struct {
 	Method, URI, Header, Body string
 }
 
+// redactAuth keeps the scheme of an Authorization value and hides the secret.
+func redactAuth(v string) string {
+	if scheme, _, ok := strings.Cut(v, " "); ok {
+		return scheme + " <secret>"
+	}
+	return "<secret>"
+}
+
 type recServer struct {
 	*httptest.Server
 	mu   sync.Mutex
@@ -62,9 +70,9 @@ func newRecServer(t *testing.T) *recServer {
 		for k, v := range r.Header {
 			switch k {
 			case "Authorization":
-				hs = append(hs, "Authorization: <redacted>")
+				hs = append(hs, "Authorization: "+redactAuth(strings.Join(v, ",")))
 			case "X-Gotify-Key":
-				hs = append(hs, "X-Gotify-Key: <redacted>")
+				hs = append(hs, "X-Gotify-Key: <secret>")
 			case "User-Agent", "Accept-Encoding", "Content-Length":
 			default:
 				hs = append(hs, k+": "+strings.Join(v, ","))
@@ -116,6 +124,11 @@ func testEvent(a types.UpdateAction, r types.RiskLevel) Event {
 
 func normalise(ch *ShoutrrrChannel, s string) string {
 	for _, sec := range ch.secrets {
+		// Generic secrets include the whole path; redact only the secret
+		// segment so the golden still shows the path shape.
+		if ch.service == "generic" && strings.Contains(sec, "/") {
+			continue
+		}
 		if len(sec) >= 6 {
 			s = strings.ReplaceAll(s, sec, "<secret>")
 		}
@@ -174,11 +187,14 @@ func TestShoutrrrGolden(t *testing.T) {
 				rs := newRecServer(t)
 				ch := mustChannel(t, c.url)
 				ch.override = rs.URL
+				// Production target, captured before the httptest override.
+				prod := ""
+				ch.reqHook = func(r *http.Request) { prod = r.URL.Scheme + "://" + r.URL.Host + r.URL.EscapedPath() }
 				if err := ch.Notify(context.Background(), []Event{ev}); err != nil {
 					t.Fatalf("notify: %v", err)
 				}
 				r := rs.last(t)
-				got := fmt.Sprintf("%s %s\n%s\n\n%s\n", r.Method, r.URI, r.Header, prettyBody(r.Body))
+				got := fmt.Sprintf("%s %s\nTARGET %s\n%s\n\n%s\n", r.Method, r.URI, prod, r.Header, prettyBody(r.Body))
 				goldenCheck(t, c.name+"_"+evName, normalise(ch, got))
 			})
 		}
@@ -211,7 +227,9 @@ func TestShoutrrrParse(t *testing.T) {
 		"slack://xoxb:1-2-abc@general",
 		"smtp://mail.example.com/?from=a@example.com&to=b@example.com",
 		"smtp://u:p@example.com:465/?from=a@example.com&to=b@example.com&auth=Login",
-		"smtp://u:p@example.com:25/?from=a@example.com&to=b@example.com&auth=CRAMMD5&encryption=None",
+		"smtp://u:p@localhost:25/?from=a@example.com&to=b@example.com&auth=CRAMMD5&encryption=None",
+		"smtp://u:p@example.com:25/?from=a@example.com&to=b@example.com&auth=CRAMMD5",
+		"ntfy:///topic1",
 		"gotify://gotify.example.com/tok",
 		"gotify://gotify.example.com:8080/sub/tok?disabletls=yes&priority=10",
 		"pushover://shoutrrr:apptok@userkey/",
@@ -229,21 +247,22 @@ func TestShoutrrrParse(t *testing.T) {
 		{"no-scheme", "not a shoutrrr URL"},
 		{"Bad_Scheme!://x", "invalid scheme"},
 		{"matrix://user:pw@host/room", `unsupported shoutrrr scheme "matrix"`},
-		{"ntfy://ntfy.example.com/t1?bogus=1", `parameter "bogus"`},
+		{"ntfy://ntfy.example.com/t1?bogus=1", "an unknown parameter"},
 		{"ntfy://ntfy.example.com/t1?title=x", `parameter "title"`},
 		{"ntfy://ntfy.example.com/a/b", "topic"},
-		{"ntfy:///topic", "host"},
+		{"smtp://u:p@example.com:25/?from=a@example.com&to=b@example.com&auth=CRAMMD5&encryption=None", "TLS"},
+		{"discord://tok@abc", "discord://TOKEN@WEBHOOK_ID"},
 		{"ntfy://h/topic1?priority=9", "priority"},
 		{"ntfy://h/topic1?scheme=ftp", "scheme"},
 		{"ntfy://h/topic1?disabletls=maybe", "disabletls"},
-		{"discord://tok@123?nope=1", `parameter "nope"`},
+		{"discord://tok@123?nope=1", "an unknown parameter"},
 		{"discord://tok@123?thread_id=abc", "thread_id"},
 		{"discord://tok@123?color=zz", "color"},
 		{"discord://@", "discord://TOKEN@WEBHOOK_ID"},
 		{"slack://hook:bad@webhook", "hook token"},
 		{"slack://hook:T1-B2-s@elsewhere", "webhook"},
 		{"slack://hook:T1-B2-s@webhook?thread_ts=1", "thread_ts"},
-		{"slack://xoxb:1-2@c?zzz=1", `parameter "zzz"`},
+		{"slack://xoxb:1-2@c?zzz=1", "an unknown parameter"},
 		{"slack://plain@c", "expected slack"},
 		{"slack://T1/B2/tok", "expected slack"},
 		{"smtp://h/?to=b@example.com", "from"},
@@ -271,7 +290,7 @@ func TestShoutrrrParse(t *testing.T) {
 		{"generic://h/p?$a=b", "template=json"},
 		{"generic+https://h/p?disabletls=yes", "generic+"},
 		{"generic://h/p?@Bad Name=x", "@header"},
-		{"generic://h/p?other=1", `parameter "other"`},
+		{"generic://h/p?other=1", "an unknown parameter"},
 		{"generic://", "host"},
 	}
 	for _, c := range bad {
@@ -311,7 +330,7 @@ func TestShoutrrrNoSecretLeaks(t *testing.T) {
 	const leak = "LEAKTOKEN" + "Zq81xv"
 	urls := map[string]string{
 		"ntfy":       "ntfy://u:" + leak + "pw@example.com/" + "topic" + leak + "?token=" + leak,
-		"discord":    "discord://" + leak + "@" + leak + "id",
+		"discord":    "discord://" + leak + "@123456789",
 		"slack_hook": "slack://hook:T1-B2-" + leak + "@webhook",
 		"slack_bot":  "slack://xoxb:" + leak + "@C1",
 		"gotify":     "gotify://gotify.example.com/" + leak,
@@ -399,7 +418,7 @@ func TestShoutrrrFailureUrgencyForced(t *testing.T) {
 		}},
 		{"gotify", "gotify://h.example.com/" + tokGotify + "?priority=0", func(t *testing.T, r recorded, f bool) {
 			p := jsonField(t, r.Body, "priority").(float64)
-			if f && p < 8 || !f && p != 0 {
+			if f && p != 10 || !f && p != 0 {
 				t.Errorf("gotify priority = %v (failure=%v)", p, f)
 			}
 		}},

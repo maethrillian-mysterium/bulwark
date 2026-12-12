@@ -1,5 +1,6 @@
 POST /
-Authorization: <redacted>
+TARGET http://example.com:8080/
+Authorization: Bearer <secret>
 Content-Type: application/json
 
 {

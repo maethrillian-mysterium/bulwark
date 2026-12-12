@@ -13,6 +13,8 @@ import (
 
 var discordIDRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,200}$`)
 
+var discordWebhookIDRe = regexp.MustCompile(`^[0-9]{1,30}$`)
+
 // parseDiscord: discord://TOKEN@WEBHOOK_ID[?thread_id=&username=&avatar=&color=]
 // Doc: https://shoutrrr.nickfedor.com/v0.26.0/services/chat/discord/
 // Not supported (error): json, splitlines, mentions, thread_name, title,
@@ -23,7 +25,7 @@ func parseDiscord(u *url.URL) (*ShoutrrrChannel, error) {
 		token = u.User.Username()
 	}
 	id := u.Host
-	if !discordIDRe.MatchString(token) || !discordIDRe.MatchString(id) {
+	if !discordIDRe.MatchString(token) || !discordWebhookIDRe.MatchString(id) {
 		return nil, fmt.Errorf("expected discord://TOKEN@WEBHOOK_ID")
 	}
 	q := lowerQuery(u.Query())

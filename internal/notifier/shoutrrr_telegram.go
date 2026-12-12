@@ -57,7 +57,7 @@ func parseTelegram(u *url.URL) (*ShoutrrrChannel, error) {
 	if err != nil {
 		return nil, err
 	}
-	ch := &ShoutrrrChannel{limits: shoutrrrLimits{Title: 256, Body: 3800}}
+	ch := &ShoutrrrChannel{limits: shoutrrrLimits{Title: 256, Body: 3800, UTF16: true}}
 	ch.secrets = []string{token, sec, id, "bot" + token}
 	ch.send = func(ctx context.Context, c *ShoutrrrChannel, m shoutrrrOut) error {
 		text := m.Title + "\n\n" + m.Body

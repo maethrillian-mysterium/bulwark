@@ -2,10 +2,12 @@ package notifier
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"text/template"
+	"text/template/parse"
 	"time"
 
 	"github.com/ranklancer/bulwark/pkg/types"
@@ -39,6 +41,9 @@ type ShoutrrrView struct {
 	LocalDigest    string
 	RegistryDigest string
 }
+
+// templateBudget bounds one template execution. A var so tests can shrink it.
+var templateBudget = time.Second
 
 const (
 	maxViewText     = 4000
@@ -106,6 +111,10 @@ func newShoutrrrTemplates(title, body string) (*shoutrrrTemplates, error) {
 			errs = append(errs, fmt.Errorf("%s template: %w", name, err))
 			return nil
 		}
+		if err := rejectRange(tm); err != nil {
+			errs = append(errs, fmt.Errorf("%s template: %w", name, err))
+			return nil
+		}
 		return tm
 	}
 	t.title = parse("title", title)
@@ -143,12 +152,66 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 
-func execTemplate(tm *template.Template, v ShoutrrrView) (string, error) {
-	var b cappedBuffer
-	if err := tm.Execute(&b, v); err != nil {
-		return "", err
+// rejectRange refuses {{range}}: the view has no list fields, so the only
+// thing a range can iterate is an integer ({{ range 2000000000 }}), which is
+// a CPU hazard and never useful here.
+func rejectRange(tm *template.Template) error {
+	for _, t := range tm.Templates() {
+		if t.Tree != nil && hasRange(t.Tree.Root) {
+			return errors.New("{{ range }} is not supported in notification templates")
+		}
 	}
-	return b.String(), nil
+	return nil
+}
+
+func hasRange(n parse.Node) bool {
+	switch n := n.(type) {
+	case *parse.ListNode:
+		if n == nil {
+			return false
+		}
+		for _, c := range n.Nodes {
+			if hasRange(c) {
+				return true
+			}
+		}
+	case *parse.RangeNode:
+		return true
+	case *parse.IfNode:
+		return hasRange(n.List) || (n.ElseList != nil && hasRange(n.ElseList))
+	case *parse.WithNode:
+		return hasRange(n.List) || (n.ElseList != nil && hasRange(n.ElseList))
+	}
+	return false
+}
+
+var errTemplateTimeout = errors.New("template exceeded its time budget")
+
+// execTemplate runs tm under templateBudget. The goroutine cannot be killed;
+// on timeout it is abandoned (it owns its buffer) and the caller falls back to
+// the default text.
+func execTemplate(tm *template.Template, v ShoutrrrView) (string, error) {
+	type result struct {
+		out string
+		err error
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), templateBudget)
+	defer cancel()
+	ch := make(chan result, 1)
+	go func() {
+		var b cappedBuffer
+		if err := tm.Execute(&b, v); err != nil {
+			ch <- result{"", err}
+			return
+		}
+		ch <- result{b.String(), nil}
+	}()
+	select {
+	case r := <-ch:
+		return r.out, r.err
+	case <-ctx.Done():
+		return "", errTemplateTimeout
+	}
 }
 
 // render returns the title and body to send for e, capped to limits. The
@@ -184,26 +247,50 @@ func (t *shoutrrrTemplates) render(e Event, lim shoutrrrLimits) (title, body str
 			}
 		}
 	}
-	title = truncRunes(title, lim.Title)
-	body = fitBody(body, e, lim.Body)
+	if e.IsFailure() {
+		title = withFailureMarker(title, e)
+	}
+	title = truncUnits(title, lim.Title, lim.UTF16)
+	body = fitBody(body, e, lim.Body, lim.UTF16)
 	return title, body, errors.Join(errs...)
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
-// fitBody caps body to limit runes. For failure events the Rationale (the
-// already-scrubbed failure reason) is guaranteed to survive: it is appended
-// when the user's text lacks it and the user text is truncated to make room.
-func fitBody(body string, e Event, limit int) string {
-	if !e.IsFailure() || e.Rationale == "" || strings.Contains(body, e.Rationale) {
-		return truncRunes(body, limit)
+// withFailureMarker makes sure a failure title starts with the built-in
+// urgency marker (ROLLBACK, Update FAILED, ...) even when a user title
+// template omits it: on services with no priority field the title is the only
+// signal.
+func withFailureMarker(title string, e Event) string {
+	marker, _, _ := strings.Cut(titleFor(e), ": ")
+	if strings.HasPrefix(title, marker) {
+		return title
 	}
-	rat := truncRunes(e.Rationale, limit)
-	room := limit - len([]rune(rat)) - 2
+	return marker + ": " + title
+}
+
+// fitBody caps body to limit units. For failure events the Rationale (the
+// failure reason) is guaranteed to survive truncation: when the body does not
+// fit, the rest is cut to make room and the Rationale is placed last.
+func fitBody(body string, e Event, limit int, utf16w bool) string {
+	if limit <= 0 || !e.IsFailure() || e.Rationale == "" {
+		return truncUnits(body, limit, utf16w)
+	}
+	rest := body
+	if strings.Contains(body, e.Rationale) {
+		if sizeOf(body, utf16w) <= limit {
+			return body
+		}
+		rest = strings.Replace(body, e.Rationale, "", 1)
+	} else if full := body + "\n\n" + e.Rationale; sizeOf(full, utf16w) <= limit {
+		return full
+	}
+	rat := truncUnits(e.Rationale, limit, utf16w)
+	room := limit - sizeOf(rat, utf16w) - 2
 	if room <= 0 {
 		return rat
 	}
-	return truncRunes(body, room) + "\n\n" + rat
+	return truncUnits(strings.TrimSpace(rest), room, utf16w) + "\n\n" + rat
 }
 
 // SampleEvents returns one synthetic event per update action (including the

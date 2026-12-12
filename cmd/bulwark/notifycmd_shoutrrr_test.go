@@ -28,12 +28,15 @@ func TestNotifyTestRenderExercisesTemplate(t *testing.T) {
 	}
 	s := out.String()
 	for _, a := range []string{"auto-updated", "needs-review", "blocked", "rolled-back", "failed", "skipped", "stack-skipped"} {
-		if !strings.Contains(s, "title: T["+a+"] web") {
+		if !strings.Contains(s, "T["+a+"] web") {
 			t.Errorf("render output lacks action %s:\n%s", a, s)
 		}
 	}
 	if !strings.Contains(s, "body:\nB 1.2.3->1.2.4") || !strings.Contains(s, "shoutrrr[0]:generic") {
 		t.Errorf("body/channel missing:\n%s", s)
+	}
+	if !strings.Contains(s, "title: [test] ROLLBACK: T[rolled-back] web") {
+		t.Errorf("failure title lacks the urgency marker:\n%s", s)
 	}
 	// Failure bodies always carry the rationale even if the template omits it.
 	if !strings.Contains(s, "health check failed; rolled back") {
@@ -112,7 +115,7 @@ func TestNotifyTestSendsThroughShoutrrrWithTemplate(t *testing.T) {
 func TestShoutrrrConfigErrorsAreStartupErrors(t *testing.T) {
 	cases := map[string]struct{ urls, tmpl, want string }{
 		"unknown scheme": {`matrix://u:pw@example.com/room`, "", `"matrix"`},
-		"unknown param":  {`ntfy://h.example.com/topic1?bogus=1`, "", `"bogus"`},
+		"unknown param":  {`ntfy://h.example.com/topic1?bogus=1`, "", "an unknown parameter"},
 		"bad template":   {`ntfy://h.example.com/topic1`, "{{ .Container", "title template"},
 	}
 	for name, c := range cases {

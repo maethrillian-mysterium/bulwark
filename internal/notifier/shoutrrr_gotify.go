@@ -59,10 +59,8 @@ func parseGotify(u *url.URL) (*ShoutrrrChannel, error) {
 			}
 		}
 		if m.Urgent {
-			// Failures: never below 8 whatever the URL says.
-			if p < 8 {
-				p = 10
-			}
+			// Failures: always the maximum (10) whatever the URL says.
+			p = 10
 		}
 		body, err := json.Marshal(map[string]any{"title": m.Title, "message": m.Body, "priority": p})
 		if err != nil {
