@@ -529,3 +529,32 @@ func TestDeadmanURLSupportsEnvAndFile(t *testing.T) {
 		t.Fatalf("_FILE not honoured: %q", c.Notifications.Deadman.URL)
 	}
 }
+
+func TestInsecureRegistryConfig(t *testing.T) {
+	bad := []string{
+		"registries:\n  plain_http: ['*']\n",
+		"registries:\n  plain_http: ['*.example.com']\n",
+		"registries:\n  plain_http: ['http://registry.example.com']\n",
+		"registries:\n  insecure_tls: ['registry.example.com/v2']\n",
+		"registries:\n  insecure_tls: ['']\n",
+		"registries:\n  plain_http: ['registry.example.com']\n  insecure_tls: ['registry.example.com']\n",
+		"registries:\n  plain_http: ['docker.io']\n",
+		"registries:\n  insecure_tls: ['registry-1.docker.io']\n",
+	}
+	for _, y := range bad {
+		if _, err := Load(writeTemp(t, y)); err == nil {
+			t.Errorf("Load(%q) must fail", y)
+		}
+	}
+	c, err := Load(writeTemp(t, "registries:\n  plain_http: ['registry.example.com:5000']\n  insecure_tls: ['192.0.2.7']\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Registries.PlainHTTP) != 1 || len(c.Registries.InsecureTLS) != 1 {
+		t.Fatalf("not parsed: %+v", c.Registries)
+	}
+	d := Defaults()
+	if len(d.Registries.PlainHTTP) != 0 || len(d.Registries.InsecureTLS) != 0 {
+		t.Fatal("insecure registry lists must default to empty")
+	}
+}

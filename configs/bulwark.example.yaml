@@ -199,6 +199,15 @@ registries:
   # Per-host static credentials. Either username + password (Basic
   # auth, htpasswd-style registries) OR identity_token (OAuth2
   # refresh token, GHCR / Docker Hub PATs).
+  # INSECURE registry access: OFF by default. Name each registry explicitly
+  # (bare host[:port]; no wildcards, scheme, path or userinfo; Docker Hub is
+  # refused; a host may appear in only one list). Matching is exact: host is
+  # case-insensitive, the port is significant, subdomains are not covered.
+  # Every listed host is logged at WARN on startup. Bulwark's own registry
+  # checks honour these; the Docker daemon needs its own insecure-registries
+  # setting to pull from them.
+  # plain_http: ["registry.lan.example.com:5000"]   # speak http:// to these
+  # insecure_tls: ["192.0.2.10:5443"]               # https, certificate NOT verified
   hosts:
     # registry.example.com:
     #   username: my-user

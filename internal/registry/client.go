@@ -41,6 +41,13 @@ type Client struct {
 	// when Auth is nil or returns ok=false.
 	Auth Authenticator
 
+	// plainHTTP / insecureTLS are the exact host[:port] registries (lower-case)
+	// reached over http:// / without TLS verification. Both are empty unless
+	// SetInsecure is called; see insecure.go.
+	plainHTTP      map[string]bool
+	insecureTLS    map[string]bool
+	insecureClient *http.Client // lazily built by httpFor; guarded by tokensMu
+
 	tokensMu sync.Mutex
 	tokens   map[string]string // key: host|scope
 }
@@ -98,7 +105,7 @@ func (c *Client) Ping(ctx context.Context, registry string) error {
 		return err
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.httpFor(registry).Do(req)
 	if err != nil {
 		return fmt.Errorf("registry: ping %s: %w", endpoint, err)
 	}
@@ -114,6 +121,9 @@ func (c *Client) Ping(ctx context.Context, registry string) error {
 func (c *Client) endpoint(registry, path string) string {
 	if c.BaseURL != "" {
 		return strings.TrimRight(c.BaseURL, "/") + path
+	}
+	if c.isPlainHTTP(registry) {
+		return "http://" + registry + path
 	}
 	return "https://" + registry + path
 }
@@ -138,7 +148,7 @@ func (c *Client) doManifest(ctx context.Context, method, endpoint, registry, rep
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.httpFor(registry).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +182,7 @@ func (c *Client) doManifest(ctx context.Context, method, endpoint, registry, rep
 			return nil, err
 		}
 		req2.Header.Set("Authorization", "Bearer "+tok)
-		return c.HTTPClient.Do(req2)
+		return c.httpFor(registry).Do(req2)
 
 	case "basic":
 		// Private registries protected by htpasswd / mod_auth_basic
@@ -190,7 +200,7 @@ func (c *Client) doManifest(ctx context.Context, method, endpoint, registry, rep
 			return nil, err
 		}
 		req2.SetBasicAuth(creds.Username, creds.Password)
-		return c.HTTPClient.Do(req2)
+		return c.httpFor(registry).Do(req2)
 
 	default:
 		return nil, fmt.Errorf("registry: 401 with unsupported challenge %q", challenge)
@@ -253,7 +263,7 @@ func (c *Client) fetchBearerToken(ctx context.Context, host string, params map[s
 			req.SetBasicAuth(creds.Username, creds.Password)
 		}
 	}
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.httpFor(u.Host).Do(req)
 	if err != nil {
 		return "", fmt.Errorf("registry: token request: %w", err)
 	}

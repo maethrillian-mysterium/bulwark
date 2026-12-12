@@ -148,8 +148,8 @@ func TestRedactedHost(t *testing.T) {
 	for in, want := range map[string]string{
 		"https://hc.example.com/ping/abc":           "hc.example.com",
 		"http://user:pw@192.0.2.10:8080/push/abc?x": "192.0.2.10",
-		"::bad":                                     "unknown",
-		"/relative":                                 "unknown",
+		"::bad":     "unknown",
+		"/relative": "unknown",
 	} {
 		if got := redactedHost(in); got != want {
 			t.Errorf("redactedHost(%q) = %q, want %q", in, got, want)

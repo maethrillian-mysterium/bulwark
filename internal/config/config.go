@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/ranklancer/bulwark/internal/classifier"
+	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -83,6 +84,13 @@ type RegistriesConfig struct {
 	UseDockerConfig  bool                              `yaml:"use_docker_config"`
 	DockerConfigPath string                            `yaml:"docker_config_path"`
 	Hosts            map[string]RegistryHostCredential `yaml:"hosts"`
+	// PlainHTTP lists registries (bare host[:port], named explicitly) that
+	// Bulwark speaks plain HTTP to instead of HTTPS. InsecureTLS lists
+	// registries whose TLS certificate is not verified. Both default to empty
+	// (off); no wildcards; a host may appear in only one list; Docker Hub is
+	// refused. Each listed host is logged at WARN on startup.
+	PlainHTTP   []string `yaml:"plain_http"`
+	InsecureTLS []string `yaml:"insecure_tls"`
 }
 
 // RegistryHostCredential is a single host's static credentials. Either
@@ -109,7 +117,7 @@ type DockerConfig struct {
 	// crash-looping container cannot pass the post-update health verify and an
 	// update is unlikely to be the cause or the cure (Watchtower parity).
 	IncludeRestarting bool `yaml:"include_restarting"`
-	TLS  struct {
+	TLS               struct {
 		Enabled bool   `yaml:"enabled"`
 		Cert    string `yaml:"cert"`
 		Key     string `yaml:"key"`
@@ -584,6 +592,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.validateDeadman(); err != nil {
+		return err
+	}
+	if _, _, err := registry.NormalizeInsecureHosts(c.Registries.PlainHTTP, c.Registries.InsecureTLS); err != nil {
 		return err
 	}
 	return nil
