@@ -176,3 +176,13 @@ func TestShoutrrrDiscordRetryKeepsFirstErrorAndSkips429(t *testing.T) {
 		t.Errorf("429 must not be retried: posts=%d err=%v", posts, err)
 	}
 }
+
+func TestShoutrrrTemplateCallCountCapped(t *testing.T) {
+	ok := "{{ .Container | upper }}" + strings.Repeat("{{ lower .Image }}", maxTemplateCalls-1)
+	if _, err := newShoutrrrTemplates("", ok); err != nil {
+		t.Errorf("%d calls rejected: %v", maxTemplateCalls, err)
+	}
+	if _, err := newShoutrrrTemplates("", ok+"{{ upper .Image }}"); err == nil || !strings.Contains(err.Error(), "too many function calls") {
+		t.Errorf("over the cap: %v", err)
+	}
+}

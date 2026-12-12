@@ -51,6 +51,8 @@ const (
 	maxViewText     = 4000
 	maxTemplateOut  = 64 * 1024
 	maxTemplateText = 8 * 1024
+	// maxTemplateCalls bounds helper calls per template (see rejectUnsupported).
+	maxTemplateCalls = 64
 )
 
 func newShoutrrrView(e Event) ShoutrrrView {
@@ -229,6 +231,22 @@ var formattingFuncs = map[string]bool{
 // built-ins, and any parse node hasNode does not know how to walk.
 func rejectUnsupported(tm *template.Template) error {
 	ts := tm.Templates()
+	// Each helper call can allocate up to a few hundred KB; capping the number
+	// of calls bounds the garbage one execution can produce.
+	calls := 0
+	for _, t := range ts {
+		if t.Tree != nil {
+			hasNode(t.Tree.Root, func(n parse.Node) bool {
+				if id, ok := n.(*parse.IdentifierNode); ok && shoutrrrFuncs[id.Ident] != nil {
+					calls++
+				}
+				return false
+			})
+		}
+	}
+	if calls > maxTemplateCalls {
+		return fmt.Errorf("too many function calls in a notification template (%d, at most %d)", calls, maxTemplateCalls)
+	}
 	for _, t := range ts {
 		// hasNode reports true for a node type it cannot descend into, so a
 		// match-nothing walk returning true means an unknown construct.

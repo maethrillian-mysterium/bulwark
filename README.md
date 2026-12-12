@@ -562,7 +562,7 @@ built-ins (`if`, `with`, `eq`, `and`, `len`...). The formatting built-ins
 (`printf`, `print`, `println`, `html`, `js`, `urlquery`, `call`) are rejected
 at startup because their memory use cannot be bounded; print fields directly
 (`{{ .Container }}`). `range` is rejected (there are no list fields) and
-each execution has a 1 second budget; on timeout the built-in text is sent. No
+at most 64 function calls are allowed per template, and each execution has a 1 second budget; on timeout the built-in text is sent. No
 environment or file access. Output is capped per service (Discord 2000,
 Telegram 4096 UTF-16 units, Pushover 1024 characters).
 

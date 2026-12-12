@@ -114,7 +114,7 @@ func parseDiscord(u *url.URL) (*ShoutrrrChannel, error) {
 			firstCode, firstSnippet := code, snippet
 			code, snippet, err = post("", "", "")
 			if err != nil {
-				return err
+				return c.fail("server returned HTTP %d: %s (plain retry failed: %v)", firstCode, firstSnippet, err)
 			}
 			if code/100 != 2 {
 				return c.fail("server returned HTTP %d: %s (plain retry after HTTP %d: %s)", firstCode, firstSnippet, code, snippet)
