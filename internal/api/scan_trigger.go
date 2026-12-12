@@ -106,8 +106,8 @@ func (f ScanFilter) Images() []string {
 // CSRF are applied by the route. The cycle scans everything; only APPLY is
 // limited to matching containers. When the daemon has no filtered trigger the
 // request is refused (501): it must never fall back to applying everything.
-func (h *StateHandler) postScanFiltered(w http.ResponseWriter, r *http.Request) {
-	filter, err := ParseScanFilter(r.URL.Query()["image"])
+func (h *StateHandler) postScanFiltered(w http.ResponseWriter, images []string) {
+	filter, err := ParseScanFilter(images)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, errEnvelope(err))
 		return

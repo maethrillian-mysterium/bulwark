@@ -288,3 +288,17 @@ func TestReconcile_ProposalIsMarkedProposed(t *testing.T) {
 		t.Fatal("reconcile must mark its record Proposed")
 	}
 }
+
+// A captured pin (capture --apply wrote it into compose; candidate, not a
+// proposal) keeps its rollback data: even a same-tag proposal must not
+// replace it.
+func TestReconcile_SameTagKeepsCapturedCandidateWithBackup(t *testing.T) {
+	existing := store.PinRecord{IndexDigest: "sha256:old", CanaryState: store.CanaryCandidate, ComposePath: "/stacks/web/compose.yaml", BackupPath: "/stacks/web/compose.yaml.bak"}
+	out, rec, _ := reconcileWith(t, existing, upd())
+	if out.Queued || !out.Held {
+		t.Fatalf("captured candidate with rollback data must be held, got %+v", out)
+	}
+	if _, wrote := rec.set["web/nginx"]; wrote {
+		t.Fatal("captured candidate must not be overwritten")
+	}
+}

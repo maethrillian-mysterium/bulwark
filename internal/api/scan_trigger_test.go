@@ -233,7 +233,7 @@ func TestPostScanRejectsUnknownQueryParams(t *testing.T) {
 		TriggerScan:         func(context.Context) error { t.Error("full scan must not run"); return nil },
 		TriggerScanFiltered: func(context.Context, ScanFilter) error { t.Error("filtered scan must not run"); return nil },
 	})
-	for _, q := range []string{"?images=nginx", "?Image=nginx", "?image=nginx&force=1", "?x"} {
+	for _, q := range []string{"?images=nginx", "?Image=nginx", "?image=nginx&force=1", "?x", "?image=nginx;redis", "?image=my%zzreg/app"} {
 		resp, err := http.Post(srv.URL+"/api/v1/scans"+q, "application/json", nil)
 		if err != nil {
 			t.Fatal(err)

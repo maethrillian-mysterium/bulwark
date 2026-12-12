@@ -224,6 +224,12 @@ func overwriteHold(existing store.PinRecord, u Update) string {
 	if existing.CanaryState == store.CanaryActive {
 		return "an active canary exists for this key; promote or roll it back first"
 	}
+	// A captured pin (written into the compose file by capture, not a
+	// reconcile proposal) still carries its rollback data; a proposal must not
+	// replace it and silently drop that data.
+	if !existing.Proposed && existing.CanaryState == store.CanaryCandidate && existing.BackupPath != "" {
+		return "a captured pin with rollback data exists for this key; promote or clear it first"
+	}
 	if u.NewTag && !(existing.Proposed && existing.CanaryState == store.CanaryCandidate) {
 		return "the current pin must be promoted or cleared first: a new tag does not replace it"
 	}

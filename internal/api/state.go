@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -320,14 +321,22 @@ func (h *StateHandler) getScan(w http.ResponseWriter, r *http.Request) {
 func (h *StateHandler) postScan(w http.ResponseWriter, r *http.Request) {
 	// Fail closed: only `image` is a known parameter. A typo (`?images=`,
 	// `?Image=`) must never silently run a full cycle.
-	for k := range r.URL.Query() {
+	// Parse the raw query ourselves: r.URL.Query() silently drops pairs it
+	// cannot parse (a ';' separator, a bad %-escape), which would turn a
+	// malformed ?image= request into a full apply cycle.
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errEnvelope(errors.New("malformed query string")))
+		return
+	}
+	for k := range q {
 		if k != "image" {
 			writeJSON(w, http.StatusBadRequest, errEnvelope(fmt.Errorf("unknown query parameter %q (only \"image\" is supported)", k)))
 			return
 		}
 	}
-	if r.URL.Query().Has("image") {
-		h.postScanFiltered(w, r)
+	if q.Has("image") {
+		h.postScanFiltered(w, q["image"])
 		return
 	}
 	if h.TriggerScan == nil {
