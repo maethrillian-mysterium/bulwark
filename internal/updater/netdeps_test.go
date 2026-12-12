@@ -244,6 +244,9 @@ func TestNetDeps_PreflightRefusals(t *testing.T) {
 		},
 		"image moved": func(fd *fakeDocker) { fd.imageIDs[ndDepImg] = "sha256:other" },
 		"image gone":  func(fd *fakeDocker) { delete(fd.imageIDs, ndDepImg) },
+		"auto-remove dependent": func(fd *fakeDocker) {
+			fd.containers["d-id"].HostConfig = json.RawMessage(`{"NetworkMode":"container:p-id","AutoRemove":true}`)
+		},
 		"nested dependent": func(fd *fakeDocker) {
 			fd.listed = append(fd.listed, docker.Container{ID: "g-id", Name: "grandchild", NetworkMode: "container:d-id"})
 		},
@@ -403,6 +406,35 @@ func TestNetDeps_JoinerBeforeStopBlocksUntouched(t *testing.T) {
 	res := ndApply(u)
 	if !res.DependentsBlocked || !errors.Is(res.Err, ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "latecomer") {
 		t.Fatalf("outcome %s blocked=%v err %v", res.Outcome, res.DependentsBlocked, res.Err)
+	}
+	for _, o := range fd.ops {
+		if strings.HasPrefix(o, "stop:") || strings.HasPrefix(o, "rename:") || strings.HasPrefix(o, "create:") {
+			t.Errorf("side effect %q ran: %v", o, fd.ops)
+		}
+	}
+}
+
+// A dependent removed during the hook or pull: the prepared set is stale, so
+// the update is held before the parent is stopped.
+func TestNetDeps_DependentGoneBeforeStopBlocksUntouched(t *testing.T) {
+	u, fd := ndFixture(true)
+	base := fd.listFn
+	fd.listFn = func(n int) []docker.Container {
+		out := base(n)
+		if n < 2 {
+			return out
+		}
+		kept := out[:0]
+		for _, c := range out {
+			if c.ID != "d-id" {
+				kept = append(kept, c)
+			}
+		}
+		return kept
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !errors.Is(res.Err, ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "left the network") {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
 	}
 	for _, o := range fd.ops {
 		if strings.HasPrefix(o, "stop:") || strings.HasPrefix(o, "rename:") || strings.HasPrefix(o, "create:") {

@@ -235,6 +235,20 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	if ref == "" {
 		return nil, errors.New("container has no image reference")
 	}
+	// A dependent created with --rm (HostConfig.AutoRemove) is deleted by the
+	// engine the moment it is stopped, so it cannot be preserved for a
+	// rollback: re-pointing it would destroy it. Hold instead.
+	var hc struct {
+		AutoRemove bool `json:"AutoRemove"`
+	}
+	if len(insp.HostConfig) > 0 {
+		if err := json.Unmarshal(insp.HostConfig, &hc); err != nil {
+			return nil, fmt.Errorf("decode HostConfig: %w", err)
+		}
+	}
+	if hc.AutoRemove {
+		return nil, errors.New("created with --rm (auto-remove): stopping it would delete it, so it cannot be preserved for a rollback; update the parent by hand")
+	}
 	// Never move a dependent to a different image as a side effect: the
 	// reference it was created from must still resolve to the image it runs.
 	img, err := u.Docker.InspectImage(ctx, ref)
@@ -385,6 +399,20 @@ func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.Containe
 			d.wasRunning = d.wasRunning || c.State == "running"
 		} else {
 			return fmt.Errorf("%w: %s joined the network of %s since the pre-flight", ErrDependentsUnverifiable, c.Name, parent.NameWithoutSlash())
+		}
+	}
+	// A dependent that left (removed, or recreated elsewhere) since the
+	// pre-flight: the prepared set is stale, so hold with nothing touched.
+	for _, d := range deps {
+		found := false
+		for _, c := range joiners {
+			if c.ID == d.oldID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: %s left the network of %s since the pre-flight", ErrDependentsUnverifiable, d.name, parent.NameWithoutSlash())
 		}
 	}
 	return nil
