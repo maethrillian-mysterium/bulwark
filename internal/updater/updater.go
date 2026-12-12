@@ -52,6 +52,7 @@ type DockerClient interface {
 	RenameContainer(ctx context.Context, id, newName string) error
 	CreateContainer(ctx context.Context, name string, cfg docker.CreateContainerConfig) (string, error)
 	ListContainers(ctx context.Context, all bool) ([]docker.Container, error)
+	RemoveImage(ctx context.Context, id string) error
 }
 
 // Updater applies a single container update with health-verified rollback.
@@ -90,6 +91,11 @@ type Updater struct {
 	// successful cycle has run. nil keeps the old behaviour (destroy at
 	// once).
 	Retention RetentionStorer
+
+	// ImageCleanup, when set, records the image each successful update
+	// superseded so CleanupSupersededImages can remove it later
+	// (cleanup.images). nil keeps the feature off.
+	ImageCleanup ImageCleanupStorer
 
 	// SnapshotRetention is the minimum age of a retained snapshot before
 	// PruneRetainedSnapshots may destroy it (snapshots.retention). Zero
@@ -567,6 +573,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		logger.Warn("updater: failed to remove preserved old container", "id", insp.ID, "err", err)
 	}
 	u.retainSnapshot(ctx, &res, originalName, opts.SnapshotTarget, logger)
+	u.recordSupersededImage(ctx, &res, originalName, insp, newID, logger)
 
 	// --- 9. Post-update hook -----------------------------------------------
 	// The new container is healthy, the old has been cleaned up. Failure

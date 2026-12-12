@@ -321,6 +321,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 	})
 
 	pruneRetainedSnapshots(ctx, cfg, res, logger)
+	cleanupSupersededImages(ctx, cfg, res, logger)
 
 	return res, nil
 }

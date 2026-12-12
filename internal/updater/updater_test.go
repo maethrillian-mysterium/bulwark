@@ -106,6 +106,16 @@ type fakeDocker struct {
 	imageHook func(ref string)
 	// healthUntil reports HealthStarting for a container ID until the time.
 	healthUntil map[string]time.Time
+	// removedImages lists the image IDs RemoveImage was called with;
+	// imageErrs scripts an error per image ID.
+	removedImages []string
+	imageErrs     map[string]error
+}
+
+func (f *fakeDocker) RemoveImage(_ context.Context, id string) error {
+	f.ops = append(f.ops, "remove-image:"+id)
+	f.removedImages = append(f.removedImages, id)
+	return f.imageErrs[id]
 }
 
 // fail returns the injected error for op, or the per-target "op:target" one.

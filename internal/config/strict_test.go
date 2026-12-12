@@ -101,6 +101,7 @@ var dispositions = []disposition{
 	{"overrides.containers.*.rollback_hook", "cmd/bulwark/apply.go", "r.Override.RollbackHook"},
 	{"overrides.containers.*.cooldown", "internal/scanner/cooldown.go", "Override.CooldownSet"},
 	{"overrides.containers.*", "", ""},
+	{"cleanup.images", "cmd/bulwark/image_cleanup.go", "Cleanup.Images"},
 	{"cooldown.min_age", "internal/scanner/cooldown.go", "Cooldown.MinAge"},
 	{"exclude", "internal/scanner/scanner.go", "Exclude."},
 	{"label_mode", "internal/scanner/scanner.go", "OptIn"},
@@ -587,5 +588,23 @@ func TestScheduleJitterVersusMaintenanceWindows(t *testing.T) {
 		if _, err := Load(writeTemp(t, y)); err != nil {
 			t.Errorf("Load(%q): %v", y, err)
 		}
+	}
+}
+
+// cleanup.images is a consumed key: strict decode accepts it, it defaults to
+// off, and an unknown sibling is rejected.
+func TestLoad_CleanupImages(t *testing.T) {
+	c, err := Load(writeTemp(t, "cleanup:\n  images: true\n"))
+	if err != nil {
+		t.Fatalf("cleanup.images rejected: %v", err)
+	}
+	if !c.Cleanup.Images {
+		t.Error("cleanup.images not decoded")
+	}
+	if Defaults().Cleanup.Images {
+		t.Error("cleanup.images must default to false")
+	}
+	if _, err := Load(writeTemp(t, "cleanup:\n  imagez: true\n")); err == nil {
+		t.Error("unknown cleanup key accepted")
 	}
 }

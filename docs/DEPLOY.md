@@ -975,6 +975,48 @@ don't explode.
 
 ---
 
+## Old image cleanup
+
+`cleanup.images` (default `false`) removes the image an update replaced, so
+repeated updates do not fill the disk. It is opt-in.
+
+```yaml
+# bulwark.yaml
+cleanup:
+  images: true
+```
+
+- It needs `--apply` and `--data-dir`. Bulwark records each superseded image
+  in `image-cleanup.json` under the data dir. With `cleanup.images: true`, an
+  `--apply` start without `--data-dir` is refused with an error. Without
+  `--apply` nothing is recorded or removed.
+- Only images Bulwark itself superseded are removed, never anything else on
+  the host (no general prune).
+- The previous image is the rollback image: it is kept until the *next*
+  successful update of the same container, so after two successful updates
+  only the current and previous images remain. It is also kept while that
+  update's retained snapshot (`snapshots.retention`) still exists, because
+  restoring the snapshot may need it. A snapshot pruned in a cycle releases
+  its image in the same cycle.
+- An image used by any container (running, stopped, created, held, or a
+  `*-bulwark-old` leftover) is never removed, nor one that is another
+  container's rollback image. A container whose update did not apply in the
+  cycle keeps all its records. Removal never uses force: Docker refuses an
+  image that is still in use or tagged elsewhere, and Bulwark keeps the record
+  and retries later.
+- Any doubt keeps the image: an unreadable record file, container list or
+  retention file removes nothing, and a corrupt `image-cleanup.json` is
+  reported as an error, never reset. At most 20 records are kept per
+  container; older ones are forgotten, not removed.
+- Cleanup runs after a successful `--apply` scan cycle, under the same gate as
+  snapshot pruning: not in a dry run, not outside the maintenance window, and
+  not for a per-image API trigger.
+- Behind a docker-socket-proxy, image DELETE must be allowed: `IMAGES=1` and
+  `POST=1` for tecnativa-style proxies (for example
+  `tcp://203.0.113.10:2375`).
+
+---
+
 ## Small options
 
 All are off by default; see `configs/bulwark.example.yaml` for the keys.

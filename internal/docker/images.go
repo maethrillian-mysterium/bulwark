@@ -1,0 +1,53 @@
+package docker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+// ErrImageNotFound is returned by RemoveImage when the daemon has no such
+// image (404): it is already gone.
+var ErrImageNotFound = errors.New("docker: image not found")
+
+// ErrImageConflict is returned by RemoveImage when the daemon refuses the
+// removal (409): the image is used by a container, or is referenced by more
+// than one repository or tag. bulwark never forces it.
+var ErrImageConflict = errors.New("docker: image is in use or referenced by several repositories")
+
+// RemoveImage deletes the image with the given ID. It never forces: the
+// daemon refuses an image a container uses or that carries several tags, so
+// a mistaken call cannot take down a running service.
+func (c *Client) RemoveImage(ctx context.Context, id string) error {
+	if id == "" {
+		return errors.New("docker: RemoveImage requires an id")
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.writeTimeout())
+	defer cancel()
+	path := "/images/" + pathEscapeID(id) + "?force=false&noprune=false"
+	resp, err := c.do(ctx, "DELETE", path, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		return nil
+	case http.StatusNotFound:
+		return fmt.Errorf("%w: %s", ErrImageNotFound, id)
+	case http.StatusConflict:
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("%w: %s: %s", ErrImageConflict, id, strings.TrimSpace(string(body)))
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	return fmt.Errorf("docker: DELETE /images/%s: %s — %s", id, resp.Status, strings.TrimSpace(string(body)))
+}
+
+// pathEscapeID escapes an image ID for a URL path segment. IDs look like
+// "sha256:<hex>"; the colon is legal in a path segment.
+func pathEscapeID(id string) string { return url.PathEscape(id) }

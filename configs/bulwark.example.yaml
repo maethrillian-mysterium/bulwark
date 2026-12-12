@@ -562,3 +562,15 @@ verify:
   vuln:
     mode: block                  # off | warn | block  (default: block when a threshold is set)
     block_threshold: "off"       # off | high | critical — consumes the security.cve_source reports
+
+# Opt-in housekeeping. Needs `--apply` and --data-dir.
+cleanup:
+  # Remove the image an update superseded, but only after it is no longer the
+  # rollback image: the previous image is kept until the NEXT successful
+  # update of the same container, and while that update's retained snapshot
+  # (snapshots.retention) exists. Images used by any container (running,
+  # stopped or held) are never removed, and removal never uses force. Only
+  # images bulwark itself superseded are touched. Behind a docker-socket-proxy
+  # image DELETE must be allowed (IMAGES=1 and POST=1 for tecnativa-style
+  # proxies).
+  images: false

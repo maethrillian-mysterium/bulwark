@@ -68,6 +68,17 @@ type stubUpdaterDocker struct {
 	// inspectIDs records every InspectContainer id, in order.
 	inspectMu  sync.Mutex
 	inspectIDs []string
+
+	// removedImages records every RemoveImage id, in order.
+	imageMu       sync.Mutex
+	removedImages []string
+}
+
+func (s *stubUpdaterDocker) RemoveImage(_ context.Context, id string) error {
+	s.imageMu.Lock()
+	s.removedImages = append(s.removedImages, id)
+	s.imageMu.Unlock()
+	return nil
 }
 
 func (s *stubUpdaterDocker) ListContainers(_ context.Context, _ bool) ([]docker.Container, error) {
