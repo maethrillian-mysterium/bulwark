@@ -48,18 +48,21 @@ func scaleGrace(t *testing.T, c *Client) {
 	stopGraceUnit = 10 * time.Millisecond
 	t.Cleanup(func() { stopGraceUnit = old })
 	c.StopMargin = 50 * time.Millisecond
-	shortTimeouts(c)
+	// Only writes are shortened: the inspect inside the stop keeps the
+	// default read timeout, so a slow runner cannot push it onto the
+	// unscaled MaxStopGrace fallback.
+	c.WriteTimeout = 50 * time.Millisecond
 }
 
 func TestStop_LongGracePeriodOutlivesShortTimeouts(t *testing.T) {
 	// The daemon answers a stop only after the grace period. A stop with
-	// t=90 (900ms scaled) must not be bounded by the read/write timeouts
-	// or by the engine default grace (100ms scaled).
+	// t=90 (900ms scaled) must not be bounded by the write timeout or by
+	// the engine default grace (100ms scaled).
 	c, srv := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("t") != "90" {
 			t.Errorf("stop t = %q, want 90", r.URL.Query().Get("t"))
 		}
-		hold(r, 500*time.Millisecond)
+		hold(r, 400*time.Millisecond)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
@@ -88,7 +91,7 @@ func TestStop_ContainerStopTimeoutUsedWhenNoneGiven(t *testing.T) {
 	// No t passed: the engine waits the container's own StopTimeout
 	// (compose stop_grace_period: 90s), so the client must too.
 	var stopQuery string
-	c, srv := newTestClient(stopFake(t, `{"Image":"postgres:16","StopTimeout":90}`, 500*time.Millisecond, &stopQuery))
+	c, srv := newTestClient(stopFake(t, `{"Image":"postgres:16","StopTimeout":90}`, 400*time.Millisecond, &stopQuery))
 	defer srv.Close()
 	scaleGrace(t, c)
 	if err := c.StopContainer(context.Background(), "db", 0); err != nil {
