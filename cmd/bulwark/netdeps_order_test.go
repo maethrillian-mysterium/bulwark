@@ -173,3 +173,67 @@ func TestApplyPhase_DependentOfFailedParentIsSkipped(t *testing.T) {
 		t.Errorf("only the parent may be pulled, got %v", stub.pullOrder)
 	}
 }
+
+func TestApplyPhase_DependentOfBlockedParentStillUpdates(t *testing.T) {
+	st := openStore(t)
+	results, stub := ndPhase()
+	// A leftover of an interrupted update blocks the parent's pre-flight
+	// (nothing touched); the dependent's own update is independent of it.
+	stub.running = append(stub.running, docker.Container{ID: "o-id", Name: "side-bulwark-old", NetworkMode: "bridge"})
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, ndUpdater(stub), st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
+
+	if oc := out["parent"]; !oc.Blocked || oc.Success {
+		t.Fatalf("parent must be held: %+v", oc)
+	}
+	if oc := out["side"]; oc.StackSkipped || !oc.Success {
+		t.Fatalf("dependent of a blocked parent must still update: %+v", oc)
+	}
+}
+
+func TestNetParentSkip_BlockedVsFailed(t *testing.T) {
+	rs := []scanner.Result{ndResult("p-id", "parent", "default"), ndResult("d-id", "side", "container:p-id")}
+	if _, skip := netParentSkip(rs[1], rs, map[string]applyOutcome{"parent": {Blocked: true}}); skip {
+		t.Error("a blocked (untouched) parent must not skip its dependent")
+	}
+	if _, skip := netParentSkip(rs[1], rs, map[string]applyOutcome{"parent": {RolledBack: true}}); !skip {
+		t.Error("a rolled-back parent must skip its dependent")
+	}
+}
+
+func TestApplyOne_DependentsBlockedAuditedAsBlocked(t *testing.T) {
+	st := openStore(t)
+	results, stub := ndPhase()
+	delete(stub.containers, "d-id")
+	results = results[1:]
+	pinResults(t, st, results)
+	applyEligibleUpdates(context.Background(), results, ndUpdater(stub), st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
+	var blocked, failed bool
+	events, err := st.ReadAudit(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		blocked = blocked || (e.Container == "parent" && e.Action == store.ActionApplyBlocked)
+		failed = failed || (e.Container == "parent" && e.Action == store.ActionAppliedFailed)
+	}
+	if !blocked || failed {
+		t.Errorf("blocked=%v failed=%v: a dependents hold must be audited as apply.blocked", blocked, failed)
+	}
+}
+
+func TestDryRun_BlockedParentReportedAsHeld(t *testing.T) {
+	st := openStore(t)
+	results, stub := ndPhase()
+	delete(stub.containers, "d-id")
+	results = results[1:]
+	pinResults(t, st, results)
+	out := applyEligibleDryRun(context.Background(), results, ndUpdater(stub), st, slog.Default(), scanGate(), nil)
+	oc := out["parent"]
+	if oc.Success || !oc.Blocked || !strings.HasPrefix(oc.HoldReason, "shared-network dependents: ") {
+		t.Fatalf("dry-run must report the parent as held, got %+v", oc)
+	}
+	if stub.stops != 0 || stub.pulls != 0 {
+		t.Errorf("dry-run touched containers: stops=%d pulls=%d", stub.stops, stub.pulls)
+	}
+}

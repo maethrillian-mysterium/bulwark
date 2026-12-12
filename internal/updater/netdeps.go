@@ -6,8 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/ranklancer/bulwark/internal/docker"
 )
@@ -40,9 +45,64 @@ type netDependent struct {
 	insp    *docker.ContainerInspect
 	cfg     docker.CreateContainerConfig
 
-	preserved string // name the old container was renamed to, once done
-	newID     string // new container, once created
-	undoBad   bool   // undo failed: its old container must not be restarted
+	healthTimeout time.Duration // the dependent's own bulwark.health.timeout; 0 = default
+
+	touched     bool   // a stop or rename was attempted: the old name must be confirmed
+	preserved   string // name the old container is to be (or was) renamed to
+	createTried bool   // a create was attempted; its ack may have been lost
+	newID       string // new container, once created
+	undoBad     bool   // undo failed: its old container must not be restarted
+}
+
+// netnsMountRe matches the per-container files the engine bind-mounts into
+// every container; for a container joined to another's network namespace
+// they are the PARENT's files.
+var netnsMountRe = regexp.MustCompile(`/containers/([0-9a-f]{64})/(?:hostname|hosts|resolv\.conf)`)
+
+// readNetnsOwner returns the ID of the container that owns the network
+// namespace this process runs in, from procRoot/self/mountinfo; "" when not
+// in a container or unreadable (no refusal then).
+func readNetnsOwner(procRoot string) string {
+	b, err := os.ReadFile(filepath.Join(procRoot, "self", "mountinfo"))
+	if err != nil {
+		return ""
+	}
+	if m := netnsMountRe.FindSubmatch(b); m != nil {
+		return string(m[1])
+	}
+	return ""
+}
+
+var (
+	hostNetnsOnce  sync.Once
+	hostNetnsOwner string
+)
+
+// netnsOwnerID is the owner of bulwark's own network namespace, computed
+// once. procRoot overrides /proc for tests (uncached).
+func (u *Updater) netnsOwnerID() string {
+	if u.procRoot != "" {
+		return readNetnsOwner(u.procRoot)
+	}
+	hostNetnsOnce.Do(func() { hostNetnsOwner = readNetnsOwner("/proc") })
+	return hostNetnsOwner
+}
+
+// CheckDependents runs the read-only shared-network pre-flight for a
+// container: nil when an update could proceed as far as its dependents go.
+// Used by dry runs to report a parent that would be held.
+func (u *Updater) CheckDependents(ctx context.Context, containerID string) error {
+	insp, err := u.Docker.InspectContainer(ctx, containerID)
+	if err != nil {
+		return fmt.Errorf("%w: inspect: %v", ErrDependentsUnverifiable, err)
+	}
+	if insp == nil {
+		// Not a dependents problem: the real run reports a missing container
+		// itself, at its own inspect.
+		return nil
+	}
+	_, err = u.findDependents(ctx, insp)
+	return err
 }
 
 // networkModeOf extracts HostConfig.NetworkMode from a container inspect.
@@ -87,6 +147,12 @@ func withNetworkMode(cfg docker.CreateContainerConfig, mode string) (docker.Crea
 // findDependents lists every container that shares parent's network
 // namespace and prepares its re-creation up front, before the parent is
 // touched. It fails closed: any doubt returns ErrDependentsUnverifiable.
+//
+// Crash recovery (not implemented here): a crash between a dependent's rename
+// and its re-creation leaves it as "<name>-bulwark-old" with the old parent
+// gone, so a restart cannot fix it; recovery must recreate it against the
+// current parent. The apply journal (U10i) should record dependents so that
+// recovery knows about them.
 func (u *Updater) findDependents(ctx context.Context, parent *docker.ContainerInspect) ([]*netDependent, error) {
 	fail := func(format string, args ...any) ([]*netDependent, error) {
 		return nil, fmt.Errorf("%w: %s", ErrDependentsUnverifiable, fmt.Sprintf(format, args...))
@@ -95,7 +161,16 @@ func (u *Updater) findDependents(ctx context.Context, parent *docker.ContainerIn
 	if err != nil {
 		return fail("list containers: %v", err)
 	}
+	// bulwark itself shares (or is) this container's network namespace: the
+	// update would cut its own connection to the engine.
+	if owner := u.netnsOwnerID(); owner != "" && owner == parent.ID {
+		return fail("bulwark shares this container's network namespace; update it by hand")
+	}
 	parentName := parent.NameWithoutSlash()
+	names := make(map[string]bool, len(all))
+	for _, c := range all {
+		names[c.Name] = true
+	}
 	var deps []*netDependent
 	var others []docker.Container
 	for _, c := range all {
@@ -105,6 +180,10 @@ func (u *Updater) findDependents(ctx context.Context, parent *docker.ContainerIn
 		if joinsNetworkOf(c.NetworkMode, parent.ID, parentName) {
 			if strings.HasSuffix(c.Name, "-bulwark-old") {
 				return fail("%s is a leftover of an interrupted update", c.Name)
+			}
+			// A leftover of an earlier attempt would 409 the rename mid-update.
+			if names[c.Name+"-bulwark-old"] {
+				return fail("%s-bulwark-old exists (leftover of an interrupted update)", c.Name)
 			}
 			dep, err := u.prepareDependent(ctx, c)
 			if err != nil {
@@ -158,7 +237,12 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	if cfg, err = withNetworkMode(cfg, "container:placeholder"); err != nil {
 		return nil, err
 	}
-	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, insp: insp, cfg: cfg}, nil
+	var cc struct {
+		Labels map[string]string `json:"Labels"`
+	}
+	_ = json.Unmarshal(insp.Config, &cc)
+	ht := docker.ParseLabels(docker.OperatorLabels(cc.Labels, img.Labels).Labels).HealthTimeout
+	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht}, nil
 }
 
 // repointDependents recreates every dependent against newParentID. On
@@ -166,8 +250,14 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 // failure every dependent is put back as it was (old container under its
 // original name, stopped); cause is why, undoErr any step that could not be
 // undone. The caller rolls the parent back and then calls
-// restartDependents.
-func (u *Updater) repointDependents(ctx context.Context, deps []*netDependent, newParentID string, logger *slog.Logger) (results []DependentResult, cause, undoErr error) {
+// restartDependents. Undo and cleanup run on a fresh context: ctx may be
+// the very thing that was cancelled.
+func (u *Updater) repointDependents(ctx context.Context, parent *docker.ContainerInspect, deps []*netDependent, newParentID string, logger *slog.Logger) (results []DependentResult, cause, undoErr error) {
+	fail := func(err error) ([]DependentResult, error, error) {
+		cause = fmt.Errorf("shared-network dependent: %w", err)
+		logger.Warn("updater: dependent re-attach failed; undoing", "err", err)
+		return nil, cause, u.undoDependents(deps)
+	}
 	for _, d := range deps {
 		if err := u.repointOne(ctx, d, newParentID); err != nil {
 			cause = fmt.Errorf("shared-network dependent %s: %w", d.name, err)
@@ -175,8 +265,15 @@ func (u *Updater) repointDependents(ctx context.Context, deps []*netDependent, n
 			return nil, cause, u.undoDependents(deps)
 		}
 	}
+	// Right before the old parent goes away, confirm nothing joined it while
+	// the update ran (a container started on its network would be orphaned).
+	if err := u.recheckDependents(ctx, parent, deps); err != nil {
+		return fail(err)
+	}
+	rctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+	defer cancel()
 	for _, d := range deps {
-		if err := u.Docker.RemoveContainer(ctx, d.oldID, true); err != nil {
+		if err := u.Docker.RemoveContainer(rctx, d.oldID, true); err != nil {
 			logger.Warn("updater: failed to remove preserved old dependent", "dependent", d.name, "id", d.oldID, "err", err)
 		}
 		results = append(results, DependentResult{Name: d.name, OldID: d.oldID, NewID: d.newID, Restarted: d.running})
@@ -184,19 +281,50 @@ func (u *Updater) repointDependents(ctx context.Context, deps []*netDependent, n
 	return results, nil, nil
 }
 
+// recheckDependents lists containers again: any container still joined to
+// the old parent that was not prepared as a dependent, or a dependent whose
+// state no longer matches what it was prepared with, fails the update.
+func (u *Updater) recheckDependents(ctx context.Context, parent *docker.ContainerInspect, deps []*netDependent) error {
+	all, err := u.Docker.ListContainers(ctx, true)
+	if err != nil {
+		return fmt.Errorf("re-list containers before removing the old parent: %w", err)
+	}
+	byID := make(map[string]*netDependent, len(deps))
+	for _, d := range deps {
+		byID[d.oldID] = d
+	}
+	parentName := parent.NameWithoutSlash()
+	for _, c := range all {
+		if c.ID == parent.ID || !joinsNetworkOf(c.NetworkMode, parent.ID, parentName) {
+			continue
+		}
+		d, ok := byID[c.ID]
+		if !ok {
+			return fmt.Errorf("%s joined the network of %s during the update", c.Name, parentName)
+		}
+		if c.State == "running" {
+			return fmt.Errorf("%s is running again on the old network during the update", d.name)
+		}
+	}
+	return nil
+}
+
 func (u *Updater) repointOne(ctx context.Context, d *netDependent, newParentID string) error {
+	d.touched = true
 	if err := u.Docker.StopContainer(ctx, d.oldID, u.StopTimeoutSec); err != nil {
 		return fmt.Errorf("stop: %w", err)
 	}
 	preserved := d.name + "-bulwark-old"
+	// Marked before the call: a rename whose ack was lost still happened.
+	d.preserved = preserved
 	if err := u.Docker.RenameContainer(ctx, d.oldID, preserved); err != nil {
 		return fmt.Errorf("rename: %w", err)
 	}
-	d.preserved = preserved
 	cfg, err := withNetworkMode(d.cfg, "container:"+newParentID)
 	if err != nil {
 		return err
 	}
+	d.createTried = true
 	newID, err := u.Docker.CreateContainer(ctx, d.name, cfg)
 	if err != nil {
 		return fmt.Errorf("create: %w", err)
@@ -209,7 +337,7 @@ func (u *Updater) repointOne(ctx context.Context, d *netDependent, newParentID s
 		return fmt.Errorf("start: %w", err)
 	}
 	grace, _ := d.insp.HealthcheckStartPeriod()
-	healthy, status, herr := u.waitForHealthyWithTimeout(ctx, newID, grace, 0)
+	healthy, status, herr := u.waitForHealthyWithTimeout(ctx, newID, grace, d.healthTimeout)
 	if !healthy {
 		if herr != nil {
 			return fmt.Errorf("health: %w", herr)
@@ -228,13 +356,26 @@ func (u *Updater) repointOne(ctx context.Context, d *netDependent, newParentID s
 
 // undoDependents removes each re-created dependent and renames the old one
 // back, on a fresh context. A dependent whose undo fails is marked so it is
-// never restarted from a half-undone state.
+// never restarted from a half-undone state. A create whose ack was lost may
+// have made a container under the original name: it is looked up by name
+// and removed, so the old one can take the name back.
 func (u *Updater) undoDependents(deps []*netDependent) error {
 	ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
 	defer cancel()
 	var errs []error
 	for i := len(deps) - 1; i >= 0; i-- {
 		d := deps[i]
+		if d.newID == "" && d.createTried {
+			stray, err := u.Docker.InspectContainer(ctx, d.name)
+			if err != nil {
+				d.undoBad = true
+				errs = append(errs, fmt.Errorf("dependent %s: check for a created container: %w", d.name, err))
+				continue
+			}
+			if stray != nil && stray.ID != d.oldID {
+				d.newID = stray.ID
+			}
+		}
 		if d.newID != "" {
 			if err := u.Docker.RemoveContainer(ctx, d.newID, true); err != nil {
 				d.undoBad = true
@@ -244,9 +385,9 @@ func (u *Updater) undoDependents(deps []*netDependent) error {
 			d.newID = ""
 		}
 		if d.preserved != "" {
-			if err := u.Docker.RenameContainer(ctx, d.oldID, d.name); err != nil {
+			if err := u.ensureName(ctx, d.oldID, d.name); err != nil {
 				d.undoBad = true
-				errs = append(errs, fmt.Errorf("dependent %s: rename old back: %w (it remains as %s)", d.name, err, d.preserved))
+				errs = append(errs, fmt.Errorf("dependent %s: rename old back: %w", d.name, err))
 				continue
 			}
 			d.preserved = ""
@@ -260,12 +401,13 @@ func (u *Updater) undoDependents(deps []*netDependent) error {
 
 // restartDependents restarts the dependents that were running, after the
 // original parent is back: their network namespace died with its stop, so
-// they only rejoin through a stop and start. Any dependent that could not be
-// confirmed running is an error.
+// they only rejoin through a stop and start. Every touched dependent must
+// carry its original name again; any dependent that could not be confirmed
+// is an error.
 func (u *Updater) restartDependents(deps []*netDependent, logger *slog.Logger) error {
 	var errs []error
 	for _, d := range deps {
-		if !d.running {
+		if !d.running && !d.touched {
 			continue
 		}
 		if d.undoBad {
@@ -273,15 +415,21 @@ func (u *Updater) restartDependents(deps []*netDependent, logger *slog.Logger) e
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
-		err := u.Docker.StopContainer(ctx, d.oldID, u.StopTimeoutSec)
-		if err != nil {
-			err = fmt.Errorf("stop: %w", err)
-		} else if err = u.startAndConfirm(ctx, d.oldID); err != nil {
-			err = fmt.Errorf("restart: %w", err)
+		var err error
+		if d.touched {
+			// An unacknowledged rename may still have been applied.
+			err = u.ensureName(ctx, d.oldID, d.name)
+		}
+		if err == nil && d.running {
+			if err = u.Docker.StopContainer(ctx, d.oldID, u.StopTimeoutSec); err != nil {
+				err = fmt.Errorf("stop: %w", err)
+			} else if err = u.startAndConfirm(ctx, d.oldID); err != nil {
+				err = fmt.Errorf("restart: %w", err)
+			}
 		}
 		cancel()
 		if err != nil {
-			logger.Error("updater: shared-network dependent could not be restarted", "dependent", d.name, "err", err)
+			logger.Error("updater: shared-network dependent could not be restored", "dependent", d.name, "err", err)
 			errs = append(errs, fmt.Errorf("dependent %s: %w", d.name, err))
 		}
 	}
@@ -294,10 +442,20 @@ func (u *Updater) restartDependents(deps []*netDependent, logger *slog.Logger) e
 // settleDependents runs after the parent was stopped (or a stop attempted)
 // and the update did not end Applied: it restarts the running dependents and
 // downgrades the outcome when any could not be restored, so a result never
-// reads as a clean rollback with a dependent down.
-func (u *Updater) settleDependents(res *Result, deps []*netDependent, logger *slog.Logger) {
+// reads as a clean rollback with a dependent down. When the parent's stop
+// failed and it is confirmed still running under its original ID, its
+// network namespace never died and the dependents are left alone.
+func (u *Updater) settleDependents(res *Result, deps []*netDependent, parentID string, stopFailed bool, logger *slog.Logger) {
 	if len(deps) == 0 || res.Outcome == OutcomeApplied {
 		return
+	}
+	if stopFailed {
+		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+		insp, err := u.Docker.InspectContainer(ctx, parentID)
+		cancel()
+		if err == nil && insp != nil && insp.ID == parentID && insp.Running {
+			return
+		}
 	}
 	err := u.restartDependents(deps, logger)
 	if err == nil {

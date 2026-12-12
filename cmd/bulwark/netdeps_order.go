@@ -72,7 +72,7 @@ func orderNetworkParentsFirst(rs []scanner.Result) []scanner.Result {
 
 // netParentSkip reports the name of the parent whose failed or held update
 // this cycle means r (a container sharing its network) must not be updated:
-// after a parent that did not apply cleanly, the dependent's update would be
+// after a parent that failed or rolled back, the dependent's update would be
 // built on a network that was just put back.
 func netParentSkip(r scanner.Result, results []scanner.Result, out map[string]applyOutcome) (string, bool) {
 	self := -1
@@ -87,7 +87,9 @@ func netParentSkip(r scanner.Result, results []scanner.Result, out map[string]ap
 		return "", false
 	}
 	name := results[p].Container.Name
-	if oc, ok := out[name]; ok && !oc.Success {
+	// A Blocked parent was held with nothing touched: its dependents' own
+	// updates are independent of it (skipping them would deadlock the hold).
+	if oc, ok := out[name]; ok && !oc.Success && !oc.Blocked {
 		return name, true
 	}
 	return "", false

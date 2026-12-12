@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -176,7 +178,8 @@ func TestNetDeps_RestartFailureIsRollbackFailed(t *testing.T) {
 
 func TestNetDeps_StopFailedRestoredDependentRestartFailure(t *testing.T) {
 	u, fd := ndFixture(true)
-	fd.failurePoints = map[string]error{"stop:p-id": errors.New("stop boom"), "start:d-id": errors.New("no netns")}
+	// The parent was stopped (the rename after it failed): its netns died.
+	fd.failurePoints = map[string]error{"rename:p-id": errors.New("rename boom"), "start:d-id": errors.New("no netns")}
 	u.stopSettle = time.Millisecond
 	res := ndApply(u)
 	if res.Outcome != OutcomeRollbackFailed || res.RolledBack {
@@ -184,9 +187,22 @@ func TestNetDeps_StopFailedRestoredDependentRestartFailure(t *testing.T) {
 	}
 }
 
-func TestNetDeps_StopFailedRestoredRestartsDependents(t *testing.T) {
+func TestNetDeps_StopFailedParentStillRunningLeavesDependents(t *testing.T) {
 	u, fd := ndFixture(true)
 	fd.failurePoints = map[string]error{"stop:p-id": errors.New("stop boom")}
+	u.stopSettle = time.Millisecond
+	res := ndApply(u)
+	if res.Outcome != OutcomeStopFailedRestored {
+		t.Fatalf("outcome %s err %v", res.Outcome, res.Err)
+	}
+	if opIndex(fd.ops, "stop:d-id") >= 0 || opIndex(fd.ops, "start:d-id") >= 0 {
+		t.Errorf("dependent restarted though the parent never went down: %v", fd.ops)
+	}
+}
+
+func TestNetDeps_RenameFailedRestoredRestartsDependents(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.failurePoints = map[string]error{"rename:p-id": errors.New("rename boom")}
 	u.stopSettle = time.Millisecond
 	res := ndApply(u)
 	if res.Outcome != OutcomeStopFailedRestored {
@@ -202,6 +218,9 @@ func TestNetDeps_PreflightRefusals(t *testing.T) {
 		"list error": func(fd *fakeDocker) { fd.failurePoints = map[string]error{"list": errors.New("boom")} },
 		"leftover dependent": func(fd *fakeDocker) {
 			fd.listed[1].Name = "sidecar-bulwark-old"
+		},
+		"leftover name collision": func(fd *fakeDocker) {
+			fd.listed = append(fd.listed, docker.Container{ID: "o-id", Name: "sidecar-bulwark-old", NetworkMode: "bridge"})
 		},
 		"dependent inspect error": func(fd *fakeDocker) {
 			delete(fd.containers, "d-id")
@@ -235,5 +254,278 @@ func TestNetDeps_MatchesParentByName(t *testing.T) {
 	res := ndApply(u)
 	if res.Outcome != OutcomeApplied || len(res.Dependents) != 1 {
 		t.Fatalf("outcome %s deps %v err %v", res.Outcome, res.Dependents, res.Err)
+	}
+}
+
+const ndHexID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// ndProcRoot writes a fake /proc/self/mountinfo mounting ownerID's files.
+func ndProcRoot(t *testing.T, ownerID string) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "self"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mi := "22 21 0:20 / /proc rw - proc proc rw\n" +
+		"480 470 8:1 /var/lib/docker/containers/" + ownerID + "/hostname /etc/hostname rw - ext4 /dev/sda1 rw\n" +
+		"481 470 8:1 /var/lib/docker/containers/" + ownerID + "/hosts /etc/hosts rw - ext4 /dev/sda1 rw\n"
+	if err := os.WriteFile(filepath.Join(root, "self", "mountinfo"), []byte(mi), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// ndHexFixture is ndFixture with the parent's ID a real-looking 64-hex ID.
+func ndHexFixture() (*Updater, *fakeDocker) {
+	u, fd := ndFixture(true)
+	p := fd.containers["p-id"]
+	p.ID = ndHexID
+	fd.containers[ndHexID] = p
+	fd.listed[0].ID = ndHexID
+	fd.listed[1].NetworkMode = "container:" + ndHexID
+	fd.containers["d-id"].HostConfig = json.RawMessage(`{"NetworkMode":"container:` + ndHexID + `"}`)
+	return u, fd
+}
+
+func TestReadNetnsOwner(t *testing.T) {
+	if got := readNetnsOwner(ndProcRoot(t, ndHexID)); got != ndHexID {
+		t.Errorf("owner = %q", got)
+	}
+	if got := readNetnsOwner(t.TempDir()); got != "" {
+		t.Errorf("unreadable mountinfo gave %q", got)
+	}
+}
+
+func TestNetDeps_BulwarkSharingParentsNetnsRefuses(t *testing.T) {
+	u, fd := ndHexFixture()
+	u.procRoot = ndProcRoot(t, ndHexID) // bulwark is a dependent of (or is) the parent
+	res := u.ApplyWithOptions(context.Background(), ndHexID, ndTarget, ApplyOptions{})
+	if !res.DependentsBlocked || !errors.Is(res.Err, ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "by hand") {
+		t.Fatalf("blocked=%v err=%v", res.DependentsBlocked, res.Err)
+	}
+	for _, o := range fd.ops {
+		if strings.HasPrefix(o, "pull:") || strings.HasPrefix(o, "stop:") {
+			t.Errorf("side effect %q ran: %v", o, fd.ops)
+		}
+	}
+	// another container's netns, or none readable: no refusal
+	u2, _ := ndHexFixture()
+	u2.procRoot = ndProcRoot(t, strings.Repeat("a", 64))
+	if res := u2.ApplyWithOptions(context.Background(), ndHexID, ndTarget, ApplyOptions{}); res.DependentsBlocked {
+		t.Errorf("unrelated netns owner blocked: %v", res.Err)
+	}
+	u3, _ := ndHexFixture()
+	u3.procRoot = t.TempDir()
+	if res := u3.ApplyWithOptions(context.Background(), ndHexID, ndTarget, ApplyOptions{}); res.DependentsBlocked {
+		t.Errorf("unreadable mountinfo blocked: %v", res.Err)
+	}
+}
+
+func TestNetDeps_LostRenameAckUndone(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.lostAck = map[string]bool{"rename:d-id->sidecar-bulwark-old": true}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if got := fd.containers["d-id"].Name; got != "/sidecar" {
+		t.Errorf("old dependent left as %s", got)
+	}
+}
+
+func TestNetDeps_LostRenameAckAndRenameBackFailIsRollbackFailed(t *testing.T) {
+	u, fd := ndFixture(true)
+	// The first rename is applied but its ack is lost; the rename back errors.
+	fd.lostAck = map[string]bool{"rename:d-id->sidecar-bulwark-old": true}
+	fd.failurePoints = map[string]error{"rename:d-id->sidecar": errors.New("busy")}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRollbackFailed || res.RolledBack || !errors.Is(res.Err, ErrRollbackFailed) {
+		t.Fatalf("outcome %s rolledBack %v err %v", res.Outcome, res.RolledBack, res.Err)
+	}
+}
+
+func TestNetDeps_LostCreateAckUndone(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.failurePoints = map[string]error{"create:sidecar": errors.New("timeout")}
+	fd.lostAck = map[string]bool{"create:sidecar": true}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "remove:new-sidecar") < 0 {
+		t.Errorf("container created behind the lost ack not removed: %v", fd.ops)
+	}
+	if got := fd.containers["d-id"].Name; got != "/sidecar" {
+		t.Errorf("old dependent left as %s", got)
+	}
+	if opIndex(fd.ops, "remove:new-sidecar") > opIndex(fd.ops, "rename:d-id->sidecar") {
+		t.Errorf("name freed after the rename back: %v", fd.ops)
+	}
+}
+
+func TestNetDeps_MidUpdateJoinerFailsAndRollsBack(t *testing.T) {
+	u, fd := ndFixture(true)
+	base := append([]docker.Container(nil), fd.listed...)
+	fd.listFn = func(call int) []docker.Container {
+		if call == 1 {
+			return base
+		}
+		return append(append([]docker.Container(nil), base...), docker.Container{ID: "n-id", Name: "latecomer", NetworkMode: "container:p-id"})
+	}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack || !strings.Contains(res.Err.Error(), "latecomer") {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "remove:new-sidecar") < 0 || opIndex(fd.ops, "rename:d-id->sidecar") < 0 {
+		t.Errorf("dependent not undone: %v", fd.ops)
+	}
+	for _, r := range fd.removed {
+		if r == "p-id" || r == "d-id" {
+			t.Errorf("old container %s removed despite the race: %v", r, fd.ops)
+		}
+	}
+}
+
+func TestNetDeps_MidUpdateDependentRunningAgainFails(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.listFn = func(call int) []docker.Container {
+		l := append([]docker.Container(nil), fd.listed...)
+		if call > 1 {
+			l[1].State = "running"
+		}
+		return l
+	}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack {
+		t.Fatalf("outcome %s err %v", res.Outcome, res.Err)
+	}
+}
+
+func TestNetDeps_MidUpdateJoinerWithoutDependentsFails(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.listed = []docker.Container{{ID: "p-id", Name: "app", NetworkMode: "default"}}
+	delete(fd.containers, "d-id")
+	fd.listFn = func(call int) []docker.Container {
+		if call == 1 {
+			return fd.listed
+		}
+		return append(append([]docker.Container(nil), fd.listed...), docker.Container{ID: "n-id", Name: "latecomer", NetworkMode: "container:p-id"})
+	}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack {
+		t.Fatalf("outcome %s err %v", res.Outcome, res.Err)
+	}
+}
+
+// ndSecond adds a second dependent "sidecar2" (e-id) after "sidecar".
+func ndSecond(fd *fakeDocker) {
+	const img = "example.com/sidecar2:1"
+	e := sampleInspect("e-id", "sidecar2", img)
+	e.HostConfig = json.RawMessage(`{"NetworkMode":"container:p-id"}`)
+	fd.containers["e-id"] = e
+	fd.listed = append(fd.listed, docker.Container{ID: "e-id", Name: "sidecar2", NetworkMode: "container:p-id"})
+	fd.imageIDs[img] = e.Image
+}
+
+func TestNetDeps_LaterDependentFailureUndoesEarlierOnes(t *testing.T) {
+	u, fd := ndFixture(true)
+	ndSecond(fd)
+	fd.healthByID = map[string]docker.HealthStatus{"new-sidecar2": docker.HealthUnhealthy}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack || !strings.Contains(res.Err.Error(), "sidecar2") {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	for _, w := range []string{"remove:new-sidecar", "remove:new-sidecar2", "rename:d-id->sidecar", "rename:e-id->sidecar2"} {
+		if opIndex(fd.ops, w) < 0 {
+			t.Errorf("missing %s in %v", w, fd.ops)
+		}
+	}
+	if fd.containers["d-id"].Name != "/sidecar" || fd.containers["e-id"].Name != "/sidecar2" {
+		t.Errorf("names not restored: %s %s", fd.containers["d-id"].Name, fd.containers["e-id"].Name)
+	}
+	// both old dependents restarted on the restored parent
+	for _, id := range []string{"d-id", "e-id"} {
+		if lastOpIndex(fd.ops, "start:"+id) < lastOpIndex(fd.ops, "start:p-id") {
+			t.Errorf("%s not restarted after the parent: %v", id, fd.ops)
+		}
+	}
+}
+
+func TestNetDeps_CancelledContextDuringRepointStillUndoes(t *testing.T) {
+	u, fd := ndFixture(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	fd.hook = func(op string) {
+		if op == "start:new-sidecar" {
+			cancel()
+		}
+	}
+	res := u.ApplyWithOptions(ctx, "p-id", ndTarget, ApplyOptions{})
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if fd.containers["d-id"].Name != "/sidecar" {
+		t.Errorf("old dependent left as %s", fd.containers["d-id"].Name)
+	}
+	if !contains(fd.removed, "new-sidecar") {
+		t.Errorf("new dependent not removed: %v", fd.ops)
+	}
+}
+
+func TestNetDeps_SuccessCleanupSurvivesCancelledContext(t *testing.T) {
+	u, fd := ndFixture(false)
+	ctx, cancel := context.WithCancel(context.Background())
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 { // the re-list before removing the old parent
+			cancel()
+		}
+	}
+	res := u.ApplyWithOptions(ctx, "p-id", ndTarget, ApplyOptions{})
+	if res.Outcome != OutcomeApplied {
+		t.Fatalf("outcome %s err %v", res.Outcome, res.Err)
+	}
+	if !contains(fd.removed, "d-id") {
+		t.Errorf("preserved old dependent not removed on the recovery context: %v", fd.ops)
+	}
+}
+
+func contains(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func TestNetDeps_DependentHonoursOwnHealthTimeout(t *testing.T) {
+	u, fd := ndFixture(true)
+	u.HealthTimeout = 40 * time.Millisecond
+	fd.healthUntil = map[string]time.Time{"new-sidecar": time.Now().Add(300 * time.Millisecond)}
+	// without a label of its own the dependent is rolled back at the daemon default
+	if res := ndApply(u); res.Outcome != OutcomeRolledBack {
+		t.Fatalf("default timeout: outcome %s err %v", res.Outcome, res.Err)
+	}
+	u, fd = ndFixture(true)
+	u.HealthTimeout = 40 * time.Millisecond
+	fd.healthUntil = map[string]time.Time{"new-sidecar": time.Now().Add(300 * time.Millisecond)}
+	fd.containers["d-id"].Config = json.RawMessage(`{"Image":"` + ndDepImg + `","Labels":{"bulwark.health.timeout":"20s"}}`)
+	if res := ndApply(u); res.Outcome != OutcomeApplied {
+		t.Fatalf("labelled timeout: outcome %s err %v", res.Outcome, res.Err)
+	}
+}
+
+func TestCheckDependents_ReadOnly(t *testing.T) {
+	u, fd := ndFixture(true)
+	if err := u.CheckDependents(context.Background(), "p-id"); err != nil {
+		t.Fatalf("clean parent: %v", err)
+	}
+	fd.listed = append(fd.listed, docker.Container{ID: "o-id", Name: "sidecar-bulwark-old", NetworkMode: "bridge"})
+	if err := u.CheckDependents(context.Background(), "p-id"); !errors.Is(err, ErrDependentsUnverifiable) {
+		t.Fatalf("collision not reported: %v", err)
+	}
+	for _, o := range fd.ops {
+		if strings.HasPrefix(o, "stop:") || strings.HasPrefix(o, "pull:") || strings.HasPrefix(o, "create:") {
+			t.Errorf("CheckDependents mutated: %v", fd.ops)
+		}
 	}
 }

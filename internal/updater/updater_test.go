@@ -85,6 +85,19 @@ type fakeDocker struct {
 	healthByID map[string]docker.HealthStatus
 	// createCfgs records every create body, in order.
 	createCfgs []docker.CreateContainerConfig
+	// lostAck makes the op ("rename:<id>" or "create:<name>") take effect
+	// and still return an error, like a response lost in transit.
+	lostAck map[string]bool
+	// listFn, when set, replaces the listed result (call is 1-based).
+	listFn    func(call int) []docker.Container
+	listCalls int
+	// hook runs on every ListContainers and StartContainer call (op "list" /
+	// "start:<id>"), after it is recorded.
+	hook func(op string)
+	// removed lists the containers whose removal succeeded.
+	removed []string
+	// healthUntil reports HealthStarting for a container ID until the time.
+	healthUntil map[string]time.Time
 }
 
 // fail returns the injected error for op, or the per-target "op:target" one.
@@ -99,6 +112,13 @@ func (f *fakeDocker) ListContainers(_ context.Context, _ bool) ([]docker.Contain
 	f.ops = append(f.ops, "list")
 	if err := f.failurePoints["list"]; err != nil {
 		return nil, err
+	}
+	f.listCalls++
+	if f.hook != nil {
+		f.hook("list")
+	}
+	if f.listFn != nil {
+		return f.listFn(f.listCalls), nil
 	}
 	return f.listed, nil
 }
@@ -125,7 +145,23 @@ func (f *fakeDocker) InspectContainer(_ context.Context, id string) (*docker.Con
 	}
 	c, ok := f.containers[id]
 	if !ok {
+		for _, cc := range f.containers {
+			if cc.Name == "/"+id {
+				c, ok = cc, true
+				break
+			}
+		}
+	}
+	if !ok {
 		return nil, nil
+	}
+	if t, ok := f.healthUntil[id]; ok {
+		cp := *c
+		cp.Health = docker.HealthHealthy
+		if time.Now().Before(t) {
+			cp.Health = docker.HealthStarting
+		}
+		return &cp, nil
 	}
 	if h, ok := f.healthByID[id]; ok {
 		cp := *c
@@ -161,6 +197,9 @@ func (f *fakeDocker) StopContainer(_ context.Context, id string, _ int) error {
 }
 func (f *fakeDocker) StartContainer(_ context.Context, id string) error {
 	f.ops = append(f.ops, "start:"+id)
+	if f.hook != nil {
+		f.hook("start:" + id)
+	}
 	if err := f.fail("start", id); err != nil {
 		return err
 	}
@@ -169,25 +208,43 @@ func (f *fakeDocker) StartContainer(_ context.Context, id string) error {
 	}
 	return nil
 }
-func (f *fakeDocker) RemoveContainer(_ context.Context, id string, _ bool) error {
+func (f *fakeDocker) RemoveContainer(ctx context.Context, id string, _ bool) error {
 	f.ops = append(f.ops, "remove:"+id)
-	return f.fail("remove", id)
+	if err := f.fail("remove", id); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.removed = append(f.removed, id)
+	return nil
 }
-func (f *fakeDocker) RenameContainer(_ context.Context, id, newName string) error {
+func (f *fakeDocker) RenameContainer(ctx context.Context, id, newName string) error {
 	f.ops = append(f.ops, "rename:"+id+"->"+newName)
-	if err := f.fail("rename", id); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	lost := f.lostAck["rename:"+id+"->"+newName]
+	if err := f.failurePoints["rename:"+id+"->"+newName]; err != nil {
+		return err
+	}
+	if err := f.fail("rename", id); err != nil && !lost {
 		return err
 	}
 	// Update the indexed entry so subsequent lookups by new name work.
 	if c, ok := f.containers[id]; ok {
 		c.Name = "/" + newName
 	}
+	if lost {
+		return errors.New("rename ack lost")
+	}
 	return nil
 }
 func (f *fakeDocker) CreateContainer(_ context.Context, name string, cfg docker.CreateContainerConfig) (string, error) {
 	f.ops = append(f.ops, "create:"+name)
 	f.createCfgs = append(f.createCfgs, cfg)
-	if err := f.fail("create", name); err != nil {
+	lost := f.lostAck["create:"+name]
+	if err := f.fail("create", name); err != nil && !lost {
 		return "", err
 	}
 	newID := "new-" + name
@@ -199,6 +256,9 @@ func (f *fakeDocker) CreateContainer(_ context.Context, name string, cfg docker.
 		Config:  json.RawMessage(`{"Image":"new"}`),
 	}
 	f.created = append(f.created, createRecord{Name: name, Image: "new"})
+	if lost {
+		return "", errors.New("create ack lost")
+	}
 	return newID, nil
 }
 

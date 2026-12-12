@@ -104,6 +104,10 @@ type Updater struct {
 	// grace period. Tests only.
 	stopSettle time.Duration
 
+	// procRoot overrides /proc when reading bulwark's own network namespace
+	// owner (netnsOwnerID). Tests only.
+	procRoot string
+
 	// Verify, when non-nil, runs a supply-chain verification of the target image
 	// BEFORE the pull step (verify-before-pull, the verify-before-pull design). A block verdict aborts
 	// the update — the image is never pulled onto the host, and no side-effecting
@@ -451,7 +455,8 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// Once the parent may go down, its dependents lose their network: unless
 	// the update ends Applied they are restarted, and a failure to do so
 	// downgrades the outcome.
-	defer func() { u.settleDependents(&res, deps, logger) }()
+	stopFailed := false
+	defer func() { u.settleDependents(&res, deps, insp.ID, stopFailed, logger) }()
 
 	// --- 3. Stop the old container -----------------------------------------
 	logger.Info("updater: stopping old container", "container", originalName, "id", insp.ID)
@@ -460,6 +465,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		// context, a daemon error): the old container can be down. Restart
 		// it and confirm it runs. The data was not touched by the new image,
 		// so the snapshot is not needed; destroy it so it doesn't leak.
+		stopFailed = true
 		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("stop old: %w", err), true, logger)
 		return res
 	}
@@ -507,15 +513,14 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	}
 
 	// --- 7.5. Re-attach shared-network dependents to the new container ----
-	if len(deps) > 0 {
-		results, cause, undoErr := u.repointDependents(ctx, deps, newID, logger)
-		if cause != nil {
-			rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
-			finishRollback(&res, cause, joinRollbackErrs(undoErr, rbErr))
-			return res
-		}
-		res.Dependents = results
+	// Also re-lists right before the old parent is removed (race check).
+	results, cause, undoErr := u.repointDependents(ctx, insp, deps, newID, logger)
+	if cause != nil {
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+		finishRollback(&res, cause, joinRollbackErrs(undoErr, rbErr))
+		return res
 	}
+	res.Dependents = results
 
 	// --- 8. Cleanup: remove the preserved old container + snapshot --------
 	if err := u.Docker.RemoveContainer(ctx, insp.ID, true); err != nil {

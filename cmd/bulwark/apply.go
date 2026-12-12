@@ -266,6 +266,14 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			rec.record(r, p.action, p.eventType, p.detail)
 		}
 		if rec.dryRun {
+			if err := u.CheckDependents(ctx, r.Container.ID); err != nil {
+				// The real run would refuse this update: report the hold.
+				detail := "shared-network dependents: " + notifier.FailureReason(err)
+				out[r.Container.Name] = applyOutcome{Blocked: true, HoldReason: detail, OldImage: r.Container.Image, NewImage: r.Reference.String()}
+				logger.Warn("apply (dry-run): would be blocked", "container", r.Container.Name, "reason", detail)
+				rec.record(r, store.ActionApplyBlocked, api.EventApplyBlocked, detail)
+				continue
+			}
 			out[r.Container.Name] = applyOutcome{Success: true, NewImage: r.Reference.String(), OldImage: r.Container.Image}
 			logger.Info("apply (dry-run): would apply", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "snapshot_target", c.opts.SnapshotTarget,
 				"pre_update_hook", c.opts.PreUpdateHook, "post_update_hook", c.opts.PostUpdateHook, "rollback_hook", c.opts.RollbackHook)
@@ -277,7 +285,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			applyU = withPinnedVerifier(u)
 		}
 		oc := applyOne(ctx, idmap.substitute(r), applyU, rec, c.opts)
-		idmap.learn(r.Container.ID, oc)
+		if oc.Success {
+			idmap.learn(r.Container.ID, oc)
+		}
 		out[r.Container.Name] = oc
 		if !oc.Success && c.project != "" {
 			// Record this stack as failed so subsequent peers in the
@@ -478,6 +488,13 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		}
 		liveType = api.EventApplyRolledBack
 		logger.Warn("apply: rolled back", "container", r.Container.Name, "err", res.Err)
+	case res.DependentsBlocked:
+		// Nothing was touched: a hold, not a failure. (VerifyBlocked keeps
+		// its established failed audit action; a test pins it.)
+		ev.Action = store.ActionApplyBlocked
+		ev.Detail = oc.HoldReason
+		liveType = api.EventApplyBlocked
+		logger.Warn("apply: blocked", "container", r.Container.Name, "reason", oc.HoldReason)
 	default:
 		ev.Action = store.ActionAppliedFailed
 		if res.Err != nil {
