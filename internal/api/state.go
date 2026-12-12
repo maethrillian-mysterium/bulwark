@@ -205,13 +205,12 @@ func (h *StateHandler) Register(mux *http.ServeMux) {
 	}
 	if h.ConfigStore != nil {
 		// /settings + PATCH only need the configstore; they return
-		// the override payload directly. /effective also needs
-		// LoadedConfig so it can compute the merged tree.
+		// the override payload directly. /effective merges the overrides
+		// onto LoadedConfig, or onto the built-in defaults without one
+		// (what the daemon runs with then).
 		mux.HandleFunc("GET /api/v1/config/settings", h.authed(h.getSettings))
 		mux.HandleFunc("PATCH /api/v1/config/{section}", h.authed(h.csrfProtect(h.patchSettingsSection)))
-		if h.LoadedConfig != nil {
-			mux.HandleFunc("GET /api/v1/config/effective", h.authed(h.getEffectiveConfig))
-		}
+		mux.HandleFunc("GET /api/v1/config/effective", h.authed(h.getEffectiveConfig))
 	}
 	if h.SnapshotBackend != nil {
 		mux.HandleFunc("GET /api/v1/snapshots", h.authed(h.listSnapshots))
