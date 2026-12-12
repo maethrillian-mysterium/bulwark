@@ -35,10 +35,11 @@ func TestApply_HealthUnhealthy_FailsClosedWithFullRollback(t *testing.T) {
 		return docker.HealthUnhealthy
 	}
 	u := &Updater{
-		Docker:         fd,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 
@@ -72,10 +73,11 @@ func TestApply_LongStartPeriod_NotRolledBackPrematurely(t *testing.T) {
 	// No HEALTHCHECK status reported: acceptance is Running-through-grace.
 	fd.healthTimeline = func(i int) docker.HealthStatus { return docker.HealthNone }
 	u := &Updater{
-		Docker:         fd,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  5 * time.Millisecond, // < start_period; must be stretched
+		Docker:          fd,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   5 * time.Millisecond, // < start_period; must be stretched
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 

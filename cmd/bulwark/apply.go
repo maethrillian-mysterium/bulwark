@@ -502,7 +502,7 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		ev.Action = store.ActionApplied
 		ev.Detail = fmt.Sprintf("%s → %s", res.OldImage, res.NewImage)
 		liveType = api.EventApplySuccess
-		logger.Info("apply: success", "container", r.Container.Name, "new_id", res.NewContainerID)
+		logger.Info("apply: success", "container", r.Container.Name, "new_id", res.NewContainerID, "snapshot_retained", res.SnapshotRetained)
 	case oc.RolledBack:
 		ev.Action = store.ActionRolledBack
 		if res.Err != nil {

@@ -114,6 +114,20 @@ snapshots:
   # not be filesystem-recoverable. Configure a backend below, or explicitly
   # accept container-level rollback only by setting this true.
   allow_apply_without_backend: false
+  # How long the pre-update snapshot of a SUCCESSFUL update is kept, so the
+  # data can still be restored by hand (for Proxmox: the VM/LXC snapshot is
+  # the only restore point until then). It is destroyed at the first
+  # successful scan cycle that starts after the update AND once this
+  # duration has elapsed, whichever is later; it does not stay until you
+  # roll back. "0s" = destroy at the next successful cycle. Needs
+  # --data-dir (the retained snapshots are recorded there); without one the
+  # snapshot is destroyed immediately. Snapshots kept after a FAILED rollback
+  # are never auto-destroyed.
+  retention: 24h
+  # restic: bulwark only runs `restic forget <id>` (no --prune, which would
+  # outlive the destroy timeout on large/remote repos). Run `restic prune`
+  # yourself as part of your restic maintenance to reclaim the space.
+  # Pruning also happens only in cycles inside the maintenance window.
   restic:
     repository: ""
     password_file: ""
@@ -151,11 +165,20 @@ snapshots:
 # container's health status only once per HEALTHCHECK interval, so `threshold`
 # counts bulwark polls, not distinct health checks: with a 30s HEALTHCHECK
 # interval and a 2s poll, threshold 3 can be satisfied by one health result.
+#
+# A container WITHOUT a HEALTHCHECK is healthy only after it has stayed
+# Running with no restart for `stability_window` (and the grace period). A
+# restart-policy crash loop is a failed update for containers with or without
+# a HEALTHCHECK. If `timeout` is too short for the window, the window is
+# shortened for that update (with a warning) instead of refusing; raise
+# `timeout` to restore it. Only an explicitly set stability_window that does
+# not fit this config's timeout is refused at load.
 health:
-  timeout:      60s    # give up (and roll back) after this long (1s..1h)
+  timeout:      120s   # give up (and roll back) after this long (1s..1h)
   interval:     2s     # health poll cadence
   threshold:    1      # consecutive healthy polls required (>= 1)
   grace_period: 5s     # minimum wait for containers with no HEALTHCHECK
+  stability_window: 60s  # no-HEALTHCHECK containers: Running, no restart, this long (unset/"" = 60s)
 
 # Pre / post / rollback update hooks. Container labels
 # (bulwark.hook.pre-update, bulwark.hook.post-update,

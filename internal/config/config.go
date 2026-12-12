@@ -165,6 +165,13 @@ type PolicyConfig struct {
 
 type SnapshotsConfig struct {
 	Backend string `yaml:"backend"`
+	// Retention is how long the pre-update snapshot of a SUCCESSFUL update
+	// is kept (a duration, default "24h"; "0s" = destroy at the next
+	// successful scan cycle). The snapshot is destroyed at the first
+	// successful cycle that starts after it was taken AND once the
+	// retention has elapsed, whichever is later. Needs --data-dir; without
+	// one the snapshot is destroyed immediately as before.
+	Retention RetentionValue `yaml:"retention"`
 	// AllowApplyWithoutBackend permits `--apply` when Backend is
 	// "none". Default false: auto-applied SAFE updates would not be
 	// filesystem-recoverable without a snapshot backend, so Bulwark
@@ -215,6 +222,12 @@ type HealthConfig struct {
 	Interval    string `yaml:"interval"`
 	Threshold   int    `yaml:"threshold"`
 	GracePeriod string `yaml:"grace_period"`
+	// StabilityWindow is how long a container WITHOUT a HEALTHCHECK must
+	// stay Running with no restart before it counts as healthy (default
+	// "60s" when unset or empty). An explicit value must satisfy
+	// timeout > stability_window + 2*interval (strictly); the default is
+	// clamped to the timeout at run time.
+	StabilityWindow string `yaml:"stability_window"`
 }
 
 type NotificationsConfig struct {
@@ -494,10 +507,11 @@ func Defaults() *Config {
 	// Health defaults equal the updater's built-in behaviour and the
 	// --health-timeout flag default, so loading a config never changes
 	// behaviour unless the operator sets a value.
-	c.Health.Timeout = "60s"
+	c.Health.Timeout = "120s"
 	c.Health.Interval = "2s"
 	c.Health.Threshold = 1
 	c.Health.GracePeriod = "5s"
+	c.Snapshots.Retention = "24h"
 	c.API.Enabled = true
 	c.API.Listen = ":8080"
 	c.API.Auth.Type = "none"
@@ -572,6 +586,9 @@ func (c *Config) Validate() error {
 		if level := types.ParseRiskLevel(ov.RiskOverride); level == types.RiskUnknown {
 			return fmt.Errorf("overrides.stacks.%s.risk_override %q is invalid", stack, ov.RiskOverride)
 		}
+	}
+	if _, err := c.SnapshotRetention(); err != nil {
+		return err
 	}
 	switch strings.ToLower(c.Snapshots.Backend) {
 	case "", "none", "zfs", "btrfs", "lvm", "restic", "volume":

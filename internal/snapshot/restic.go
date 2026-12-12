@@ -42,6 +42,31 @@ func NewRestic(repo, passwordFile string, r Runner) *ResticBackend {
 
 func (b *ResticBackend) Name() string { return "restic" }
 
+// Identity is the repository location with any credentials removed: URL
+// userinfo ("rest:https://user:pw@host/") and the user of an "sftp:user@host:"
+// repository are dropped. The password file is never part of it.
+func (b *ResticBackend) Identity() string { return scrubResticRepo(b.Repo) }
+
+// scrubResticRepo removes credentials from a repository string. Parsing the
+// authority is fragile (a password may contain a raw '/'), so the rule is
+// purely positional: when the string contains '@', everything between the
+// scheme prefix ("rest:https://", "sftp:", "s3:") and the LAST '@',
+// inclusive, is dropped; nothing that preceded the last '@' is kept. A
+// plain local path (leading '/' or '.') carries no credentials and is kept.
+func scrubResticRepo(repo string) string {
+	at := strings.LastIndexByte(repo, '@')
+	if at < 0 || strings.HasPrefix(repo, "/") || strings.HasPrefix(repo, ".") {
+		return repo
+	}
+	prefix := ""
+	if i := strings.Index(repo, "://"); i >= 0 && i < at {
+		prefix = repo[:i+3]
+	} else if c := strings.IndexByte(repo, ':'); c >= 0 && c < at {
+		prefix = repo[:c+1]
+	}
+	return prefix + repo[at+1:]
+}
+
 // Available reports whether the restic binary exists on PATH AND the
 // backend has both a repository and password file configured. We don't
 // dial the repository here — that requires network/filesystem access we
@@ -115,17 +140,17 @@ func (b *ResticBackend) Restore(ctx context.Context, id string) error {
 	return nil
 }
 
-// Destroy runs `restic forget <id> --prune`. Without --prune the
-// snapshot reference is removed but the underlying data is retained
-// until the next prune; for routine cleanup we want the storage back
-// immediately.
+// Destroy runs `restic forget <id>` WITHOUT --prune: pruning a large or
+// remote repository routinely outlives the caller's destroy timeout and the
+// killed prune never reclaims space. Bulwark only forgets the snapshot; the
+// operator's own restic maintenance must run `restic prune` (or
+// `forget --prune`) to release the storage.
 func (b *ResticBackend) Destroy(ctx context.Context, id string) error {
 	if id == "" {
 		return fmt.Errorf("restic: snapshot id is required")
 	}
 	args := append(b.repoArgs(),
 		"forget", id,
-		"--prune",
 	)
 	if _, err := b.Runner.Run(ctx, "restic", args...); err != nil {
 		return fmt.Errorf("restic: forget %s: %w", id, err)

@@ -91,7 +91,7 @@ Flags:`)
 	noInitialScan := fs.Bool("no-initial-scan", false, "skip the immediate scan at startup")
 	apply := fs.Bool("apply", false, "auto-apply qualifying updates: digests approved via `bulwark queue approve`, plus SAFE updates with a verified trusted signature; every candidate must clear the verify gate (on by default with --apply); BREAKING never auto-applies")
 	dryRun := fs.Bool("dry-run", false, "with --apply, log what would be applied without actually pulling/recreating containers")
-	healthTimeout := fs.Duration("health-timeout", 60*time.Second, "how long to wait for the recreated container to become healthy before rolling back")
+	healthTimeout := fs.Duration("health-timeout", 120*time.Second, "how long to wait for the recreated container to become healthy before rolling back")
 	all := fs.Bool("all", false, "include stopped containers in scans")
 	skipNotes := fs.Bool("no-fetch-notes", false, "skip GitHub release-notes fetch during scans")
 	githubTokenDefault, err := config.SecretEnv("BULWARK_GITHUB_TOKEN")
@@ -296,9 +296,9 @@ Flags:`)
 	if *apply {
 		if dc, ok := dockerClient.(*docker.Client); ok {
 			var err error
-			upd, err = newApplyUpdater(dc, snapBackend, loaded, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
+			upd, err = newApplyUpdater(dc, snapBackend, loaded, *dataDir, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
 			if err != nil {
-				return fmt.Errorf("run: health settings: %w", err)
+				return fmt.Errorf("run: apply updater: %w", err)
 			}
 		} else if deps.Updater != nil {
 			upd = deps.Updater
@@ -961,6 +961,9 @@ func (h healthResolved) applyTo(u *updater.Updater) {
 	}
 	if h.Threshold > 0 {
 		u.HealthThreshold = h.Threshold
+	}
+	if h.StabilityWindow > 0 {
+		u.StabilityWindow = h.StabilityWindow
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func newTestClient(handler http.Handler) (*Client, *httptest.Server) {
@@ -284,5 +285,40 @@ func TestNewCreateConfigFromInspect_NoNetworksProducesNilNetCfg(t *testing.T) {
 	}
 	if len(cfg.NetworkingConfig) != 0 {
 		t.Errorf("NetworkingConfig = %s, want empty when Networks is null", cfg.NetworkingConfig)
+	}
+}
+
+func TestInspectContainer_RestartFields(t *testing.T) {
+	body := `{"Id":"abc","Name":"/app","RestartCount":3,
+		"State":{"Running":true,"Restarting":true,"StartedAt":"2026-05-01T09:00:01.5Z"}}`
+	c, srv := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	got, err := c.InspectContainer(context.Background(), "abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RestartCount != 3 || !got.Restarting || !got.Running {
+		t.Errorf("restart fields: %+v", got)
+	}
+	want := time.Date(2026, 5, 1, 9, 0, 1, 500000000, time.UTC)
+	if !got.StartedAt.Equal(want) {
+		t.Errorf("StartedAt = %v, want %v", got.StartedAt, want)
+	}
+}
+
+func TestInspectContainer_ZeroStartedAtIsZero(t *testing.T) {
+	body := `{"Id":"abc","State":{"StartedAt":"0001-01-01T00:00:00Z"}}`
+	c, srv := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	got, err := c.InspectContainer(context.Background(), "abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.StartedAt.IsZero() {
+		t.Errorf("StartedAt = %v, want zero", got.StartedAt)
 	}
 }
