@@ -56,6 +56,22 @@ type Client struct {
 	// version documents. Empty sends unversioned paths (the daemon's
 	// newest API); only tests and GET /version itself do that.
 	APIVersion string
+
+	// basicAuth is userinfo taken out of the host, sent as an
+	// Authorization header so it never appears in a URL, a log line or an
+	// error (Go's URL errors mask only the password part).
+	basicAuth *url.Userinfo
+}
+
+// splitUserinfo removes userinfo from a base URL.
+func splitUserinfo(base string) (string, *url.Userinfo) {
+	u, err := url.Parse(base)
+	if err != nil || u.User == nil {
+		return base, nil
+	}
+	ui := u.User
+	u.User = nil
+	return strings.TrimRight(u.String(), "/"), ui
 }
 
 // New returns a Client configured to talk to Docker without TLS. The host
@@ -91,15 +107,13 @@ func newClient(host string, tc *tls.Config) *Client {
 		if tc != nil {
 			scheme = "https://"
 		}
-		return &Client{
-			HTTPClient: &http.Client{Transport: tcpTransport(tc)},
-			BaseURL:    scheme + strings.TrimRight(strings.TrimPrefix(host, "tcp://"), "/"),
-		}
+		c := &Client{HTTPClient: &http.Client{Transport: tcpTransport(tc)}}
+		c.BaseURL, c.basicAuth = splitUserinfo(scheme + strings.TrimRight(strings.TrimPrefix(host, "tcp://"), "/"))
+		return c
 	case strings.HasPrefix(host, "http://"), strings.HasPrefix(host, "https://"):
-		return &Client{
-			HTTPClient: &http.Client{Transport: tcpTransport(tc)},
-			BaseURL:    strings.TrimRight(host, "/"),
-		}
+		c := &Client{HTTPClient: &http.Client{Transport: tcpTransport(tc)}}
+		c.BaseURL, c.basicAuth = splitUserinfo(strings.TrimRight(host, "/"))
+		return c
 	}
 	// Unix-socket transport (production default). The "unix://" scheme, if
 	// present, is stripped to the bare socket path.
@@ -234,6 +248,10 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	if c.basicAuth != nil {
+		pw, _ := c.basicAuth.Password()
+		req.SetBasicAuth(c.basicAuth.Username(), pw)
+	}
 	// Docker Engine 29.x rejects a request that carries a body without a
 	// parseable Content-Type ("400 malformed Content-Type header ():
 	// mime: no media type"). Every body Bulwark sends is JSON. NewRequest

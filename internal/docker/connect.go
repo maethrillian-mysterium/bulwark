@@ -77,9 +77,12 @@ type Endpoint struct {
 // Redacted is Host with its whole userinfo masked, for logs and errors (an
 // https://user:token@proxy host sends the userinfo as basic auth, and a
 // token can sit in the user part alone).
-func (ep Endpoint) Redacted() string { return redactHost(ep.Host) }
+func (ep Endpoint) Redacted() string { return RedactHost(ep.Host) }
 
-func redactHost(h string) string {
+// RedactHost masks the userinfo of a Docker host URL ("https://tok@h" ->
+// "https://xxxxx@h"). An "@" in the path (unix:///run/user@1000/...) is
+// left alone.
+func RedactHost(h string) string {
 	scheme, rest, ok := strings.Cut(h, "://")
 	if !ok {
 		return h
@@ -97,7 +100,7 @@ func redactHost(h string) string {
 }
 
 // hasUserinfo reports whether h carries credentials in its authority.
-func hasUserinfo(h string) bool { return redactHost(h) != h }
+func hasUserinfo(h string) bool { return RedactHost(h) != h }
 
 // ErrEndpointConfig is returned (wrapped) when the endpoint or its TLS
 // settings are wrong: an unreadable CA, an unsupported scheme, a context

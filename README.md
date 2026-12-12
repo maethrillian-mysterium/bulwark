@@ -256,6 +256,8 @@ credentials in a `tcp://` or `http://` host without TLS. Stricter than the CLI:
 a `DOCKER_TLS_VERIFY` left in the environment while the host is a Unix socket
 is an error, not ignored. A wrong endpoint or TLS setting stops every command
 at startup; only an unreachable daemon lets `serve` start without Docker.
+A mistyped host name, port or socket path looks the same as a daemon that is
+down, so `serve` only warns about it: check the startup log line.
 
 The **recommended** pattern, shown in
 [`docker-compose.example.yaml`](docker-compose.example.yaml), places a

@@ -34,3 +34,14 @@ func TestValidateDocker(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateDocker_RedactsHost(t *testing.T) {
+	_, err := Load(writeTemp(t, "docker:\n  host: http://tok-notreal@192.0.2.10:2375\n  tls:\n    enabled: true\n"))
+	if err == nil || strings.Contains(err.Error(), "tok-notreal") {
+		t.Fatalf("err = %v", err)
+	}
+	_, err = Load(writeTemp(t, "docker:\n  host: unix:///run/user@1000/docker.sock\n  tls:\n    enabled: true\n"))
+	if err == nil || !strings.Contains(err.Error(), "unix:///run/user@1000/docker.sock") {
+		t.Fatalf("a path @ should not be masked: %v", err)
+	}
+}

@@ -591,8 +591,8 @@ func TestRedactHost(t *testing.T) {
 		"/var/run/docker.sock":              "/var/run/docker.sock",
 	}
 	for in, want := range cases {
-		if got := redactHost(in); got != want {
-			t.Errorf("redactHost(%q) = %q, want %q", in, got, want)
+		if got := RedactHost(in); got != want {
+			t.Errorf("RedactHost(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
@@ -606,5 +606,33 @@ func TestResolve_RefusesCredentialsOverPlaintext(t *testing.T) {
 	}
 	if _, err := ResolveEndpoint(ConnectOptions{Host: "tcp://tok@192.0.2.10:2376", TLS: &TLSFiles{}, Getenv: env(nil)}); err != nil {
 		t.Errorf("credentials over TLS should be allowed: %v", err)
+	}
+}
+
+func TestConnect_UserinfoNeverInURLAndSentAsBasicAuth(t *testing.T) {
+	tok := "tok-" + "notreal"
+	// Unreachable: the transport error must not carry the token.
+	_, _, _, err := Connect(context.Background(), ConnectOptions{Host: "https://" + tok + "@127.0.0.1:1", Getenv: env(nil)})
+	if err == nil || strings.Contains(err.Error(), tok) {
+		t.Fatalf("token leaked or no error: %v", err)
+	}
+	// Reachable: the userinfo arrives as an Authorization header.
+	var gotUser, gotPass string
+	var gotOK bool
+	fd := &fakeDaemon{version: dockerVersion("1.47", "1.24")}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUser, gotPass, gotOK = r.BasicAuth()
+		fd.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	c := New("http://ops:" + tok + "@" + strings.TrimPrefix(srv.URL, "http://"))
+	if strings.Contains(c.BaseURL, tok) {
+		t.Fatalf("BaseURL kept the credentials: %s", c.BaseURL)
+	}
+	if _, err := c.Negotiate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !gotOK || gotUser != "ops" || gotPass != tok {
+		t.Errorf("basic auth = %v %q", gotOK, gotUser)
 	}
 }
