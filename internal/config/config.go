@@ -205,7 +205,8 @@ type HealthConfig struct {
 	GracePeriod string `yaml:"grace_period"`
 	// StabilityWindow is how long a container WITHOUT a HEALTHCHECK must
 	// stay Running with no restart before it counts as healthy (default
-	// "60s"). Must be shorter than timeout.
+	// "60s" when unset or empty). An explicit value must be shorter than
+	// timeout; the default is clamped to the timeout at run time.
 	StabilityWindow string `yaml:"stability_window"`
 }
 
@@ -463,7 +464,6 @@ func Defaults() *Config {
 	c.Health.Interval = "2s"
 	c.Health.Threshold = 1
 	c.Health.GracePeriod = "5s"
-	c.Health.StabilityWindow = "60s"
 	c.Snapshots.Retention = "24h"
 	c.API.Enabled = true
 	c.API.Listen = ":8080"

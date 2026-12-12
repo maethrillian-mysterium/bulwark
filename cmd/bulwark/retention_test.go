@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 	"time"
 
+	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/snapshot"
 	"github.com/ranklancer/bulwark/internal/updater"
 )
@@ -79,4 +83,116 @@ func TestPruneRetainedSnapshots_CycleRules(t *testing.T) {
 	}
 	// No store: no-op, no panic.
 	pruneRetainedSnapshots(context.Background(), scanCycleConfig{Apply: true, Updater: &updater.Updater{}}, res, slog.Default())
+}
+
+// hookDocker is a scanner DockerLister whose listing runs a hook (to model
+// work done mid-cycle) and can fail (a scan error).
+type hookDocker struct {
+	fakeDocker
+	hook func()
+	err  error
+}
+
+func (h *hookDocker) ListContainers(ctx context.Context, all bool) ([]docker.Container, error) {
+	if h.hook != nil {
+		h.hook()
+	}
+	if h.err != nil {
+		return nil, h.err
+	}
+	return h.fakeDocker.ListContainers(ctx, all)
+}
+
+// cycleFixture runs runScanCycle with an apply-enabled updater (real
+// RetentionStore + recording backend) and an old retained record.
+func cycleFixture(t *testing.T, dock *hookDocker, retention time.Duration, cycleNow time.Time) (*destroyRecorder, *updater.RetentionStore, error) {
+	t.Helper()
+	rec := &destroyRecorder{}
+	store := updater.NewRetentionStore(t.TempDir())
+	if err := store.Put(updater.RetainedSnapshot{Container: "old", SnapshotID: "snap-old", Backend: "rec", RetainedAt: cycleNow.Add(-48 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	u := &updater.Updater{Snapshots: rec, Retention: store, SnapshotRetention: retention, Now: func() time.Time { return cycleNow }}
+	cfgc := config.Defaults()
+	scn := &scanner.Scanner{Docker: dock, Registry: &fakeRegistry{}, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfgc}
+	_, err := runScanCycle(context.Background(), scanCycleConfig{
+		Scanner: scn, Updater: u, Apply: true, Now: func() time.Time { return cycleNow }, Logger: slog.Default(),
+	})
+	return rec, store, err
+}
+
+// (a) A successful apply cycle destroys an earlier record past retention.
+func TestRunScanCycle_PrunesReleasedRecord(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	rec, store, err := cycleFixture(t, &hookDocker{}, time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.destroyed) != 1 || rec.destroyed[0] != "snap-old" {
+		t.Fatalf("destroyed = %v, want snap-old", rec.destroyed)
+	}
+	if recs, _ := store.List(); len(recs) != 0 {
+		t.Errorf("record not removed: %v", recs)
+	}
+}
+
+// (b) A cycle whose scan errors never prunes.
+func TestRunScanCycle_ScanErrorKeepsRecord(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	rec, store, err := cycleFixture(t, &hookDocker{err: errors.New("docker down")}, time.Hour, now)
+	if err == nil {
+		t.Fatal("want the scan error")
+	}
+	if len(rec.destroyed) != 0 {
+		t.Fatalf("destroyed %v after a failed scan", rec.destroyed)
+	}
+	if recs, _ := store.List(); len(recs) != 1 {
+		t.Errorf("record dropped: %v", recs)
+	}
+}
+
+// (c) A record created during the current cycle is kept even with zero
+// retention.
+func TestRunScanCycle_KeepsRecordCreatedThisCycle(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	var store *updater.RetentionStore
+	dock := &hookDocker{}
+	dock.hook = func() {
+		_ = store.Put(updater.RetainedSnapshot{Container: "new", SnapshotID: "snap-new", Backend: "rec", RetainedAt: now})
+	}
+	rec := &destroyRecorder{}
+	store = updater.NewRetentionStore(t.TempDir())
+	u := &updater.Updater{Snapshots: rec, Retention: store, SnapshotRetention: 0, Now: func() time.Time { return now.Add(time.Minute) }}
+	cfgc := config.Defaults()
+	scn := &scanner.Scanner{Docker: dock, Registry: &fakeRegistry{}, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfgc}
+	if _, err := runScanCycle(context.Background(), scanCycleConfig{Scanner: scn, Updater: u, Apply: true, Now: func() time.Time { return now }, Logger: slog.Default()}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.destroyed) != 0 {
+		t.Fatalf("destroyed the current cycle's record: %v", rec.destroyed)
+	}
+	if recs, _ := store.List(); len(recs) != 1 {
+		t.Errorf("records = %v", recs)
+	}
+}
+
+// The constructor shared by `run` and `scan --apply` attaches the retention
+// store when --data-dir is set, and only then.
+func TestNewApplyUpdater_AttachesRetention(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Snapshots.Retention = "12h"
+	withDir, err := newApplyUpdater(&docker.Client{}, nil, cfg, t.TempDir(), 120*time.Second, false, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withDir.Retention == nil || withDir.SnapshotRetention != 12*time.Hour {
+		t.Errorf("data dir set: Retention=%v window=%v", withDir.Retention, withDir.SnapshotRetention)
+	}
+	noDir, err := newApplyUpdater(&docker.Client{}, nil, cfg, "", 120*time.Second, false, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noDir.Retention != nil {
+		t.Error("retention attached without a data dir")
+	}
 }

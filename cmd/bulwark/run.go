@@ -294,12 +294,9 @@ Flags:`)
 	if *apply {
 		if dc, ok := dockerClient.(*docker.Client); ok {
 			var err error
-			upd, err = newApplyUpdater(dc, snapBackend, loaded, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
+			upd, err = newApplyUpdater(dc, snapBackend, loaded, *dataDir, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
 			if err != nil {
-				return fmt.Errorf("run: health settings: %w", err)
-			}
-			if err := attachRetention(upd, *dataDir, loaded, logger); err != nil {
-				return fmt.Errorf("run: %w", err)
+				return fmt.Errorf("run: apply updater: %w", err)
 			}
 		} else if deps.Updater != nil {
 			upd = deps.Updater

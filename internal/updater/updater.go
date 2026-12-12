@@ -509,7 +509,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		// `docker rm` it manually. Surface as a non-fatal warning.
 		logger.Warn("updater: failed to remove preserved old container", "id", insp.ID, "err", err)
 	}
-	u.retainSnapshot(ctx, &res, originalName, logger)
+	u.retainSnapshot(ctx, &res, originalName, opts.SnapshotTarget, logger)
 
 	// --- 9. Post-update hook -----------------------------------------------
 	// The new container is healthy, the old has been cleaned up. Failure
@@ -949,14 +949,6 @@ func (u *Updater) checkHealthTimeoutOverride(timeout time.Duration) error {
 	if timeout <= grace {
 		return fmt.Errorf("bulwark.health.timeout %s is not longer than the startup grace %s; refusing to update (it would always roll back)", timeout, grace)
 	}
-	window := u.stabilityWindow()
-	need := window
-	if grace > need {
-		need = grace
-	}
-	if timeout <= need+interval {
-		return fmt.Errorf("bulwark.health.timeout %s is not longer than the health stability window %s plus one health.interval (%s); refusing to update (a container without a HEALTHCHECK would always roll back)", timeout, window, interval)
-	}
 	return nil
 }
 
@@ -967,6 +959,24 @@ const defaultStabilityWindow = 60 * time.Second
 // defaultHealthTimeout is the health wait when Updater.HealthTimeout is
 // unset: it must outlast the default stability window plus the startup grace.
 const defaultHealthTimeout = 120 * time.Second
+
+// effectiveStabilityWindow is the stability window an apply really uses:
+// the configured window, shortened to timeout-2*interval when the timeout is
+// too short to hold it (two polls of slack, because polls drift and the
+// accepting poll must still land before the deadline). The window only applies to containers without a
+// HEALTHCHECK and must never turn an existing timeout into a guaranteed
+// rollback, so an over-long window is clamped (clamped=true) rather than
+// refused. The result is never negative.
+func effectiveStabilityWindow(window, timeout, interval time.Duration) (eff time.Duration, clamped bool) {
+	maxWin := timeout - 2*interval
+	if maxWin < 0 {
+		maxWin = 0
+	}
+	if window > maxWin {
+		return maxWin, true
+	}
+	return window, false
+}
 
 func (u *Updater) stabilityWindow() time.Duration {
 	if u.StabilityWindow > 0 {
@@ -1056,7 +1066,15 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 	graceUntil := now().Add(grace)
 	var lastStatus docker.HealthStatus
 	healthyRun := 0 // consecutive healthy polls (health.threshold)
-	window := u.stabilityWindow()
+	window, clamped := effectiveStabilityWindow(u.stabilityWindow(), timeout, interval)
+	if clamped {
+		wl := u.Logger
+		if wl == nil {
+			wl = slog.Default()
+		}
+		wl.Warn("updater: health.stability_window is longer than the health timeout allows; using a shorter window for this update (raise health.timeout to restore it)",
+			"configured_window", u.stabilityWindow().String(), "effective_window", window.String(), "timeout", timeout.String(), "interval", interval.String())
+	}
 	var watch restartWatch
 
 	for {

@@ -272,9 +272,10 @@ func TestResolveHealth_CrossChecksResolvedValues(t *testing.T) {
 	if _, err := resolveHealth(cfg, 100*time.Second, true); err != nil {
 		t.Errorf("flag 100s: %v", err)
 	}
-	// 60s fits interval*threshold but not the default 60s stability window.
-	if _, err := resolveHealth(cfg, 60*time.Second, true); err == nil || !strings.Contains(err.Error(), "stability_window") {
-		t.Errorf("flag 60s with the default stability window: err = %v, want a stability_window refusal", err)
+	// 60s fits interval*threshold; the default 60s stability window no
+	// longer refuses it (the updater clamps the window instead).
+	if hr, err := resolveHealth(cfg, 60*time.Second, true); err != nil || hr.Timeout != 60*time.Second {
+		t.Errorf("--health-timeout 60s with the default stability window: %v (timeout %v), want accepted", err, hr.Timeout)
 	}
 	if _, err := resolveHealth(nil, 3*time.Second, true); err == nil {
 		t.Error("flag 3s <= default 5s grace: want error")

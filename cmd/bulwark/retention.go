@@ -30,9 +30,11 @@ func attachRetention(u *updater.Updater, dataDir string, loaded *config.Config, 
 // pruneRetainedSnapshots runs after a scan cycle that completed without
 // error (runScanCycle returns early on a scan error) and destroys the
 // retained snapshots the policy has released. A container whose update did
-// not apply this cycle (rolled back or failed) keeps its earlier record:
-// that snapshot may still be its last good state. Failures are logged and
-// retried next cycle; they never fail the scan.
+// not apply this cycle (rolled back or failed) keeps its earlier record
+// only through this cycle: that snapshot may still be its last good state
+// while the update is in doubt. Once a later cycle succeeds and the
+// retention has elapsed, the record is destroyed like any other. Failures
+// are logged and retried next cycle; they never fail the scan.
 func pruneRetainedSnapshots(ctx context.Context, cfg scanCycleConfig, res scanCycleResult, logger *slog.Logger) {
 	if !cfg.Apply || cfg.DryRun || cfg.Updater == nil || cfg.Updater.Retention == nil {
 		return

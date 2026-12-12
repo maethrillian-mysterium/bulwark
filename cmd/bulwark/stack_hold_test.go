@@ -204,7 +204,7 @@ func TestNewApplyUpdater_LoadsMountTable(t *testing.T) {
 	loadMountTable = func() (*detect.MountTable, error) { return want, nil }
 	t.Cleanup(func() { loadMountTable = prev })
 
-	u, err := newApplyUpdater(&docker.Client{}, snapshot.NewZFS(snapshot.NewFakeRunner()), nil, 120*time.Second, false, slog.Default())
+	u, err := newApplyUpdater(&docker.Client{}, snapshot.NewZFS(snapshot.NewFakeRunner()), nil, "", 120*time.Second, false, slog.Default())
 	if err != nil {
 		t.Fatalf("newApplyUpdater: %v", err)
 	}
@@ -220,7 +220,7 @@ func TestNewApplyUpdater_MountTableErrorIsNotFatal(t *testing.T) {
 	loadMountTable = func() (*detect.MountTable, error) { return nil, errors.New("no /proc") }
 	t.Cleanup(func() { loadMountTable = prev })
 
-	u, err := newApplyUpdater(&docker.Client{}, nil, nil, 120*time.Second, false, slog.Default())
+	u, err := newApplyUpdater(&docker.Client{}, nil, nil, "", 120*time.Second, false, slog.Default())
 	if err != nil || u == nil || u.MountTable != nil {
 		t.Fatalf("got u=%v err=%v, want an updater with no mount table", u, err)
 	}

@@ -118,6 +118,9 @@ func (c *Config) HealthSettings() (HealthSettings, error) {
 	if hs.StabilityWindow, err = parsePositiveDuration("health.stability_window", c.Health.StabilityWindow); err != nil {
 		return hs, err
 	}
+	if hs.StabilityWindow == 0 {
+		hs.StabilityWindow = DefaultStabilityWindow // unset or "" = the default
+	}
 	if c.Health.Threshold < 0 {
 		return hs, fmt.Errorf("health.threshold %d must not be negative", c.Health.Threshold)
 	}
@@ -132,7 +135,26 @@ func (c *Config) validateHealth() error {
 	}
 	// Config-only validation checks the grace period only when it is set
 	// explicitly; the built-in default is checked on resolved values at startup.
-	return checkHealth(hs, false)
+	if err := checkHealth(hs, false); err != nil {
+		return err
+	}
+	// The stability window is a no-HEALTHCHECK concept and must never brick an
+	// existing config, so only an EXPLICIT window that cannot fit the
+	// config's own timeout is refused here. The built-in default window is
+	// clamped to the timeout at run time (with a warning) instead.
+	if strings.TrimSpace(c.Health.StabilityWindow) != "" {
+		timeout, interval := hs.Timeout, hs.Interval
+		if timeout == 0 {
+			timeout = defaultHealthTimeout
+		}
+		if interval == 0 {
+			interval = defaultHealthInterval
+		}
+		if timeout <= hs.StabilityWindow+interval {
+			return fmt.Errorf("health.stability_window (%s) plus one health.interval (%s) must be shorter than health.timeout (%s), otherwise every update of a container without a HEALTHCHECK would be rolled back; raise health.timeout or lower health.stability_window", hs.StabilityWindow, interval, timeout)
+		}
+	}
+	return nil
 }
 
 // CheckHealthCombination cross-checks resolved health values (zero = the
@@ -143,10 +165,6 @@ func CheckHealthCombination(hs HealthSettings) error { return checkHealth(hs, tr
 
 func checkHealth(hs HealthSettings, defaultGrace bool) error {
 	timeout, interval, threshold, grace := hs.Timeout, hs.Interval, hs.Threshold, hs.GracePeriod
-	window := hs.StabilityWindow
-	if window == 0 && defaultGrace {
-		window = DefaultStabilityWindow
-	}
 	if timeout == 0 {
 		timeout = defaultHealthTimeout
 	}
@@ -165,18 +183,6 @@ func checkHealth(hs HealthSettings, defaultGrace bool) error {
 	}
 	if grace != 0 && grace >= timeout {
 		return fmt.Errorf("health.grace_period (%s) must be shorter than health.timeout (%s), otherwise every update would be rolled back", grace, timeout)
-	}
-	if window != 0 {
-		// A container without a HEALTHCHECK is accepted only after
-		// max(grace, window) of stable running plus a poll; a timeout that
-		// does not cover that would roll back every such update.
-		need := window
-		if grace > need {
-			need = grace
-		}
-		if timeout <= need+interval {
-			return fmt.Errorf("health.stability_window (%s) plus one health.interval (%s) must be shorter than health.timeout (%s), otherwise every update of a container without a HEALTHCHECK would be rolled back; raise health.timeout or lower health.stability_window", window, interval, timeout)
-		}
 	}
 	return nil
 }

@@ -12,6 +12,8 @@ import (
 	"sort"
 	"syscall"
 	"time"
+
+	"github.com/ranklancer/bulwark/internal/snapshot"
 )
 
 // retentionFile and retentionLock are the names under the data dir.
@@ -24,12 +26,24 @@ const (
 	retainedDestroyTimeout = 2 * time.Minute
 )
 
+// retainedPruneBudget bounds one whole prune pass (besides the per-destroy
+// timeout); records not reached stay for the next cycle. A var so tests can
+// shrink it.
+var retainedPruneBudget = 5 * time.Minute
+
 // RetainedSnapshot is one pre-update snapshot of a successful update that is
 // kept (not destroyed) until the retention policy releases it.
 type RetainedSnapshot struct {
-	Container  string    `json:"container"`
-	SnapshotID string    `json:"snapshot_id"`
-	Backend    string    `json:"backend"`
+	Container  string `json:"container"`
+	SnapshotID string `json:"snapshot_id"`
+	Backend    string `json:"backend"`
+	// Identity is the backend's credential-free target identity (see
+	// snapshot.Identifier); empty when the backend has none. A prune never
+	// destroys through a backend whose identity differs.
+	Identity string `json:"identity,omitempty"`
+	// Target is the SnapshotTarget the snapshot was taken of; used to ask
+	// the backend whether the snapshot still exists when Destroy fails.
+	Target     string    `json:"target,omitempty"`
 	RetainedAt time.Time `json:"retained_at"`
 }
 
@@ -191,6 +205,15 @@ func (s *RetentionStore) write(d retentionDoc) error {
 		cleanup()
 		return fmt.Errorf("retention: rename: %w", err)
 	}
+	// fsync the directory so the rename itself survives a crash.
+	dir, err := os.Open(filepath.Dir(s.path)) // #nosec G304 -- the data dir
+	if err != nil {
+		return fmt.Errorf("retention: open dir: %w", err)
+	}
+	defer func() { _ = dir.Close() }()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("retention: sync dir: %w", err)
+	}
 	return nil
 }
 
@@ -198,7 +221,7 @@ func (s *RetentionStore) write(d retentionDoc) error {
 // the pre-update snapshot of an applied update is recorded for retention
 // instead. It never leaks an unrecorded snapshot: with no store, or when
 // recording fails, the snapshot is destroyed now, exactly as before.
-func (u *Updater) retainSnapshot(ctx context.Context, res *Result, container string, logger *slog.Logger) {
+func (u *Updater) retainSnapshot(ctx context.Context, res *Result, container, target string, logger *slog.Logger) {
 	if u.Snapshots == nil || res.SnapshotID == "" {
 		return
 	}
@@ -211,7 +234,11 @@ func (u *Updater) retainSnapshot(ctx context.Context, res *Result, container str
 		Container:  container,
 		SnapshotID: res.SnapshotID,
 		Backend:    u.Snapshots.Name(),
+		Target:     target,
 		RetainedAt: u.now().UTC(),
+	}
+	if id, ok := u.Snapshots.(snapshot.Identifier); ok {
+		rec.Identity = id.Identity()
 	}
 	if err := u.Retention.Put(rec); err != nil {
 		logger.Warn("updater: could not record the snapshot for retention; destroying it now", "id", res.SnapshotID, "err", err)
@@ -255,7 +282,12 @@ func (u *Updater) PruneRetainedSnapshotsSkipping(ctx context.Context, cycleStart
 	}
 	now := u.now()
 	var errs []error
-	for _, r := range recs {
+	budgetEnd := time.Now().Add(retainedPruneBudget)
+	for i, r := range recs {
+		if time.Now().After(budgetEnd) {
+			logger.Warn("updater: retained-snapshot prune budget used up; the remaining records stay for the next cycle", "budget", retainedPruneBudget.String(), "remaining", len(recs)-i)
+			break
+		}
 		if !r.RetainedAt.Before(cycleStart) || now.Sub(r.RetainedAt) < u.SnapshotRetention {
 			continue
 		}
@@ -268,9 +300,20 @@ func (u *Updater) PruneRetainedSnapshotsSkipping(ctx context.Context, cycleStart
 				"container", r.Container, "id", r.SnapshotID, "backend", r.Backend)
 			continue
 		}
+		if id, ok := u.Snapshots.(snapshot.Identifier); ok {
+			if cur := id.Identity(); r.Identity != "" && cur != r.Identity {
+				logger.Warn("updater: retained snapshot belongs to a different backend target; keeping the record (clean it up by hand)",
+					"container", r.Container, "id", r.SnapshotID, "recorded_identity", r.Identity, "configured_identity", cur)
+				continue
+			}
+		}
 		dctx, cancel := context.WithTimeout(ctx, retainedDestroyTimeout)
 		derr := u.Snapshots.Destroy(dctx, r.SnapshotID)
 		cancel()
+		if derr != nil && u.snapshotGone(ctx, r) {
+			logger.Info("updater: retained snapshot already gone; dropping its record", "container", r.Container, "id", r.SnapshotID)
+			derr = nil
+		}
 		if derr != nil {
 			logger.Warn("updater: failed to destroy retained snapshot; will retry next cycle", "container", r.Container, "id", r.SnapshotID, "err", derr)
 			errs = append(errs, fmt.Errorf("destroy %s: %w", r.SnapshotID, derr))
@@ -284,4 +327,25 @@ func (u *Updater) PruneRetainedSnapshotsSkipping(ctx context.Context, cycleStart
 		logger.Info("updater: destroyed retained snapshot", "container", r.Container, "id", r.SnapshotID)
 	}
 	return errors.Join(errs...)
+}
+
+// snapshotGone reports whether the backend positively no longer lists the
+// record's snapshot. Any doubt (no target recorded, List failed, still
+// listed) is false: the record stays.
+func (u *Updater) snapshotGone(ctx context.Context, r RetainedSnapshot) bool {
+	if r.Target == "" {
+		return false
+	}
+	lctx, cancel := context.WithTimeout(ctx, retainedDestroyTimeout)
+	defer cancel()
+	list, err := u.Snapshots.List(lctx, r.Target)
+	if err != nil {
+		return false
+	}
+	for _, s := range list {
+		if s.ID == r.SnapshotID {
+			return false
+		}
+	}
+	return true
 }

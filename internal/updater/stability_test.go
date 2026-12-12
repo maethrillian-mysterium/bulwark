@@ -1,7 +1,9 @@
 package updater
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -97,10 +99,34 @@ func TestWaitForHealthy_StabilityWindowHoldsAcceptance(t *testing.T) {
 	if took < window {
 		t.Errorf("accepted after %s, before the %s window", took, window)
 	}
-	// And a timeout shorter than the window means it is never accepted.
-	u.HealthTimeout = 30 * time.Millisecond
-	if healthy, _, err := u.waitForHealthy(context.Background(), "x", 0); healthy || err == nil {
-		t.Errorf("accepted inside the window: healthy=%v err=%v", healthy, err)
+}
+
+// A timeout too short for the window clamps the window instead of failing
+// the wait: the container is accepted after about timeout-2*interval, well
+// before the configured window, and a WARN says so (asserted via the log).
+func TestWaitForHealthy_ClampedWindowIsUsed(t *testing.T) {
+	const window = 5 * time.Second
+	fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"x": {ID: "x", Running: true}}}
+	var logs bytes.Buffer
+	u := &Updater{
+		Docker: fd, HealthInterval: 5 * time.Millisecond, StartupGrace: time.Millisecond,
+		StabilityWindow: window, HealthTimeout: 120 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+	start := time.Now()
+	healthy, _, err := u.waitForHealthy(context.Background(), "x", 0)
+	took := time.Since(start)
+	if err != nil || !healthy {
+		t.Fatalf("clamped window must still accept: healthy=%v err=%v", healthy, err)
+	}
+	if took < 100*time.Millisecond || took >= window {
+		t.Errorf("accepted after %s, want about timeout-2*interval (110ms), far below the %s window", took, window)
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "effective_window=110ms") {
+		t.Errorf("want one clamp WARN naming the effective window, got %q", logs.String())
+	}
+	if n := strings.Count(logs.String(), "stability_window"); n != 1 {
+		t.Errorf("clamp warning logged %d times, want once", n)
 	}
 }
 

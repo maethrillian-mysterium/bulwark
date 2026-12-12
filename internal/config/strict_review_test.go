@@ -125,7 +125,6 @@ func TestHealthStabilityWindowDefaultAndTimeoutCheck(t *testing.T) {
 		t.Fatalf("defaults: %+v, %v", hs, err)
 	}
 	for _, y := range []string{
-		"health:\n  timeout: 60s\n", // default window 60s: timeout not longer
 		"health:\n  timeout: 30s\n  stability_window: 30s\n",
 		"health:\n  timeout: 30s\n  stability_window: 29s\n  interval: 2s\n",
 		"health:\n  stability_window: -5s\n",
@@ -139,8 +138,26 @@ func TestHealthStabilityWindowDefaultAndTimeoutCheck(t *testing.T) {
 	if _, err := Load(writeTemp(t, "health:\n  timeout: 30s\n  stability_window: 10s\n")); err != nil {
 		t.Errorf("window shorter than timeout refused: %v", err)
 	}
-	if err := CheckHealthCombination(HealthSettings{Timeout: 60 * time.Second}); err == nil {
-		t.Error("resolved 60s timeout with the default 60s window must be refused")
+	// The default window never refuses: the pre-U10k example config (timeout
+	// 60s, no window) and any short timeout still load; the window is
+	// clamped at run time.
+	for _, y := range []string{
+		"health:\n  timeout: 60s\n",
+		"health:\n  timeout: 60s\n  interval: 2s\n  threshold: 1\n  grace_period: 5s\n",
+		"health:\n  timeout: 10s\n",
+		"health:\n  stability_window: \"\"\n",
+	} {
+		c, err := Load(writeTemp(t, y))
+		if err != nil {
+			t.Errorf("%q: refused: %v", y, err)
+			continue
+		}
+		if hs, err := c.HealthSettings(); err != nil || hs.StabilityWindow != DefaultStabilityWindow {
+			t.Errorf("%q: window = %v, %v; want the %v default", y, hs.StabilityWindow, err, DefaultStabilityWindow)
+		}
+	}
+	if err := CheckHealthCombination(HealthSettings{Timeout: 60 * time.Second}); err != nil {
+		t.Errorf("resolved 60s timeout with the default window must be accepted (clamped later): %v", err)
 	}
 }
 

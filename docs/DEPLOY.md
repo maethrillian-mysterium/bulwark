@@ -629,19 +629,49 @@ the first successful `--apply` scan cycle that starts after the update
 *and* once the retention has elapsed, whichever is later. Retained
 snapshots are recorded in `snapshot-retention.json` under `--data-dir`;
 without a data dir there is nowhere to record them and they are
-destroyed immediately, as before. A failed destroy is retried next
-cycle, and a container whose update rolled back keeps its earlier
-snapshot. A snapshot kept after a failed rollback is never destroyed
-automatically.
+destroyed immediately, as before.
+
+A failed destroy is retried next cycle; if the backend no longer lists
+the snapshot (it was removed by hand), the record is dropped. One prune
+pass is bounded to 5 minutes (2 minutes per destroy); records not
+reached wait for the next cycle. A container whose update rolled back or
+failed keeps its earlier record only through that cycle: once a later
+cycle succeeds and the retention has elapsed, it is destroyed like any
+other.
+
+**A snapshot kept after a failed rollback is never destroyed
+automatically** (for example the Proxmox snapshot you must restore by
+hand). It is not in the retention file; delete it yourself once you no
+longer need it.
+
+*Orphaned and stuck records.* Each record stores the backend, the
+snapshot target and the backend identity (Proxmox: node/kind/vmid;
+restic: the repository location without credentials). A prune never
+destroys through a backend whose name or identity differs from the
+record: it logs a warning and keeps the record. Switching backend,
+changing the Proxmox guest or restic repository, or removing
+`--data-dir` therefore orphans the retained snapshots; they are left for
+manual cleanup (for example `zfs list -t snapshot | grep bulwark-`;
+Bulwark names its snapshots `bulwark-...`). To clear a stuck record
+(for example one for a backend you no longer use): stop bulwark, edit or
+delete `snapshot-retention.json` under the data dir, start bulwark. The
+file is never reset automatically; a corrupt file is reported as an
+error.
 
 **Health for containers without a HEALTHCHECK.** Such a container is
 healthy only once it has stayed Running, with no restart, for
 `health.stability_window` (default `60s`) and the grace period. Any
 restart during the wait (restart-policy crash loop) fails the update
 and rolls it back, with or without a HEALTHCHECK. `health.timeout`
-(default `120s`, also the `--health-timeout` default) must be longer
-than the window plus one `health.interval`; a shorter value, or a
-`bulwark.health.timeout` label that is too short, is refused.
+(default `120s`, also the `--health-timeout` default) should be longer
+than the window plus a couple of `health.interval`s. The window never
+blocks an existing setup: if the timeout (config, `--health-timeout`,
+dashboard override or the `bulwark.health.timeout` label, such as an old
+`60s`) is too short for it, the window is shortened for that update and a
+warning says so; raise `health.timeout` to restore the full window. Only a
+`health.stability_window` you set explicitly in the config that does not
+fit the config's own `health.timeout` is refused at load. An unset or
+empty `stability_window` means `60s`.
 
 ---
 

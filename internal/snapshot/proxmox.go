@@ -130,6 +130,12 @@ func NewProxmox(cfg ProxmoxConfig) (*ProxmoxBackend, error) {
 
 func (p *ProxmoxBackend) Name() string { return "proxmox" }
 
+// Identity names the guest the backend snapshots (node/kind/vmid). It never
+// includes the URL or the token.
+func (p *ProxmoxBackend) Identity() string {
+	return fmt.Sprintf("%s/%s/%d", p.cfg.Node, p.cfg.Kind, p.cfg.VMID)
+}
+
 // Available probes the API by hitting /version. We deliberately don't
 // require the token to verify (some installs scope the token tightly
 // enough that /version is not authorised); a 401 from this path is

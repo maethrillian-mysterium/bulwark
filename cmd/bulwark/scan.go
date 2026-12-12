@@ -217,12 +217,9 @@ Flags:`)
 		// when --apply is set; tests inject one via deps.
 		if dc, ok := dockerClient.(*docker.Client); ok {
 			var err error
-			upd, err = newApplyUpdater(dc, snapBackend, loaded, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
+			upd, err = newApplyUpdater(dc, snapBackend, loaded, *dataDir, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
 			if err != nil {
-				return fmt.Errorf("scan: health settings: %w", err)
-			}
-			if err := attachRetention(upd, *dataDir, loaded, logger); err != nil {
-				return fmt.Errorf("scan: %w", err)
+				return fmt.Errorf("scan: apply updater: %w", err)
 			}
 		} else if deps.Updater != nil {
 			upd = deps.Updater

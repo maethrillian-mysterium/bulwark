@@ -42,6 +42,38 @@ func NewRestic(repo, passwordFile string, r Runner) *ResticBackend {
 
 func (b *ResticBackend) Name() string { return "restic" }
 
+// Identity is the repository location with any credentials removed: URL
+// userinfo ("rest:https://user:pw@host/") and the user of an "sftp:user@host:"
+// repository are dropped. The password file is never part of it.
+func (b *ResticBackend) Identity() string { return scrubResticRepo(b.Repo) }
+
+func scrubResticRepo(repo string) string {
+	if i := strings.Index(repo, "://"); i >= 0 {
+		// Cut userinfo (everything between the scheme separator and the
+		// last '@' of the authority) by hand: url.Parse would reject
+		// prefixes such as "rest:https".
+		rest := repo[i+3:]
+		end := strings.IndexByte(rest, '/')
+		if end < 0 {
+			end = len(rest)
+		}
+		if at := strings.LastIndexByte(rest[:end], '@'); at >= 0 {
+			rest = rest[at+1:]
+		}
+		return repo[:i+3] + rest
+	}
+	if strings.HasPrefix(repo, "sftp:") {
+		rest := strings.TrimPrefix(repo, "sftp:")
+		if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+			if at := strings.LastIndexByte(rest[:colon], '@'); at >= 0 {
+				rest = rest[at+1:]
+			}
+		}
+		return "sftp:" + rest
+	}
+	return repo
+}
+
 // Available reports whether the restic binary exists on PATH AND the
 // backend has both a repository and password file configured. We don't
 // dial the repository here — that requires network/filesystem access we
