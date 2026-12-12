@@ -95,8 +95,7 @@ func newStateHandlerWithConfigStoreOnly(t *testing.T, cs *configstore.Store) *St
 		Auth:         AnonymousAuth{},
 		LoadedConfig: nil,
 		ConfigStore:  cs,
-		// nil LoadedConfig prevents the /effective endpoint from mounting,
-		// which is fine for tests that only exercise /settings + /{section}.
+		// nil LoadedConfig: /effective merges onto the built-in defaults.
 		ReloadConfig: func() {},
 	}
 }
@@ -115,5 +114,64 @@ func readAllString(r interface{ Read(p []byte) (int, error) }) (string, error) {
 			}
 			return string(out), err
 		}
+	}
+}
+
+// Without a config file /effective is mounted on the configstore alone;
+// it must still need auth and still redact the dashboard Proxmox token.
+func TestStateAPI_EffectiveWithoutLoadedConfig_AuthAndRedaction(t *testing.T) {
+	cs, _ := configstore.Open(t.TempDir())
+	backend, tok := "proxmox", "u@pve!t="+"dashboard-only"
+	if err := cs.SetSettings(configstore.SettingsOverride{Snapshots: &configstore.SnapshotsOverride{
+		Backend: &backend, Proxmox: &configstore.ProxmoxOverride{Token: &tok},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	h := newStateHandlerWithConfigStoreOnly(t, cs)
+	bearer := "api-" + "bearer"
+	h.Auth = BearerAuth{Token: bearer}
+	srv := newStateServer(t, h)
+
+	resp, err := srv.Client().Get(srv.URL + "/api/v1/config/effective")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", resp.StatusCode)
+	}
+
+	req, _ := http.NewRequest("GET", srv.URL+"/api/v1/config/effective", nil)
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err = srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := readAllString(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if strings.Contains(body, "dashboard-only") {
+		t.Fatal("effective config leaked the dashboard Proxmox token")
+	}
+	if !strings.Contains(body, `"backend": "proxmox"`) {
+		t.Fatalf("effective config lacks the dashboard backend: %s", body)
+	}
+
+	// The host view reports the dashboard backend too.
+	req, _ = http.NewRequest("GET", srv.URL+"/api/v1/host", nil)
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err = srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var host hostView
+	if err := json.NewDecoder(resp.Body).Decode(&host); err != nil {
+		t.Fatal(err)
+	}
+	if host.ConfiguredBackend != "proxmox" {
+		t.Fatalf("host configured backend = %q, want proxmox from the dashboard", host.ConfiguredBackend)
 	}
 }

@@ -34,8 +34,8 @@ func (h *StateHandler) getHost(w http.ResponseWriter, _ *http.Request) {
 		Capabilities:     caps,
 		SuggestedBackend: result.SuggestedBackend,
 	}
-	if h.LoadedConfig != nil {
-		view.ConfiguredBackend = h.LoadedConfig.Snapshots.Backend
+	if cfg := h.effectiveConfig(); cfg != nil {
+		view.ConfiguredBackend = cfg.Snapshots.Backend
 	}
 	writeJSON(w, http.StatusOK, view)
 }
