@@ -31,9 +31,6 @@ type notImplementedKey struct {
 
 // notImplemented is THE list of keys that parse but have no consumer yet.
 var notImplemented = []notImplementedKey{
-	// Docker TLS: the client only speaks unix sockets and plain tcp today.
-	{"docker.tls", "TLS to the Docker API"},
-
 	// Per-container overrides: risk_override and the three hooks are consumed
 	// (scanner and cmd/bulwark/apply.go); these are not yet.
 	{"overrides.containers.*.schedule", "per-container schedule"},
@@ -48,9 +45,7 @@ var notImplemented = []notImplementedKey{
 	{"overrides.stacks.*.health_timeout", "per-stack health timeout"},
 	{"overrides.stacks.*.snapshot_dataset", "per-stack snapshot dataset"},
 	{"overrides.stacks.*.classification_policy", "per-stack classification policy"},
-
-	// Shoutrrr notification URLs.
-	{"notifications.shoutrrr", "shoutrrr notification channel"},
+	{"overrides.stacks.*.cooldown", "per-stack cooldown (use cooldown.min_age or overrides.containers.*.cooldown)"},
 
 	// CVE server mode: only report_dir backends exist.
 	{"security.cve_source.trivy.server_url", "CVE server mode"},
@@ -179,6 +174,7 @@ func decodeStrict(src []byte, cfg *Config) error {
 	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
+	cfg.markVerifyEnabledWritten(&doc)
 	// Only one document is supported: anything after the first would be
 	// silently ignored.
 	// A trailing empty/null document (a stray closing '---') is harmless and

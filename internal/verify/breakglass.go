@@ -15,7 +15,10 @@ import (
 // Trust boundary: the gate only sees labels the operator set. The scanner
 // strips bulwark.* labels baked into the image by its publisher before any
 // caller builds an Input (docker.OperatorLabels), so an image can never
-// authorize its own way past a block-mode gate.
+// authorize its own way past a block-mode gate. It also drops a break-glass
+// the operator has not recorded with "bulwark labels trust"
+// (docker.RecordedLabels), because one copied from an earlier image by
+// another tool would otherwise look operator-set.
 const (
 	// LabelBreakGlass carries the human reason for the override. A non-empty
 	// value is required to activate break-glass.

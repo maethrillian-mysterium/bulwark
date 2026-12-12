@@ -112,6 +112,9 @@ export function useDecide() {
     async (params: {
       container: string;
       decision: "approved" | "rejected";
+      // The digest the reviewer saw. The server refuses an approval without
+      // it, or when the pending update has moved on to another digest.
+      registryDigest?: string;
       note?: string;
       decidedBy?: string;
     }) => {
@@ -123,6 +126,7 @@ export function useDecide() {
           body: JSON.stringify({
             container: params.container,
             decision: params.decision,
+            registry_digest: params.registryDigest ?? "",
             note: params.note ?? "",
             decided_by: params.decidedBy ?? "dashboard",
           }),

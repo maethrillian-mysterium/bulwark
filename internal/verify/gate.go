@@ -21,8 +21,14 @@ type Gate struct {
 
 // Input is one image about to be applied.
 type Input struct {
-	PinnedRef string            // digest-pinned reference the daemon will deploy
-	Labels    map[string]string // operator-set container labels (break-glass lives here); never image-baked ones
+	PinnedRef string // digest-pinned reference the daemon will deploy
+	// Labels are the container's operator-set labels (break-glass lives
+	// here). The scanner builds them: image-baked bulwark.* labels are
+	// dropped (docker.OperatorLabels), and so is any break-glass whose value
+	// the operator has not recorded in the config store
+	// (docker.RecordedLabels), so a break-glass inherited from an earlier
+	// image never reaches the gate. Callers must not pass raw Docker labels.
+	Labels map[string]string
 }
 
 // Evaluate runs the enabled axes and returns a Verdict.
@@ -150,11 +156,22 @@ func (g Gate) Evaluate(ctx context.Context, in Input) Verdict {
 		}
 	}
 
+	// A break-glass accepts a KNOWN risk: a named signature, provenance or
+	// vulnerability failure the operator has looked at. A vulnerability axis
+	// that could not scan this digest (no source, no report, an unreadable or
+	// empty report) is not a known risk; nobody knows what the image
+	// contains. Break-glass never covers it, whatever the axis mode and for
+	// any caller of the gate (deploy-time gate, verify-before-pull, admit).
+	vulnUnscanned := v.Vuln.Evaluated && v.Vuln.Err != nil
+
 	// --- combine (block > break-glass > warn > allow) ---
 	switch {
 	case blocking:
 		bg, ok := parseBreakGlass(in.Labels, now())
-		if ok {
+		if ok && vulnUnscanned {
+			v.Decision = DecisionBlock
+			v.Reasons = append(v.Reasons, "break-glass not honoured: the vulnerability scan did not run on this digest (break-glass covers a known risk, never an unscanned image)")
+		} else if ok {
 			v.BreakGlass = &bg
 			v.Decision = DecisionBreakGlass
 			v.Reasons = append(v.Reasons, "break-glass override: "+bg.Reason+" (expires "+bg.Expires.Format(time.RFC3339)+")")

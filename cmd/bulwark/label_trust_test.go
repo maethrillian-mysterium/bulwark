@@ -13,6 +13,7 @@ import (
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/ranklancer/bulwark/internal/cve"
 	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/hooks"
 	"github.com/ranklancer/bulwark/internal/scanner"
@@ -37,7 +38,24 @@ const (
 // behind a failing block-mode gate. It returns the scan result, the apply
 // outcome (ok=false when the container was not even attempted) and the
 // number of image pulls the updater made.
+//
+// The operator is taken to have recorded every trust label on the container
+// (U10l), so these U10c cases exercise the image check alone. Use
+// labelTrustRunRecorded to control the record.
 func labelTrustRun(t *testing.T, containerLabels, imageLabels map[string]string) (scanner.Result, applyOutcome, bool, int32) {
+	t.Helper()
+	recorded := map[string]string{}
+	for k, v := range containerLabels {
+		if docker.IsTrustLabel(k) && v != "" {
+			recorded[k] = v
+		}
+	}
+	return labelTrustRunRecorded(t, containerLabels, imageLabels, recorded)
+}
+
+// labelTrustRunRecorded is labelTrustRun with an explicit trust-label record
+// for the container (nil = nothing recorded).
+func labelTrustRunRecorded(t *testing.T, containerLabels, imageLabels, recorded map[string]string) (scanner.Result, applyOutcome, bool, int32) {
 	t.Helper()
 	images := map[string]*docker.ImageInspect{}
 	if imageLabels != nil {
@@ -54,7 +72,15 @@ func labelTrustRun(t *testing.T, containerLabels, imageLabels map[string]string)
 		images: images,
 	}
 	fr := &fakeRegistry{digests: map[string]string{ltImage: "sha256:new"}}
-	sc := &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig())}
+	sc := &scanner.Scanner{
+		Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()),
+		TrustedLabels: func(name string) map[string]string {
+			if name != "sonarr" {
+				return nil
+			}
+			return recorded
+		},
+	}
 	results, err := sc.Scan(context.Background(), false)
 	if err != nil {
 		t.Fatalf("scan: %v", err)
@@ -84,12 +110,17 @@ func labelTrustRun(t *testing.T, containerLabels, imageLabels map[string]string)
 		HealthInterval: time.Millisecond,
 		StartupGrace:   time.Millisecond,
 	}
+	// U10e: the digest is pinned (approved) so it is eligible; the gate then
+	// blocks on a KNOWN high vulnerability (a scanned image), which is what a
+	// break-glass label may override. The pin downgrades the signature axis.
+	pinResults(t, st, results)
 	gate := &verify.Gate{
 		Policy: verify.Policy{Enabled: true, Signature: verify.SignaturePolicy{
 			Mode:       verify.ModeBlock,
 			Identities: []verify.Identity{{SANRegexp: ".*"}},
-		}},
+		}, Vuln: verify.VulnPolicy{Mode: verify.ModeBlock, BlockThreshold: cve.SeverityHigh}},
 		Signature: &verify.FakeSignatureVerifier{Result: verify.SignatureResult{Verified: false}},
+		Vulns:     highVulnSource{},
 	}
 	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), gate, api.NewMetrics(), nil)
 	oc, ok := out["sonarr"]
@@ -144,8 +175,8 @@ func TestLabelTrust_BreakGlass(t *testing.T) {
 	})
 
 	t.Run("operator break-glass without expiry is held", func(t *testing.T) {
-		r, _, ok, pulls := labelTrustRun(t, map[string]string{bg: "forever"}, map[string]string{})
-		if ok || pulls != 0 {
+		r, oc, ok, pulls := labelTrustRun(t, map[string]string{bg: "forever"}, map[string]string{})
+		if !heldFromApply(ok, oc) || pulls != 0 {
 			t.Fatalf("break-glass with no expiry must hold the container from apply; attempted=%v pulls=%d", ok, pulls)
 		}
 		if len(r.LabelProblems) == 0 {
@@ -166,9 +197,9 @@ func TestLabelTrust_BreakGlass(t *testing.T) {
 		// The image supplies a far-future expiry; the operator sets only a
 		// reason. The expiry is the publisher's, so the break-glass has none.
 		image := map[string]string{exp: "2099-01-01T00:00:00Z"}
-		r, _, ok, pulls := labelTrustRun(t,
+		r, oc, ok, pulls := labelTrustRun(t,
 			map[string]string{bg: "operator reason", exp: image[exp]}, image)
-		if ok || pulls != 0 {
+		if !heldFromApply(ok, oc) || pulls != 0 {
 			t.Fatalf("break-glass whose expiry came from the image must not apply; attempted=%v pulls=%d", ok, pulls)
 		}
 		if _, still := r.Container.Labels[exp]; still {
@@ -206,7 +237,8 @@ func TestLabelTrust_ImageBakedOperatorLabelsDropped(t *testing.T) {
 	for k, v := range baked {
 		labels[k] = v
 	}
-	r, _, attempted, pulls := labelTrustRun(t, labels, baked)
+	r, oc, present, pulls := labelTrustRun(t, labels, baked)
+	attempted := !heldFromApply(present, oc)
 	for k := range baked {
 		_, kept := r.Container.Labels[k]
 		if want := k == "bulwark.risk"; kept != want {
@@ -231,7 +263,8 @@ func TestLabelTrust_ImageBakedOperatorLabelsDropped(t *testing.T) {
 // scanned (so update and CVE notifications fire) but held from auto-apply.
 func TestLabelTrust_ImageBakedOptOutHeldNotHidden(t *testing.T) {
 	baked := map[string]string{"bulwark.enable": "false"}
-	r, _, attempted, _ := labelTrustRun(t, map[string]string{"bulwark.enable": "false"}, baked)
+	r, oc, present, _ := labelTrustRun(t, map[string]string{"bulwark.enable": "false"}, baked)
+	attempted := !heldFromApply(present, oc)
 	if r.Skipped || r.Assessment == nil {
 		t.Fatalf("an image-baked opt-out must not hide the container from scanning; skipped=%v", r.Skipped)
 	}
@@ -293,7 +326,8 @@ func TestLabelTrust_RecreateDropsImageBakedLabels(t *testing.T) {
 	}
 	upd := &updater.Updater{Docker: stubDoc, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
 	st, _ := store.Open(t.TempDir())
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	if oc := out["sonarr"]; !oc.Success {
 		t.Fatalf("apply: %+v", oc)
 	}
@@ -330,7 +364,8 @@ func TestLabelTrust_ApplyRefusesOptionLikeDataset(t *testing.T) {
 	lookup := func(string) configstore.ContainerOverride {
 		return configstore.ContainerOverride{SnapshotDataset: &bad}
 	}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), lookup)
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), lookup)
 	oc, ok := out["sonarr"]
 	// Held (not applied, operator must fix the setting), not reported as a
 	// failed update: nothing was attempted.
@@ -365,7 +400,8 @@ func TestLabelTrust_HookOutsideRootAbortsApply(t *testing.T) {
 		Config: json.RawMessage(`{"Image":"` + ltImage + `"}`), HostConfig: json.RawMessage(`{}`),
 	}}}
 	upd := &updater.Updater{Docker: stubDoc, Hooks: hooks.ExecRunner{HooksRoot: t.TempDir()}}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	oc, ok := out["sonarr"]
 	if !ok || oc.Success || oc.Err == nil || !errors.Is(oc.Err, hooks.ErrHookOutsideRoot) {
 		t.Fatalf("hook outside hooks_root must abort the apply; outcome=%+v", oc)
@@ -385,4 +421,19 @@ func TestLabelTrust_UninspectableOptOutHolds(t *testing.T) {
 	if attempted || len(r.LabelProblems) == 0 {
 		t.Fatalf("unverifiable opt-out must hold apply; attempted=%v problems=%v", attempted, r.LabelProblems)
 	}
+}
+
+// highVulnSource reports one HIGH vulnerability for every image: a scanned
+// image with a known finding (not an unscanned one).
+type highVulnSource struct{}
+
+func (highVulnSource) Vulns(context.Context, string) ([]cve.Vuln, error) {
+	return []cve.Vuln{{ID: "CVE-2026-0001", Severity: cve.SeverityHigh}}, nil
+}
+
+// heldFromApply reports whether an update was kept from applying: no outcome
+// at all, or one reported as held. With the digest pinned (U10e) a label hold
+// is reported as a held outcome.
+func heldFromApply(present bool, oc applyOutcome) bool {
+	return !present || (oc.Blocked && !oc.Success)
 }

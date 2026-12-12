@@ -77,7 +77,18 @@ func overrideRunWith(t *testing.T, cfg *config.Config, name string, labels, imag
 		}},
 	}
 	fr := &fakeRegistry{digests: map[string]string{coImage: "sha256:new"}}
-	sc := &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(cfg.ClassifierConfig()), Config: cfg}
+	// The operator recorded every trust label on the container (U10l); these
+	// cases are about overrides, not provenance.
+	recorded := map[string]string{}
+	for k, v := range labels {
+		if docker.IsTrustLabel(k) && v != "" {
+			recorded[k] = v
+		}
+	}
+	sc := &scanner.Scanner{
+		Docker: fd, Registry: fr, Classifier: classifier.New(cfg.ClassifierConfig()), Config: cfg,
+		TrustedLabels: func(string) map[string]string { return recorded },
+	}
 	results, err := sc.Scan(context.Background(), false)
 	if err != nil || len(results) != 1 {
 		t.Fatalf("scan: %v (results=%d)", err, len(results))
@@ -117,7 +128,7 @@ func overrideRunWith(t *testing.T, cfg *config.Config, name string, labels, imag
 		HealthInterval: time.Millisecond,
 		StartupGrace:   time.Millisecond,
 	}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	oc, ok := out[name]
 	return r, oc, ok, runner, atomic.LoadInt32(&stubDoc.pulls)
 }
@@ -126,7 +137,7 @@ func TestContainerOverride_ExampleConfigDBOverride(t *testing.T) {
 	cfg := loadExampleConfig(t)
 
 	t.Run("a SAFE patch on a non-matching container stays SAFE", func(t *testing.T) {
-		r, oc, ok, runner, pulls := overrideRun(t, cfg, "app", nil, false, nil)
+		r, oc, ok, runner, pulls := overrideRun(t, cfg, "app", nil, true, nil) // U10e: pinned
 		if r.Assessment.Level != types.RiskSafe {
 			t.Fatalf("baseline must be SAFE for this test to mean anything; got %s (%s)", r.Assessment.Level, r.Assessment.Rationale)
 		}
@@ -218,12 +229,12 @@ func TestContainerOverride_PostAndRollbackHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, oc, ok, runner, _ := overrideRunWith(t, cfg, "web", nil, map[string]string{}, docker.HealthHealthy, false, nil)
+	_, oc, ok, runner, _ := overrideRunWith(t, cfg, "web", nil, map[string]string{}, docker.HealthHealthy, true, nil) // U10e: pinned
 	if !ok || !oc.Success || len(runner.calls) != 1 || runner.calls[0] != hooks.ActionPostUpdate || runner.paths[0] != "/hooks/post.sh" {
 		t.Fatalf("healthy update must run the post-update hook only; outcome=%+v calls=%v paths=%v", oc, runner.calls, runner.paths)
 	}
 
-	_, oc, ok, runner, _ = overrideRunWith(t, cfg, "web", nil, map[string]string{}, docker.HealthUnhealthy, false, nil)
+	_, oc, ok, runner, _ = overrideRunWith(t, cfg, "web", nil, map[string]string{}, docker.HealthUnhealthy, true, nil)
 	if !ok || !oc.RolledBack {
 		t.Fatalf("unhealthy update must roll back; outcome=%+v", oc)
 	}

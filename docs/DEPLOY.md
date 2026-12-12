@@ -320,7 +320,9 @@ your IdP of choice (Google, GitHub, Okta, Keycloak, etc.).
 
 When forward-proxy auth is configured, every approval recorded via
 `POST /api/v1/queue` (or the Approve / Reject buttons in the dashboard)
-captures the user from the proxy's identity header — so a
+is bound to the digest the reviewer saw (a decision must send it as
+`registry_digest`, and is refused with 409 if a newer image appeared under the
+tag since) and captures the user from the proxy's identity header — so a
 `bulwark queue list` query later shows who approved what:
 
 ```sh
@@ -854,4 +856,7 @@ docker compose up -d bulwark
 
 Bulwark's own image is excluded from auto-update via the
 `bulwark.enable: "false"` label in the example compose — it shouldn't
-update itself.
+update itself. Record that label once
+(`docker exec bulwark bulwark labels trust --data-dir /data bulwark bulwark.enable=false`),
+or bulwark is held instead of skipped; see
+[label-provenance.md](label-provenance.md).

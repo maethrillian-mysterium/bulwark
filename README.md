@@ -129,9 +129,30 @@ BREAKING is annoying, a false SAFE is dangerous.
 
 Classification answers "is this *kind* of update safe to automate?" The
 verify-gate answers a second, independent question just before apply: **"is
-*this specific image* trusted enough to let automation proceed?"** It is
-**opt-in** (`verify.enabled: false` by default — zero behavior change) and
-evaluated at the reconcile chokepoint, so nothing applies without passing it.
+*this specific image* trusted enough to let automation proceed?"** With
+`--apply` it is **on by default** (set `verify.enabled: false` to opt out; the
+daemon then logs a loud warning) and evaluated at the reconcile chokepoint, so
+nothing applies without passing it.
+
+> **Upgrading:** the signature mode now defaults to `block`. A config with
+> `verify.enabled: true` and `identities` but no `mode` and no cosign pin now
+> fails at startup: pin cosign, or set `mode: warn`. With no identities,
+> `admit`, `reconcile` and `capture` now block unsigned images instead of
+> warning.
+
+**What auto-applies with `--apply`.** An update auto-applies only when the
+gate ran a blocking vulnerability scan on it and passed it **and** either a human approved (pinned) that exact digest with
+`bulwark queue approve`, or it is SAFE and its signature verified against a
+trusted identity or key in `block` mode. Everything else stays REVIEW. A pin
+stands in for the publisher's signature, so images whose publishers don't sign
+still update after review; the vulnerability and provenance axes still apply.
+A digest that failed or rolled back is remembered and is not retried until a
+human approves it again. A break-glass label can still override a blocking
+verdict on a pinned or signed update, but never for a digest that was not
+scanned. Without a configured scanner (`verify.vuln.block_threshold`, `security.enabled`
+and a `security.cve_source` report_dir) nothing auto-applies and `--apply` only
+notifies, and a digest with no scan report yet is blocked as unscanned.
+BREAKING never auto-applies.
 
 Trust is evaluated on two axes, and both are **fail-closed** — an axis that
 cannot be evaluated blocks rather than passes:
@@ -236,10 +257,28 @@ reaches the Docker daemon, and who owns its data directory.
 accepts several forms, so a socket proxy is a first-class, supported option —
 not a workaround:
 
-- *(empty)*, a path (`/var/run/docker.sock`), or `unix:///path` — a Unix socket.
+- *(empty)* — found the way the `docker` CLI finds it: `DOCKER_HOST`
+  (with `DOCKER_TLS_VERIFY` / `DOCKER_CERT_PATH`), then `DOCKER_CONTEXT` or
+  the CLI's current context, then `/var/run/docker.sock`.
+- an absolute path (`/var/run/docker.sock`) or `unix:///path` — a Unix socket.
 - `tcp://host:port` — a TCP endpoint, e.g. a
   [`docker-socket-proxy`](https://github.com/Tecnativa/docker-socket-proxy).
+  With `docker.tls.enabled` it becomes TLS; the daemon's certificate is always
+  verified (`docker.tls.ca`, else the system roots), and `docker.tls.cert` /
+  `docker.tls.key` are the client pair for a `--tlsverify` daemon.
 - `http://host` / `https://host` — an HTTP endpoint.
+
+At startup Bulwark asks the daemon for its API version and pins every call to
+it (at least 1.44, Docker Engine 25+; at most the newest version Bulwark is
+tested against). It refuses Podman and any daemon that does not identify as a
+Docker Engine. Behind a socket proxy, allow `VERSION` (on by default) so this
+check can run. `ssh://` endpoints are not supported, and neither are
+credentials in a `tcp://` or `http://` host without TLS. Stricter than the CLI:
+a `DOCKER_TLS_VERIFY` left in the environment while the host is a Unix socket
+is an error, not ignored. A wrong endpoint or TLS setting stops every command
+at startup; only an unreachable daemon lets `serve` start without Docker.
+A mistyped host name, port or socket path looks the same as a daemon that is
+down, so `serve` only warns about it: check the startup log line.
 
 The **recommended** pattern, shown in
 [`docker-compose.example.yaml`](docker-compose.example.yaml), places a
@@ -305,6 +344,7 @@ volume mount; rootless Docker and Podman remap container uids and may need no
 | `check`           | Resolve registry digests, fetch release notes, and classify one update. |
 | `classify`        | Classify a hypothetical update offline (semver only, no network).       |
 | `queue`           | Inspect / approve / reject pending REVIEW updates.                      |
+| `labels`          | Record, list or revoke trust labels (hooks, snapshot, opt-out, break-glass); see [docs/label-provenance.md](docs/label-provenance.md). |
 | `history`         | Inspect and manage persistent scan history & dedup state.              |
 | `audit`           | Tail the append-only audit log of decisions, applies, and rollbacks.   |
 | `snapshot`        | List / restore / prune filesystem snapshots.                           |
@@ -318,9 +358,9 @@ volume mount; rootless Docker and Podman remap container uids and may need no
 bulwark scan
 bulwark scan --json | jq '.results[] | select(.update_available)'
 
-# Run the daemon and auto-apply qualifying updates: SAFE always, REVIEW
-# updates approved via `bulwark queue approve`. BREAKING never auto-applies.
-# When the verify-gate is enabled, an image must also clear it before apply.
+# Run the daemon and auto-apply qualifying updates: digests approved via
+# `bulwark queue approve`, plus SAFE updates with a verified trusted signature.
+# Every candidate must clear the verify-gate. BREAKING never auto-applies.
 bulwark run --config ./bulwark.yaml --data-dir ./data --apply --cron "0 3 * * *"
 
 # Preview what --apply would do without touching containers.
@@ -335,7 +375,10 @@ bulwark check lscr.io/linuxserver/sonarr:4.0.9-ls45 4.0.10-ls46 | jq '.level'
 
 # Approval queue: a decision silences notifications about a specific
 # (container, image-digest) pair until the next distinct registry digest.
-bulwark queue approve sonarr --note "tested in dev" --data-dir ./data
+# Approve binds to the digest you reviewed (shown by `queue list`); if a newer
+# image appeared under the tag since, the approval is refused.
+bulwark queue list --data-dir ./data
+bulwark queue approve sonarr --digest sha256:<digest> --note "tested in dev" --data-dir ./data
 
 # Snapshot management. Restore + prune are guarded by --yes (destructive).
 bulwark snapshot list /var/lib/sonarr --config ./bulwark.yaml
@@ -415,9 +458,9 @@ and migration notes: **[`docs/secrets.md`](docs/secrets.md)**.
 
 ```yaml
 verify:
-  enabled: false                 # opt-in; false == zero behavior change
+  # enabled: unset = on with --apply. false = nothing scanned, nothing auto-applies (loud warning).
   signature:
-    mode: block                  # off | warn | block  (default: block when enabled)
+    mode: block                  # off | warn | block  (default: block; no identity/key = trust no publisher)
     verifier: cosign             # cosign (default); sigstore-go is experimental & rejected at startup
     identities:                  # keyless (Fulcio/OIDC) allowed signers — any single match trusts
       - san: "^https://github.com/your-org/.+$"        # regexp matched against the cert SAN
@@ -456,13 +499,99 @@ security:
 - **Private-registry auth**: explicit YAML credentials per host, with optional
   fall-back to `~/.docker/config.json` (auths, credHelpers, credsStore).
 - **Notifications**: Slack, Discord, Home Assistant, SMTP, ntfy, and generic
-  webhooks, each with a `min_level`. Digest mode batches non-urgent events;
+  webhooks, each with a `min_level`, plus [shoutrrr-style URLs](#shoutrrr-style-notification-urls)
+  (ntfy, Discord, Slack, SMTP, Gotify, Pushover, Telegram, generic) with Go templates. Digest mode batches non-urgent events;
   BREAKING and rollback events still fire immediately.
 - **DIUN webhook receiver**: `api.diun.token` (or `--diun-token` /
   `BULWARK_DIUN_TOKEN`) secures the `POST /api/v1/webhooks/diun` endpoint so
   existing DIUN deployments can drive Bulwark as the decision engine.
 
 ---
+
+### Shoutrrr-style notification URLs
+
+`notifications.shoutrrr` accepts [shoutrrr](https://shoutrrr.nickfedor.com/)-format
+URLs, implemented natively (no shoutrrr dependency). Only the services below
+exist; any other scheme is a **startup error** naming the scheme, as is an
+unknown URL parameter or a template that does not parse. A parameter is named
+in the error only when it is a known-unsupported shoutrrr key; otherwise the
+error says "an unknown parameter is present" and lists the supported ones,
+because the text could be part of a secret. Errors never echo the URL, so
+tokens stay out of logs. A password or token containing `/`, `?` or `#` must be
+percent-encoded; a raw `#` is rejected (it would start a URL fragment and
+silently truncate the credential), write `%23`. `min_level` must be `safe`,
+`review` or `breaking`.
+
+```yaml
+notifications:
+  shoutrrr:
+    enabled: true
+    min_level: review          # failures always bypass this
+    urls:
+      - "ntfy://ntfy.example.com/bulwark-alerts?priority=low"
+    templates:                 # optional Go text/template; empty = built-in
+      title: "{{ .DefaultTitle }}"
+      body:  "{{ .Container }} {{ .From }} -> {{ .To }}"
+```
+
+| Scheme | URL form | Parameters |
+|---|---|---|
+| `ntfy` | `ntfy://[user:pass@][host[:port]]/topic` (empty host = `ntfy.sh`) | `priority` (1-5 or min..max), `tags`, `scheme`, `disabletls`, `token`, `click`, `icon`, `markdown` |
+| `discord` | `discord://TOKEN@WEBHOOK_ID` | `thread_id`, `username`, `avatar`, `color` |
+| `slack` | `slack://hook:T..-B..-SECRET@webhook` or `slack://xoxb:TOKEN@CHANNEL` | `botname`/`username`, `icon`, `thread_ts` (bot form) |
+| `smtp` | `smtp://[user:pass@]host[:port]/?from=..&to=a,b` | `from`/`fromaddress`, `to`/`toaddresses`, `fromname`, `auth` (None, Plain, Login, CRAMMD5), `encryption` (Auto, None, ExplicitTLS, ImplicitTLS), `subject` |
+| `gotify` | `gotify://host[:port][/path]/APP_TOKEN` | `priority` (0-10), `disabletls` |
+| `pushover` | `pushover://shoutrrr:API_TOKEN@USER_KEY/` | `devices`, `priority` (-2..1) |
+| `telegram` | `telegram://BOT_ID:SECRET@telegram?chats=ID,@chan` | `chats`, `parsemode`, `notification`, `preview` |
+| `generic` | `generic://host/path`, `generic+https://...`, `generic+http://...` | `method`, `contenttype`, `template=json`, `titlekey`, `messagekey`, `disabletls` (generic:// only), `@Header=value`, `$extra=value` (JSON only) |
+
+Everything uses HTTPS unless the service has an explicit opt-out (`disabletls`,
+`scheme=http`, `generic+http`). SMTP credentials are only sent over TLS
+(`encryption=None` with `auth` is accepted for localhost only; Plain, Login and
+CRAMMD5 all refuse a clear channel). Redirects are never followed. Titles come from templates, so shoutrrr's
+`title` parameter is not accepted; `skiptlsverify` is not supported.
+
+Notes: Telegram `chat_id:thread_id` (topic) targets are not supported and are a
+startup error (`chats` takes plain ids or `@channel`). A generic URL without
+`template=json` sends plain text as `title\n\nbody`. For failures, a Slack
+`thread_ts` reply is also broadcast to the channel (`reply_broadcast`). A Discord `thread_id` is kept for failures too, because a
+forum-channel webhook refuses posts without one; a thread post only notifies
+the thread's members. If Discord refuses an alarm with a 4xx (locked or deleted
+thread, refused username or avatar), it is retried once as a plain post to the
+channel root. Usernames containing "discord" or "clyde", or longer than 80
+characters, are a startup error. A credential that decodes to a control
+character (for example `%0A`) is a startup error; this includes generic `$extra` values, which are treated as secrets.
+
+**Failures always alarm.** Rolled-back, failed and trust-gate-blocked events
+bypass `min_level` and are sent at the service's highest urgency whatever the
+URL says (ntfy priority 5, Gotify 10, Pushover 1, Telegram never silent,
+Discord red, SMTP `Importance: high`). The failure reason is always in the
+body: if your body template leaves it out it is appended, and it survives
+truncation (the rest of the body is cut instead). A failure title always starts
+with the built-in marker (`ROLLBACK`, `Update FAILED`, `Update held, not
+applied`, plus `[SECURITY]`/`[test]`); it is prefixed when your title template
+omits it. A template that errors at run time or renders
+empty falls back to the built-in text for that event and logs a warning; a
+failure alert is never dropped.
+
+**Template fields** (`.Field`): `Container ContainerID Image Stack Risk Action
+From To Kind Confidence Rationale ReleaseURL Changelog NotesSource Timestamp
+Security Synthetic Failure MonitorOnly LocalDigest RegistryDigest DefaultTitle
+DefaultBody`. Functions: `upper lower trim trimPrefix trimSuffix contains
+hasPrefix hasSuffix replace truncate default quote` plus the Go control
+built-ins (`if`, `with`, `eq`, `and`, `len`...). The formatting built-ins
+(`printf`, `print`, `println`, `html`, `js`, `urlquery`, `call`) are rejected
+at startup because their memory use cannot be bounded; print fields directly
+(`{{ .Container }}`). `range` is rejected (there are no list fields) and
+at most 64 function calls are allowed per template, and each execution has a 1 second budget; on timeout the built-in text is sent. No
+environment or file access. Output is capped per service (Discord 2000,
+Telegram 4096 UTF-16 units, Pushover 1024 characters).
+
+Preview templates without sending anything:
+`bulwark notify-test --config bulwark.yaml --render` renders a synthetic event
+for every action type (including rolled-back, failed, blocked) and exits
+non-zero on any template error. Plain `bulwark notify-test` sends a real test
+message through every channel, shoutrrr ones included.
 
 ## Architecture
 
@@ -548,7 +677,7 @@ GET    /api/v1/scans               List recent scans (limit query)
 GET    /api/v1/scans/{id}          Full scan record (id="latest" for most recent)
 POST   /api/v1/scans               Trigger an immediate scan (202 Accepted)
 GET    /api/v1/queue               Pending + decided approval rows
-POST   /api/v1/queue               Approve or reject a decision
+POST   /api/v1/queue               Approve or reject the reviewed registry_digest
 DELETE /api/v1/queue/{container}   Forget all decisions for a container
 GET    /api/v1/notifications       Notification dedup state
 DELETE /api/v1/notifications       Clear dedup state (force re-notify)

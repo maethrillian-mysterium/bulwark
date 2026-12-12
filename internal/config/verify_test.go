@@ -36,27 +36,45 @@ func TestValidateVerify_DisabledIsNoop(t *testing.T) {
 	}
 }
 
-func TestValidateVerify_UnsetDefaultsToWarn(t *testing.T) {
-	// the design notes: an unset signature mode on a fresh enable resolves to warn
-	// (observe-only), not block. verify.enabled defaults to false, so no fleet
-	// is downgraded without an operator explicitly turning the gate on.
+func TestValidateVerify_UnsetDefaultsToBlock(t *testing.T) {
+	// Decision C (H9): an unset signature mode is block, so an unpinned
+	// update auto-applies only with a verified trusted signature.
 	c := enabledSigConfig()
 	if err := c.validateVerify(); err != nil {
 		t.Fatalf("valid signature config must pass, got %v", err)
 	}
 	pol := c.VerifyPolicy()
-	if pol.Signature.Mode != verify.ModeWarn {
-		t.Fatalf("unset signature mode must default to warn (the design notes), got %s", pol.Signature.Mode)
+	if pol.Signature.Mode != verify.ModeBlock {
+		t.Fatalf("unset signature mode must default to block, got %s", pol.Signature.Mode)
 	}
 }
 
-func TestValidateVerify_SignatureNeedsIdentityOrKey(t *testing.T) {
+func TestValidateVerify_BlockWithoutAnchorTrustsNoOne(t *testing.T) {
+	// block with no identity/key is valid and fail-closed: no publisher is
+	// trusted, no verifier is built, and a startup advisory says so.
 	c := &Config{}
 	c.Verify.Enabled = true
 	c.Verify.Signature.Mode = "block"
-	c.Verify.Signature.Cosign = validCosignPin()
+	if err := c.validateVerify(); err != nil {
+		t.Fatalf("block with no anchor must validate (everything waits for a pin), got %v", err)
+	}
+	sv, err := c.SignatureVerifier()
+	if err != nil || sv != nil {
+		t.Fatalf("no anchor => no signature verifier, got %v, %v", sv, err)
+	}
+	w := c.VerifyWarnings()
+	if len(w) != 2 || !strings.Contains(w[0], "trusts no publisher") || !strings.Contains(w[1], "NOTHING will auto-apply") {
+		t.Fatalf("expected the trusts-no-publisher and no-scan advisories, got %v", w)
+	}
+}
+
+func TestValidateVerify_BlockWithAnchorNeedsCosignPin(t *testing.T) {
+	c := &Config{}
+	c.Verify.Enabled = true
+	c.Verify.Signature.Mode = "block"
+	c.Verify.Signature.Identities = []VerifyIdentityConfig{{SAN: "^https://github.com/acme/.+$"}}
 	if err := c.validateVerify(); err == nil {
-		t.Fatal("block signature with no identity/key must fail validation")
+		t.Fatal("block with an identity but no pinned cosign must fail validation")
 	}
 }
 
@@ -238,7 +256,7 @@ func TestSignatureMode_EnforcementModeResolution(t *testing.T) {
 		mode string
 		want verify.Mode
 	}{
-		{"", verify.ModeWarn}, // unset -> warn (the design notes)
+		{"", verify.ModeBlock}, // unset -> block (decision C)
 		{"off", verify.ModeOff},
 		{"warn", verify.ModeWarn},
 		{"block", verify.ModeBlock},

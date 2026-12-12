@@ -11,7 +11,10 @@ import (
 
 // grypeReport is the subset of `grype <image> -o json` output we consume.
 type grypeReport struct {
-	Matches []struct {
+	// Matches is a pointer so an absent or null "matches" (a truncated or
+	// foreign file) can be told apart from grype's "matches": [] for an
+	// image it scanned and found clean.
+	Matches *[]struct {
 		Vulnerability struct {
 			ID       string `json:"id"`
 			Severity string `json:"severity"`
@@ -33,7 +36,10 @@ type grypeReport struct {
 func grypeVulns(rep grypeReport) []Vuln {
 	var out []Vuln
 	seen := make(map[string]bool)
-	for _, m := range rep.Matches {
+	if rep.Matches == nil {
+		return nil
+	}
+	for _, m := range *rep.Matches {
 		id := m.Vulnerability.ID
 		if id == "" || seen[id] {
 			continue
@@ -48,12 +54,23 @@ func grypeVulns(rep grypeReport) []Vuln {
 	return out
 }
 
+// errGrypeNoMatches: grype always writes "matches" (an empty array for a
+// clean image), so a report without it is truncated or not a grype report.
+// The image is unknown, not clean.
+func errGrypeNoMatches(name string) error {
+	return fmt.Errorf("cve: grype report for %q has no matches field (truncated, or not a grype report) - unknown, not clean", name)
+}
+
 // ParseGrypeReport parses one `grype -o json` report, returning the scanned
-// image reference (source.target.userInput) and its de-duplicated vulns.
+// image reference (source.target.userInput) and its de-duplicated vulns. A
+// report with no "matches" field is an error (fail closed).
 func ParseGrypeReport(data []byte) (artifact string, vulns []Vuln, err error) {
 	var rep grypeReport
 	if err := json.Unmarshal(data, &rep); err != nil {
 		return "", nil, fmt.Errorf("cve: parse grype report: %w", err)
+	}
+	if rep.Matches == nil {
+		return rep.Source.Target.UserInput, nil, errGrypeNoMatches(rep.Source.Target.UserInput)
 	}
 	return rep.Source.Target.UserInput, grypeVulns(rep), nil
 }
@@ -66,6 +83,9 @@ type GrypeDirSource struct {
 	Dir string
 }
 
+// Vulns scans the report directory for a report describing ref. No matching
+// report yields ErrNoReport; a matching report with no "matches" field yields
+// an error. Both are unknown, never clean.
 func (g GrypeDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, error) {
 	if g.Dir == "" {
 		return nil, fmt.Errorf("cve: grype report_dir is empty")
@@ -91,8 +111,11 @@ func (g GrypeDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, error) {
 		}
 		t := rep.Source.Target
 		if matchArtifact(ref, t.UserInput, t.RepoDigests, t.RepoTags) {
+			if rep.Matches == nil {
+				return nil, errGrypeNoMatches(ref)
+			}
 			return grypeVulns(rep), nil
 		}
 	}
-	return nil, nil
+	return nil, noReport(ref)
 }

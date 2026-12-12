@@ -2,6 +2,7 @@ package cve
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -58,5 +59,39 @@ func TestGrypeDirSource_AndUrgencyDiff(t *testing.T) {
 	sa := AssessUpgrade(cur, cand, SeverityCritical)
 	if sa.Urgency != types.UrgencyUrgent || sa.CriticalClosed != 1 {
 		t.Errorf("AssessUpgrade via grype = %+v, want urgent/1crit", sa)
+	}
+}
+
+func TestGrypeDirSource_NoReportIsNotClean(t *testing.T) {
+	src := GrypeDirSource{Dir: t.TempDir()}
+	if v, err := src.Vulns(context.Background(), "ghcr.io/owner/app:1@sha256:nope"); !errors.Is(err, ErrNoReport) || v != nil {
+		t.Fatalf("an unscanned image must be ErrNoReport, got %v %v", v, err)
+	}
+}
+
+// U10n: grype always writes "matches" ([] when clean), so a report without it
+// is truncated or foreign: an error, not a clean scan.
+func TestGrype_NoMatchesFieldIsNotClean(t *testing.T) {
+	const ref = "ghcr.io/owner/app:1@sha256:feed"
+	for name, body := range map[string]string{
+		"absent": `{"source":{"target":{"userInput":"` + ref + `"}}}`,
+		"null":   `{"matches":null,"source":{"target":{"userInput":"` + ref + `"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, v, err := ParseGrypeReport([]byte(body)); err == nil || v != nil {
+				t.Fatalf("parse: want error, got %v %v", v, err)
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "r.json"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if v, err := (GrypeDirSource{Dir: dir}).Vulns(context.Background(), ref); err == nil || v != nil {
+				t.Fatalf("source: want error, got %v %v", v, err)
+			}
+		})
+	}
+	clean := `{"matches":[],"source":{"target":{"userInput":"` + ref + `"}}}`
+	if _, v, err := ParseGrypeReport([]byte(clean)); err != nil || len(v) != 0 {
+		t.Fatalf("clean report: %v %v", v, err)
 	}
 }

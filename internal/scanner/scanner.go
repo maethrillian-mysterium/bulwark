@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/config"
@@ -72,6 +73,21 @@ type Scanner struct {
 	// Logger receives one Warn per container per scan for unusable bulwark.*
 	// labels. Optional; defaults to slog.Default().
 	Logger *slog.Logger
+
+	// TrustedLabels returns the operator's record of trust labels for a
+	// container name (configstore.Store.TrustedLabels). A trust label
+	// (docker.IsTrustLabel) is honoured only while its value matches this
+	// record. nil means nothing is recorded: every trust label is ignored
+	// and the container held (fail closed).
+	TrustedLabels func(name string) map[string]string
+
+	// FirstSeen returns when the candidate registry digest of a repository
+	// was first seen (recording now on first sight); store.Store.FirstSeen.
+	// nil means the age cannot be measured: with a cooldown configured the
+	// update is deferred (fail closed). Used only by the image cooldown.
+	FirstSeen func(repository, digest string, now time.Time) (time.Time, error)
+	// Now overrides the clock for the cooldown; nil means time.Now.
+	Now func() time.Time
 }
 
 // Result is the per-container outcome of a scan.
@@ -105,7 +121,12 @@ type Result struct {
 	// no bulwark.hook.* label for that hook. A label and an override that set
 	// the same hook to different paths hold the container instead.
 	Override config.ContainerOverride
-	Err      error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
+	// CooldownUntil is when a cooldown-deferred update becomes eligible; zero
+	// when the age could not be measured. CooldownReason is non-empty when
+	// the image cooldown defers this update (see Deferred).
+	CooldownUntil  time.Time
+	CooldownReason string
+	Err            error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
 }
 
 // HasUpdate reports whether the registry advertises a different digest than
@@ -175,7 +196,8 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	// labels its publisher baked in are dropped before anything reads them.
 	// Every downstream consumer (opt-out, risk, hooks, snapshot, the verify
 	// gate's break-glass) reads r.Container.Labels, so they only ever see
-	// operator-set values.
+	// operator-set values. A trust label must then also match the operator's
+	// record (TrustedLabels) below.
 	var insp *docker.ImageInspect
 	if c.ImageID != "" {
 		if got, err := s.Docker.InspectImage(ctx, c.ImageID); err == nil {
@@ -213,6 +235,22 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			c.Labels = kept
 		}
 	}
+	// Label provenance (U10l): a trust label that survived the image check
+	// may still have been copied from an EARLIER image by another tool, so
+	// it is honoured only when it matches the operator's record.
+	var recorded map[string]string
+	if s.TrustedLabels != nil {
+		recorded = s.TrustedLabels(c.Name)
+	}
+	enableUnrecorded, enableUnrecordedTrue := false, false
+	if rec := docker.RecordedLabels(c.Labels, recorded); len(rec.Removed) > 0 {
+		enableUnrecorded = slices.Contains(rec.Removed, "bulwark.enable")
+		enableUnrecordedTrue = enableUnrecorded && docker.EnablesTrue(c.Labels["bulwark.enable"])
+		c.Labels = rec.Labels
+		labelSourceProblems = append(labelSourceProblems, rec.Problems...)
+		s.logger().Warn("scan: ignoring trust label(s) not recorded as operator-set; record them with \"bulwark labels trust\"",
+			"container", c.Name, "labels", strings.Join(rec.Removed, ","))
+	}
 	r := Result{Container: c, ImageBakedLabels: imageBaked}
 
 	overrides := docker.ParseLabels(c.Labels)
@@ -242,12 +280,31 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			overrides.Problems = append(overrides.Problems, "opt-in mode: bulwark.enable could not be verified as operator-set (running image could not be inspected)")
 		case hasEnableProblem(overrides.Problems):
 			// ParseLabels already reported the bad value; hold it.
+		case enableUnrecorded && !enableUnrecordedTrue:
+			// An unrecorded enable that is not a plain opt-in (a typo, or
+			// "false") holds, like every other dropped trust label: the
+			// operator sees it rather than the container vanishing. The
+			// problem is stated here too, so the hold does not depend on
+			// RecordedLabels having reported it.
+			overrides.Problems = append(overrides.Problems, "opt-in mode: bulwark.enable is not recorded as operator-set, so the container is not opted in")
 		default:
 			r.Skipped = true
 			r.SkipReason = "opt-in mode: container lacks an operator-set bulwark.enable=true"
-			if slices.Contains(imageBaked, "bulwark.enable") {
-				r.SkipReason += " (the image bakes one in, which is ignored; set a different spelling such as \"yes\" on the container)"
+			switch {
+			case slices.Contains(imageBaked, "bulwark.enable"):
+				r.SkipReason += " (the image bakes one in, which is ignored; set a different spelling such as \"yes\" on the container and record it with \"bulwark labels trust\")"
+			case enableUnrecorded:
+				// An opt-in another tool may have copied from an earlier
+				// image must not manage the container (U10l).
+				r.SkipReason += " (bulwark.enable is set but not recorded as operator-set; if you set it, record it with \"bulwark labels trust --data-dir <dir> <container> bulwark.enable=<value>\")"
 			}
+			return r
+		}
+		// Invariant: in opt-in mode a container that did not opt in is
+		// either skipped above or held here; it is never managed.
+		if len(overrides.Problems) == 0 {
+			r.Skipped = true
+			r.SkipReason = "opt-in mode: container lacks an operator-set bulwark.enable=true"
 			return r
 		}
 	}
@@ -372,6 +429,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		assessment.Rationale = "HELD from auto-apply, fix container labels or overrides: " +
 			strings.Join(overrides.Problems, "; ") + ". (" + assessment.Rationale + ")"
 	}
+	s.applyCooldown(&r, assessment)
 	r.Assessment = assessment
 	return r
 }

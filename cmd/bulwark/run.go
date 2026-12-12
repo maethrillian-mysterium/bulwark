@@ -84,12 +84,12 @@ Flags:`)
 	listen := fs.String("listen", ":8080", "HTTP listen address (host:port)")
 	configPath := fs.String("config", "", "path to bulwark.yaml (optional)")
 	dataDir := fs.String("data-dir", os.Getenv("BULWARK_DATA_DIR"), "directory for persistent state")
-	dockerHost := fs.String("docker-host", "", "Docker socket path (default /var/run/docker.sock)")
+	dockerHost := fs.String("docker-host", "", dockerHostFlagHelp)
 	noDocker := fs.Bool("no-docker", false, "do not connect to Docker (cross-host DIUN deployments)")
 	scanInterval := fs.Duration("scan-interval", 6*time.Hour, "interval between scheduled scans (0 disables periodic scanning); ignored when --cron is set")
 	scanCron := fs.String("cron", "", `cron expression for the scan schedule (5 fields, e.g. "0 3 * * *"); takes precedence over --scan-interval`)
 	noInitialScan := fs.Bool("no-initial-scan", false, "skip the immediate scan at startup")
-	apply := fs.Bool("apply", false, "auto-apply qualifying updates (SAFE always, plus REVIEW updates approved via `bulwark queue approve`); BREAKING never auto-applies")
+	apply := fs.Bool("apply", false, "auto-apply qualifying updates: digests approved via `bulwark queue approve`, plus SAFE updates with a verified trusted signature; every candidate must clear the verify gate (on by default with --apply); BREAKING never auto-applies")
 	dryRun := fs.Bool("dry-run", false, "with --apply, log what would be applied without actually pulling/recreating containers")
 	healthTimeout := fs.Duration("health-timeout", 60*time.Second, "how long to wait for the recreated container to become healthy before rolling back")
 	all := fs.Bool("all", false, "include stopped containers in scans")
@@ -134,6 +134,9 @@ Flags:`)
 		if err != nil {
 			return err
 		}
+		if err := notifier.ValidateShoutrrr(c); err != nil {
+			return err
+		}
 		loaded = c
 		cfg = loaded.ClassifierConfig()
 		// logging.level / logging.format take effect now that the config is
@@ -174,10 +177,7 @@ Flags:`)
 	case *noDocker:
 		logger.Warn("run: --no-docker set; periodic scan loop will be disabled")
 	default:
-		dc := docker.New(*dockerHost)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := dc.Ping(ctx)
-		cancel()
+		dc, err := connectDocker(*dockerHost, loaded, logger)
 		if err != nil {
 			return fmt.Errorf("run: %w", err)
 		}
@@ -316,25 +316,40 @@ Flags:`)
 	// /metrics endpoint observe the same counters.
 	metrics := api.NewMetrics()
 
-	// Deploy-time trust gate (opt-in via the verify block). Built once; a
-	// disabled policy makes Evaluate a no-op allow, so this is nil-cost when
-	// verify.enabled is false. cosign is invoked as an external binary.
+	// Deploy-time trust gate. Built once. With --apply it is on unless the
+	// config says verify.enabled: false (decision C: scan every update);
+	// without a config file the built-in defaults apply. cosign is invoked as
+	// an external binary. verifyExplicit keeps the DIUN reconcile hook tied to
+	// an operator-enabled gate, as before.
+	verifyExplicit := loaded != nil && loaded.Verify.Enabled
+	// Default a copy so the --apply verify default never leaks into the
+	// config the rest of the daemon reads.
+	verifyCfg := config.Defaults()
+	if loaded != nil {
+		c := *loaded
+		verifyCfg = &c
+	}
+	if warning, err := verifyCfg.ApplyVerifyDefaults(*apply); err != nil {
+		return fmt.Errorf("run: %w", err)
+	} else if warning != "" {
+		logger.Warn("run: !!! " + warning)
+	}
 	var verifyGate *verify.Gate
-	if loaded != nil && loaded.Verify.Enabled {
+	if verifyCfg.Verify.Enabled {
 		// Build the signature verifier from the verify.signature config
 		// (backend selection + the mandatory pinned cosign binary). A bad or
 		// experimental backend is rejected here so the daemon fails closed at
 		// startup rather than admitting images through a broken gate.
-		sigVerifier, err := loaded.SignatureVerifier()
+		sigVerifier, err := verifyCfg.SignatureVerifier()
 		if err != nil {
 			return fmt.Errorf("run: verify: %w", err)
 		}
-		provVerifier, err := loaded.ProvenanceVerifier()
+		provVerifier, err := verifyCfg.ProvenanceVerifier()
 		if err != nil {
 			return fmt.Errorf("run: verify: %w", err)
 		}
 		verifyGate = &verify.Gate{
-			Policy:     loaded.VerifyPolicy(),
+			Policy:     verifyCfg.VerifyPolicy(),
 			Signature:  sigVerifier,
 			Provenance: provVerifier,
 			Vulns:      cveSource,
@@ -352,6 +367,9 @@ Flags:`)
 		if dockerClient == nil {
 			return nil
 		}
+		// Re-read the config store first, so this cycle sees the current
+		// trust-label record and any settings another process saved.
+		trusted := daemonTrustedLabels(configStore, logger)
 		// Build the effective config for this scan by layering the
 		// UI-managed settings overrides on top of the yaml-loaded base.
 		// Read from the configstore here (rather than caching the merged
@@ -377,15 +395,20 @@ Flags:`)
 			}
 		}
 		scn := &scanner.Scanner{
-			Logger:       logger,
-			Docker:       dockerClient,
-			Registry:     regClient,
-			Notes:        notesFetcher,
-			Classifier:   classifier.New(effectiveClassifier),
-			Config:       effective,
-			Concurrency:  *concurrency,
-			CVE:          cveSource,
-			CVEThreshold: cveThreshold,
+			Logger:        logger,
+			Docker:        dockerClient,
+			Registry:      regClient,
+			Notes:         notesFetcher,
+			Classifier:    classifier.New(effectiveClassifier),
+			Config:        effective,
+			Concurrency:   *concurrency,
+			CVE:           cveSource,
+			CVEThreshold:  cveThreshold,
+			TrustedLabels: trusted,
+			Now:           deps.Now,
+		}
+		if st != nil {
+			scn.FirstSeen = st.FirstSeen
 		}
 		// snapshotOverrides lets the apply pipeline read per-container
 		// UI overrides from the configstore. A nil configstore yields
@@ -472,7 +495,7 @@ Flags:`)
 	// the pinned digest, gates it (signature + provenance + vuln), and queues a
 	// candidate for MANUAL promotion (an internal note). Inert when verify is disabled
 	// (verifyGate nil) — no behaviour change by default.
-	if verifyGate != nil && st != nil && *dataDir != "" {
+	if verifyGate != nil && verifyExplicit && st != nil && *dataDir != "" {
 		diun.Reconciler = &reconcile.Reconciler{
 			Resolve: reconcileResolver{client: manifestClientFor(regClient, loaded, logger), requireIndex: true}, // body-verify + require-index (same path as CLI reconcile), not HEAD-only
 			Gate:    verifyGate,
@@ -486,10 +509,8 @@ Flags:`)
 		return fmt.Errorf("run: %w", err)
 	}
 	// Surface non-fatal verify advisories (e.g. the provenance block->warn degrade).
-	if loaded != nil {
-		for _, adv := range loaded.VerifyWarnings() {
-			logger.Warn("run: verify config advisory", "detail", adv)
-		}
+	for _, adv := range verifyCfg.VerifyWarnings() {
+		logger.Warn("run: verify config advisory", "detail", adv)
 	}
 	auth, err := buildAuthenticator(loaded, *diunToken, logger)
 	if err != nil {
