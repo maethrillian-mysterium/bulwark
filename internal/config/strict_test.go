@@ -70,7 +70,7 @@ type disposition struct {
 
 var dispositions = []disposition{
 	{"docker.host", "cmd/bulwark/run.go", "Docker.Host"},
-	{"docker.tls", "", ""},
+	{"docker.tls", "cmd/bulwark/dockerconn.go", "Docker.TLS"},
 	{"schedule.check", "cmd/bulwark/run.go", "Schedule.Check"},
 	{"schedule.scan_interval", "cmd/bulwark/run.go", "Schedule.ScanInterval"},
 	{"schedule.maintenance_windows", "cmd/bulwark/auth.go", "MaintenanceWindows"},
@@ -95,7 +95,9 @@ var dispositions = []disposition{
 	{"overrides.containers.*.pre_update_hook", "cmd/bulwark/apply.go", "r.Override.PreUpdateHook"},
 	{"overrides.containers.*.post_update_hook", "cmd/bulwark/apply.go", "r.Override.PostUpdateHook"},
 	{"overrides.containers.*.rollback_hook", "cmd/bulwark/apply.go", "r.Override.RollbackHook"},
+	{"overrides.containers.*.cooldown", "internal/scanner/cooldown.go", "Override.CooldownSet"},
 	{"overrides.containers.*", "", ""},
+	{"cooldown.min_age", "internal/scanner/cooldown.go", "Cooldown.MinAge"},
 	{"exclude", "internal/scanner/scanner.go", "Exclude."},
 	{"label_mode", "internal/scanner/scanner.go", "OptIn"},
 	{"api.enabled", "cmd/bulwark/run.go", "API.Enabled"},

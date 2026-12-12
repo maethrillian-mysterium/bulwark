@@ -85,7 +85,7 @@ func TestCmdQueueApprove_RecordsDecisionAndSurfaces(t *testing.T) {
 	st := queueFixture(t)
 	var stdout, stderr bytes.Buffer
 	if err := cmdQueueWith(
-		[]string{"approve", "--note", "tested in dev", "--by", "alice", "sonarr"},
+		[]string{"approve", "--note", "tested in dev", "--by", "alice", "--digest", "sha256:sonarrnew", "sonarr"},
 		&stdout, &stderr, queueDeps{Store: st}); err != nil {
 		t.Fatalf("queue approve: %v\nstderr: %s", err, stderr.String())
 	}
@@ -110,7 +110,7 @@ func TestCmdQueueApprove_RecordsDecisionAndSurfaces(t *testing.T) {
 func TestCmdQueueReject_AlsoWorks(t *testing.T) {
 	st := queueFixture(t)
 	var stdout, stderr bytes.Buffer
-	if err := cmdQueueWith([]string{"reject", "auth"}, &stdout, &stderr,
+	if err := cmdQueueWith([]string{"reject", "--digest", "sha256:authmajor", "auth"}, &stdout, &stderr,
 		queueDeps{Store: st}); err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +119,39 @@ func TestCmdQueueReject_AlsoWorks(t *testing.T) {
 	})
 	if got == nil || got.Decision != store.DecisionRejected {
 		t.Errorf("expected rejected, got %+v", got)
+	}
+}
+
+// U10n: `queue approve` binds to the digest the reviewer confirmed. Without
+// --digest, or with a digest that is no longer the pending one (a newer image
+// appeared under the same tag after the review), nothing is recorded.
+func TestCmdQueueApprove_BindsToReviewedDigest(t *testing.T) {
+	for name, args := range map[string][]string{
+		"no digest":        {"approve", "sonarr"},
+		"stale digest":     {"approve", "--digest", "sha256:sonarrold-reviewed", "sonarr"},
+		"digest prefix":    {"approve", "--digest", "sha256:sonarr", "sonarr"},
+		"reject stale":     {"reject", "--digest", "sha256:sonarrold-reviewed", "sonarr"},
+		"reject no digest": {"reject", "sonarr"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := queueFixture(t)
+			var stdout, stderr bytes.Buffer
+			if err := cmdQueueWith(args, &stdout, &stderr, queueDeps{Store: st}); err == nil {
+				t.Fatal("expected a refusal")
+			}
+			if got, _ := st.LookupDecision(store.ApprovalKey{ContainerID: "sonarr", RegistryDigest: "sha256:sonarrnew"}); got != nil {
+				t.Fatalf("nothing may be recorded, got %+v", got)
+			}
+		})
+	}
+	// The list shows the full digest to pass.
+	st := queueFixture(t)
+	var stdout bytes.Buffer
+	if err := cmdQueueWith([]string{"list"}, &stdout, &bytes.Buffer{}, queueDeps{Store: st}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "sha256:sonarrnew") {
+		t.Fatalf("queue list must show the full pending digest:\n%s", stdout.String())
 	}
 }
 
@@ -147,7 +180,7 @@ func TestCmdQueueList_ReflectsRecordedDecision(t *testing.T) {
 	st := queueFixture(t)
 	// Approve sonarr first.
 	var stdout, stderr bytes.Buffer
-	_ = cmdQueueWith([]string{"approve", "sonarr"}, &stdout, &stderr,
+	_ = cmdQueueWith([]string{"approve", "--digest", "sha256:sonarrnew", "sonarr"}, &stdout, &stderr,
 		queueDeps{Store: st})
 	stdout.Reset()
 	stderr.Reset()
@@ -167,7 +200,7 @@ func TestCmdQueueList_ReflectsRecordedDecision(t *testing.T) {
 
 func TestCmdQueueForget_RemovesDecision(t *testing.T) {
 	st := queueFixture(t)
-	_ = cmdQueueWith([]string{"approve", "sonarr"}, &bytes.Buffer{}, &bytes.Buffer{},
+	_ = cmdQueueWith([]string{"approve", "--digest", "sha256:sonarrnew", "sonarr"}, &bytes.Buffer{}, &bytes.Buffer{},
 		queueDeps{Store: st})
 
 	var stdout, stderr bytes.Buffer
@@ -188,8 +221,8 @@ func TestCmdQueueForget_RemovesDecision(t *testing.T) {
 
 func TestCmdQueueClear_EmptiesAll(t *testing.T) {
 	st := queueFixture(t)
-	_ = cmdQueueWith([]string{"approve", "sonarr"}, &bytes.Buffer{}, &bytes.Buffer{}, queueDeps{Store: st})
-	_ = cmdQueueWith([]string{"reject", "auth"}, &bytes.Buffer{}, &bytes.Buffer{}, queueDeps{Store: st})
+	_ = cmdQueueWith([]string{"approve", "--digest", "sha256:sonarrnew", "sonarr"}, &bytes.Buffer{}, &bytes.Buffer{}, queueDeps{Store: st})
+	_ = cmdQueueWith([]string{"reject", "--digest", "sha256:authmajor", "auth"}, &bytes.Buffer{}, &bytes.Buffer{}, queueDeps{Store: st})
 
 	var stdout, stderr bytes.Buffer
 	if err := cmdQueueWith([]string{"clear"}, &stdout, &stderr,

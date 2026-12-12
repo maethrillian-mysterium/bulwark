@@ -66,7 +66,7 @@ Flags:`)
 		fs.PrintDefaults()
 	}
 
-	dockerHost := fs.String("docker-host", "", "Docker socket path (default /var/run/docker.sock)")
+	dockerHost := fs.String("docker-host", "", dockerHostFlagHelp)
 	configPath := fs.String("config", "", "path to bulwark.yaml (optional)")
 	all := fs.Bool("all", false, "include stopped containers")
 	jsonOut := fs.Bool("json", false, "emit JSON instead of human-readable text")
@@ -120,11 +120,9 @@ Flags:`)
 	// --- Wire up dependencies ------------------------------------------------
 	dockerClient := deps.Docker
 	if dockerClient == nil {
-		dc := docker.New(*dockerHost)
-		// Fail fast with a clean error message if the socket is unreachable.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := dc.Ping(ctx)
-		cancel()
+		// Fail fast with a clean error message if the daemon is unreachable,
+		// unsupported, or speaks too old an API.
+		dc, err := connectDocker(*dockerHost, loaded, logger)
 		if err != nil {
 			return err
 		}
@@ -182,6 +180,10 @@ Flags:`)
 		CVE:           cveSource,
 		CVEThreshold:  cveThreshold,
 		TrustedLabels: trusted,
+		Now:           now,
+	}
+	if st != nil {
+		scn.FirstSeen = st.FirstSeen
 	}
 
 	var dispatcher *notifier.Dispatcher
@@ -540,7 +542,7 @@ func filterByApproval(st *store.Store, events []notifier.Event, applied map[stri
 		// covers it: the update is held until approved again, so keep
 		// reminding (dedup TTL still applies) instead of going silent.
 		if rec.Decision == store.DecisionApproved {
-			failed, ferr := st.LookupFailedApply(store.FailedApplyKey{ContainerName: e.Container, RegistryDigest: e.RegistryDigest})
+			failed, ferr := st.LookupFailedDigest(e.RegistryDigest)
 			if ferr != nil || (failed != nil && !rec.DecidedAt.After(failed.FailedAt)) {
 				kept = append(kept, e)
 				continue

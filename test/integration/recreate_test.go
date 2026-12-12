@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/updater"
 )
 
@@ -112,7 +111,7 @@ func TestRecreate_NewImageConfigAndAnonymousVolume(t *testing.T) {
 	}
 
 	u := &updater.Updater{
-		Docker:         docker.New(""),
+		Docker:         realDocker(t),
 		StartupGrace:   time.Second,
 		HealthInterval: 500 * time.Millisecond,
 		HealthTimeout:  30 * time.Second,
@@ -241,7 +240,7 @@ func TestRecreate_KeepsUserDeclaredConfig(t *testing.T) {
 	t.Cleanup(func() { _, _ = exec.Command("docker", "volume", "rm", "-f", cacheVolume).CombinedOutput() })
 
 	u := &updater.Updater{
-		Docker:         docker.New(""),
+		Docker:         realDocker(t),
 		StartupGrace:   time.Second,
 		HealthInterval: 500 * time.Millisecond,
 		HealthTimeout:  30 * time.Second,
@@ -311,7 +310,7 @@ func TestRecreate_SourcelessDeclaredVolume(t *testing.T) {
 	t.Cleanup(func() { _, _ = exec.Command("docker", "volume", "rm", "-f", oldVolume).CombinedOutput() })
 
 	u := &updater.Updater{
-		Docker:         docker.New(""),
+		Docker:         realDocker(t),
 		StartupGrace:   time.Second,
 		HealthInterval: 500 * time.Millisecond,
 		HealthTimeout:  30 * time.Second,
@@ -352,7 +351,7 @@ func TestRecreate_ClearedEntrypointStaysCleared(t *testing.T) {
 	waitForLog(t, id, "cleared")
 
 	u := &updater.Updater{
-		Docker:         docker.New(""),
+		Docker:         realDocker(t),
 		StartupGrace:   2 * time.Second,
 		HealthInterval: 500 * time.Millisecond,
 		HealthTimeout:  10 * time.Second,

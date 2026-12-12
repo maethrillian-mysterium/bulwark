@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/config"
@@ -79,6 +80,14 @@ type Scanner struct {
 	// record. nil means nothing is recorded: every trust label is ignored
 	// and the container held (fail closed).
 	TrustedLabels func(name string) map[string]string
+
+	// FirstSeen returns when the candidate registry digest of a repository
+	// was first seen (recording now on first sight); store.Store.FirstSeen.
+	// nil means the age cannot be measured: with a cooldown configured the
+	// update is deferred (fail closed). Used only by the image cooldown.
+	FirstSeen func(repository, digest string, now time.Time) (time.Time, error)
+	// Now overrides the clock for the cooldown; nil means time.Now.
+	Now func() time.Time
 }
 
 // Result is the per-container outcome of a scan.
@@ -112,7 +121,12 @@ type Result struct {
 	// no bulwark.hook.* label for that hook. A label and an override that set
 	// the same hook to different paths hold the container instead.
 	Override config.ContainerOverride
-	Err      error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
+	// CooldownUntil is when a cooldown-deferred update becomes eligible; zero
+	// when the age could not be measured. CooldownReason is non-empty when
+	// the image cooldown defers this update (see Deferred).
+	CooldownUntil  time.Time
+	CooldownReason string
+	Err            error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
 }
 
 // HasUpdate reports whether the registry advertises a different digest than
@@ -415,6 +429,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		assessment.Rationale = "HELD from auto-apply, fix container labels or overrides: " +
 			strings.Join(overrides.Problems, "; ") + ". (" + assessment.Rationale + ")"
 	}
+	s.applyCooldown(&r, assessment)
 	r.Assessment = assessment
 	return r
 }

@@ -19,14 +19,17 @@ docker:
   host: tcp://socket-proxy:2375
   # Host-local install without a proxy? Use the raw socket instead:
   # host: unix:///var/run/docker.sock
-  # TLS to the Docker API is NOT IMPLEMENTED YET. Setting docker.tls is a
-  # startup error until it ships; use a docker-socket-proxy on a private
-  # network instead.
+  # Leave host empty to find the daemon the way the docker CLI does:
+  # DOCKER_HOST, then the current docker context, then the default socket.
+  #
+  # TLS to a remote daemon (tcp:// or https://). The daemon's certificate is
+  # always verified: against ca when set, else the system roots. cert and
+  # key are the client pair for a daemon started with --tlsverify.
   # tls:
   #   enabled: true
-  #   cert: ""
-  #   key: ""
-  #   ca: ""
+  #   ca: /certs/ca.pem
+  #   cert: /certs/cert.pem
+  #   key: /certs/key.pem
 
 # When to scan for updates and when to actually apply them.
 # Set EITHER scan_interval OR check, not both (both is a startup error).
@@ -326,12 +329,26 @@ overrides:
   # ./hooks:/hooks:ro mount in docker-compose.example.yaml). Until it exists, every approved *-db update
   # fails at this hook and is not applied (fail closed).
   #
+  # cooldown (e.g. "14d", "0" to disable) replaces cooldown.min_age for the
+  # matching container; the longest of several matching patterns wins. See
+  # docs/cooldown.md.
+  #
   # schedule, health_timeout, snapshot_dataset and classification_policy are
   # not implemented per container yet and are startup errors.
   containers:
     "*-db":
       risk_override:    review
       pre_update_hook:  /hooks/db-backup.sh
+
+# Supply-chain cooldown (off by default): an update is deferred until bulwark
+# has known its image digest for at least min_age (Go duration or whole days,
+# max 90d; "0" or empty = off). Measured from when bulwark first saw the
+# digest, not the image's own timestamp; a fresh data dir waits one full
+# cooldown. Approving an update bypasses it. A tag republished more often than
+# min_age (nightly/latest) never becomes eligible: use a shorter per-container
+# cooldown, "0", or approve manually. Docs: docs/cooldown.md
+# cooldown:
+#   min_age: 7d
 
 # Which containers Bulwark manages.
 #   opt-out (default): every container, unless it carries bulwark.enable=false.
