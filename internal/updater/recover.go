@@ -363,30 +363,37 @@ func (u *Updater) recoverLeftover(c docker.Container, byName map[string]docker.C
 	return needsHuman(fmt.Sprintf("%s is stopped under its preserved name %s and bulwark has no record of its update, so it was left as found; if %s should run, rename it back and start it", name, c.Name, name))
 }
 
-// restartJournaledDependents starts the shared-network dependents that were running
-// before the update, once a rollback has put the old container back under
-// the ID they are attached to. The update stopped them with it, and Docker
-// does not restart a container when the one whose network it shares comes
-// back.
+// restartJournaledDependents restarts the shared-network dependents once a
+// rollback has put the old container back under the ID they are attached
+// to. A dependent keeps running when its parent stops, but with no network
+// left, and a restarted parent gets a NEW namespace: so every dependent that
+// was running before the update or is running now is stopped, started and
+// health-checked again, as an in-process rollback does (restartDependent).
 func (u *Updater) restartJournaledDependents(r Recovery, e JournalEntry, byID map[string]docker.Container) Recovery {
 	r.Action = RecoveryRolledBack
-	ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
-	defer cancel()
 	var failed []string
-	for _, d := range e.Dependents {
-		if !d.WasRunning {
+	for _, jd := range e.Dependents {
+		if _, ok := byID[jd.ID]; !ok {
+			if jd.WasRunning {
+				failed = append(failed, jd.Name+" (gone)")
+			}
 			continue
 		}
-		c, ok := byID[d.ID]
-		if !ok {
-			failed = append(failed, d.Name+" (gone)")
+		d := &netDependent{name: jd.Name, oldID: jd.ID, wasRunning: jd.WasRunning}
+		ictx, icancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+		insp, err := u.Docker.InspectContainer(ictx, jd.ID)
+		icancel()
+		if err != nil || insp == nil {
+			failed = append(failed, fmt.Sprintf("%s (inspect: %v)", jd.Name, err))
 			continue
 		}
-		if c.State == "running" {
-			continue
-		}
-		if err := u.Docker.StartContainer(ctx, d.ID); err != nil {
-			failed = append(failed, fmt.Sprintf("%s (%v)", d.Name, err))
+		d.insp = insp
+		grace, _ := insp.HealthcheckStartPeriod()
+		ctx, cancel := context.WithTimeout(context.Background(), u.stopSettleWindow(insp)+2*u.recoveryTimeout()+u.healthBudget(grace, 0))
+		err = u.restartDependent(ctx, d)
+		cancel()
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("%s (%v)", jd.Name, err))
 		}
 	}
 	if len(failed) > 0 {

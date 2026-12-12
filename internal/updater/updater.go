@@ -521,7 +521,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// Right before the parent stops: a container that joined it during the
 	// hook or pull would lose its network. Nothing is touched yet.
 	if err := u.checkDependentSet(ctx, insp, deps); err != nil {
-		u.tryDestroySnapshot(ctx, &res, logger)
+		u.tryDestroySnapshot(context.WithoutCancel(ctx), &res, logger)
 		res.Err = err
 		res.DependentsBlocked = !isCtxErr(err)
 		return res
@@ -577,7 +577,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}()
 	}
 	graceOverride, _ := insp.HealthcheckStartPeriod()
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.recreateBudget(insp, graceOverride, opts.HealthTimeout))
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.recreateBudget(insp, deps, graceOverride, opts.HealthTimeout))
 	defer cancel()
 	advance := func(p Phase) error {
 		entry.Phase = p
@@ -718,18 +718,22 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 			gone = true
 		}
 	}
-	if recorded || gone {
-		// Kept for retention (U10k) or destroyed now; either way no
-		// journal entry names it any more.
-		u.retainSnapshot(ctx, &res, originalName, opts.SnapshotTarget, logger)
-		if !gone {
-			// A "healthy" entry stays (the old container is still there, or
-			// the delete failed); drop the snapshot from it: recovery of a
-			// healthy update never touches it, retention owns it now.
-			entry.SnapshotID = ""
-			_ = advance(PhaseHealthy)
+	if recorded && !gone && res.SnapshotID != "" {
+		// A "healthy" entry stays (the old container is still there, or the
+		// delete failed). Drop the snapshot from it before retention owns
+		// it; if that write fails the entry keeps it, and recovery of the
+		// healthy update destroys it then.
+		entry.SnapshotID = ""
+		if err := advance(PhaseHealthy); err != nil {
+			recorded = false
+			logger.Warn("updater: snapshot left to the journal entry that names it", "container", originalName, "snapshot", res.SnapshotID)
 		}
-	} else if res.SnapshotID != "" {
+	}
+	if recorded || gone {
+		// Kept for retention (U10k) or destroyed now; no journal entry
+		// names it any more.
+		u.retainSnapshot(ctx, &res, originalName, opts.SnapshotTarget, logger)
+	} else if res.SnapshotID != "" && entry.SnapshotID != "" {
 		logger.Warn("updater: journal still says the update is unfinished; keeping the snapshot a recovery would restore", "container", originalName, "snapshot", res.SnapshotID)
 	}
 

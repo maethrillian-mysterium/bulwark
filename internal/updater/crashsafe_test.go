@@ -608,3 +608,16 @@ func TestApply_LeftoverPreservedNameRefusedBeforeStop(t *testing.T) {
 		t.Fatalf("err %v ops %v", res.Err, d.ops)
 	}
 }
+
+// The detached budget grows with each shared-network dependent: their stop,
+// recreate and health wait run in the same section (U09 x U10i).
+func TestRecreateBudget_CoversDependents(t *testing.T) {
+	u := &Updater{HealthTimeout: 60 * time.Second, HealthInterval: 2 * time.Second}
+	base := u.recreateBudget(nil, nil, 0, 0)
+	deps := []*netDependent{{name: "a"}, {name: "b", healthTimeout: 5 * time.Minute}}
+	got := u.recreateBudget(nil, deps, 0, 0)
+	want := base + 2*(u.stopSettleWindow(nil)+4*u.recoveryTimeout()) + u.healthBudget(0, 0) + u.healthBudget(0, 5*time.Minute)
+	if got != want {
+		t.Fatalf("budget %s, want %s", got, want)
+	}
+}

@@ -36,7 +36,23 @@ func (u *Updater) journalPut(e JournalEntry, logger *slog.Logger) error {
 // as waitForHealthyWithTimeout will run it, and a recovery step on top.
 // Rollback phases run on contexts of their own, so it does not need to
 // cover them.
-func (u *Updater) recreateBudget(old *docker.ContainerInspect, graceOverride, timeoutOverride time.Duration) time.Duration {
+func (u *Updater) recreateBudget(old *docker.ContainerInspect, deps []*netDependent, graceOverride, timeoutOverride time.Duration) time.Duration {
+	budget := u.stopSettleWindow(old) + 4*u.recoveryTimeout() + u.healthBudget(graceOverride, timeoutOverride)
+	// Each shared-network dependent is stopped, renamed, recreated, started,
+	// health-checked and removed in the same section.
+	for _, d := range deps {
+		var grace time.Duration
+		if d.insp != nil {
+			grace, _ = d.insp.HealthcheckStartPeriod()
+		}
+		budget += u.stopSettleWindow(d.insp) + 4*u.recoveryTimeout() + u.healthBudget(grace, d.healthTimeout)
+	}
+	return budget
+}
+
+// healthBudget is the longest one health wait can take: the effective
+// timeout (at least the start period plus one interval) and one more poll.
+func (u *Updater) healthBudget(graceOverride, timeoutOverride time.Duration) time.Duration {
 	timeout := u.HealthTimeout
 	if timeoutOverride > 0 {
 		timeout = timeoutOverride
@@ -51,7 +67,7 @@ func (u *Updater) recreateBudget(old *docker.ContainerInspect, graceOverride, ti
 	if minTimeout := graceOverride + interval; timeout < minTimeout {
 		timeout = minTimeout
 	}
-	return u.stopSettleWindow(old) + 4*u.recoveryTimeout() + timeout + interval
+	return timeout + interval
 }
 
 // setRestartPolicy changes a container's restart policy when it differs

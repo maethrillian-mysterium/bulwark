@@ -201,6 +201,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		if r.MonitorOnly {
 			continue // bulwark.monitor-only: scanned and notified, never applied, not a hold
 		}
+		if r.HoldOnly && u != nil && u.SelfID != "" && r.Container.ID == u.SelfID {
+			continue // bulwark itself: never applied, and its hold holds no peers
+		}
 		if r.HoldOnly {
 			// A peer carried by a per-image trigger: it is never applied
 			// and its trust gate, labels and snapshot target are not

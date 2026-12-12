@@ -3,6 +3,7 @@ package updater
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -729,9 +730,12 @@ func TestRecover_RepointingPhase_NeedsHumanNamesDependents(t *testing.T) {
 }
 
 // A rollback restarts the dependents that were running, after the old
-// container is back; ones that were stopped stay stopped.
+// container is back. Docker keeps a dependent "running" when its parent
+// stops (with no network left), so it is stopped and started again; ones
+// that were stopped stay stopped.
 func TestRecover_RollbackRestartsRunningDependents(t *testing.T) {
 	d := crashStateWithDependent(t, boolp(true))
+	d.containers["dep-id"].Running = true
 	d.containers["idle-id"] = &docker.ContainerInspect{ID: "idle-id", Name: "/idle", Config: json.RawMessage(`{"Image":"x"}`)}
 	snap := &fakeSnapshotBackend{}
 	u := fastUpdater(d)
@@ -742,9 +746,9 @@ func TestRecover_RollbackRestartsRunningDependents(t *testing.T) {
 	if r.Action != RecoveryRolledBack {
 		t.Fatalf("action %s err %v ops %v", r.Action, r.Err, d.ops)
 	}
-	old, dep := indexOf(d.ops, "start:old-id"), indexOf(d.ops, "start:dep-id")
-	if dep < 0 || dep < old {
-		t.Fatalf("dependent not restarted after the old container: %v", d.ops)
+	old, stop, dep := indexOf(d.ops, "start:old-id"), indexOf(d.ops, "stop:dep-id"), indexOf(d.ops, "start:dep-id")
+	if dep < 0 || dep < old || stop < old || stop > dep {
+		t.Fatalf("dependent not stopped and restarted after the old container: %v", d.ops)
 	}
 	if containsOp(d.ops, "start:idle-id") {
 		t.Fatalf("a stopped dependent was started: %v", d.ops)
@@ -772,4 +776,39 @@ type spyJournal struct {
 func (s *spyJournal) Put(e JournalEntry) error {
 	s.onPut(e)
 	return s.recordingJournal.Put(e)
+}
+
+type failSecondHealthy struct {
+	*recordingJournal
+	n int
+}
+
+func (f *failSecondHealthy) Put(e JournalEntry) error {
+	if e.Phase == PhaseHealthy {
+		f.n++
+		if f.n == 2 {
+			return errors.New("disk full")
+		}
+	}
+	return f.recordingJournal.Put(e)
+}
+
+// Review (merge): when the write that drops the snapshot from a kept
+// "healthy" entry fails, the snapshot is left to that entry (recovery of the
+// healthy update destroys it) instead of also being handed to retention.
+func TestApply_ClearSnapshotWriteFails_SnapshotLeftToEntry(t *testing.T) {
+	d := newPolicyDocker("always")
+	d.healthTimeline = healthyTimeline
+	d.failNth["remove"] = 1
+	j := &failSecondHealthy{recordingJournal: newRecordingJournal()}
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Journal = j
+	u.Snapshots = snap
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{SnapshotTarget: "tank/app"})
+	assertOutcome(t, res, OutcomeApplied)
+	e := j.entries["old-id"]
+	if e.Phase != PhaseHealthy || e.SnapshotID == "" || len(snap.destroyed) != 0 || res.SnapshotRetained {
+		t.Fatalf("entry %+v destroyed %v retained %v", e, snap.destroyed, res.SnapshotRetained)
+	}
 }

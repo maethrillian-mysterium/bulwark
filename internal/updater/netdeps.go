@@ -162,11 +162,10 @@ func withNetworkMode(cfg docker.CreateContainerConfig, mode string) (docker.Crea
 // namespace and prepares its re-creation up front, before the parent is
 // touched. It fails closed: any doubt returns ErrDependentsUnverifiable.
 //
-// Crash recovery (not implemented here): a crash between a dependent's rename
-// and its re-creation leaves it as "<name>-bulwark-old" with the old parent
-// gone, so a restart cannot fix it; recovery must recreate it against the
-// current parent. The apply journal (U10i) should record dependents so that
-// recovery knows about them.
+// Crash recovery: the apply journal records the dependents and enters
+// "repointing" before any is recreated. A crash before that is rolled back
+// at the next start and the dependents restarted; a crash during it (a
+// dependent may be left as "<name>-bulwark-old") is reported for a human.
 func (u *Updater) findDependents(ctx context.Context, parent *docker.ContainerInspect) ([]*netDependent, error) {
 	fail := func(format string, args ...any) ([]*netDependent, error) {
 		return nil, fmt.Errorf("%w: "+format, append([]any{ErrDependentsUnverifiable}, args...)...)

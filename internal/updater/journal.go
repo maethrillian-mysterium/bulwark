@@ -59,10 +59,10 @@ type JournalEntry struct {
 	Phase         Phase                `json:"phase"`
 	Started       time.Time            `json:"started"`
 	// Dependents are the containers sharing the old container's network
-	// namespace (network_mode container:/service:). The update stops them
-	// with it; recovery restarts the ones that were running once the old
-	// container is back, and names them when it leaves the update to a
-	// human.
+	// namespace (network_mode container:/service:). They keep running when
+	// it stops, with no network; recovery restarts them once the old
+	// container is back (a new namespace), and names them when it leaves
+	// the update to a human.
 	Dependents []JournalDependent `json:"dependents,omitempty"`
 }
 
