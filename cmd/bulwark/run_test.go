@@ -215,8 +215,13 @@ func TestRun_DedupSilencesRepeatScans(t *testing.T) {
 	}()
 	waitForReady(t, addr)
 
-	// Allow plenty of cycles to fire.
-	time.Sleep(150 * time.Millisecond)
+	// Wait until at least three cycles have run (a fixed sleep was flaky
+	// on a loaded CI runner, where one cycle with an apply can take most
+	// of it).
+	deadline := time.Now().Add(10 * time.Second)
+	for atomic.LoadInt32(&dockerStub.listCalls) < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	cancel()
 	<-done
 
