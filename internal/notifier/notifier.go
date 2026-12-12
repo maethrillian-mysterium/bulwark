@@ -31,7 +31,11 @@ type Event struct {
 	// key — names are not stable across Compose recreates, IDs are.
 	// Empty when the event is synthesised by `bulwark notify-test` or
 	// when the source pipeline didn't have an ID handy.
-	ContainerID    string
+	ContainerID string
+	// MonitorOnly marks a container labelled bulwark.monitor-only: its
+	// updates are reported but never applied, so an approval cannot silence
+	// the alert.
+	MonitorOnly    bool
 	Image          string
 	ComposeProject string
 	Risk           types.RiskLevel

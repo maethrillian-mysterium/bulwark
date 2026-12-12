@@ -155,7 +155,12 @@ hooks:
 # Container labels Bulwark understands (anything else under bulwark.* makes the
 # container be SKIPPED with a warning in the scan output — fail closed, so a
 # typo never silently changes behaviour):
-#   bulwark.enable: "false"            opt this container out
+#   bulwark.enable: "false"            opt this container out (opt-out mode); in
+#                                      opt-in mode only "true" containers are managed
+#   bulwark.monitor-only: "true"       scan and notify, never apply
+#   bulwark.depends-on: "db,cache"     apply these first (same compose project:
+#                                      service or container names; otherwise
+#                                      container names among standalone containers)
 #   bulwark.risk: review               ratchet risk UP (safe|review|breaking)
 #   bulwark.hook.pre-update: /p        pre-update hook (aborts on failure)
 #   bulwark.hook.post-update: /p       post-update hook
@@ -305,6 +310,13 @@ overrides:
     "*-db":
       risk_override:    review
       pre_update_hook:  /hooks/db-backup.sh
+
+# Which containers Bulwark manages.
+#   opt-out (default): every container, unless it carries bulwark.enable=false.
+#   opt-in: only containers you label bulwark.enable=true; the rest are ignored.
+# The label must be set on the container (compose labels, docker run --label);
+# an image publisher cannot opt a container in.
+label_mode: opt-out
 
 # Stacks/containers/images Bulwark must never touch.
 exclude:

@@ -77,6 +77,9 @@ func (s *stubUpdaterDocker) InspectContainer(_ context.Context, id string) (*doc
 	atomic.AddInt32(&s.inspects, 1)
 	return s.containers[id], nil
 }
+func (s *stubUpdaterDocker) InspectImage(_ context.Context, id string) (*docker.ImageInspect, error) {
+	return &docker.ImageInspect{ID: id, Config: json.RawMessage(`{}`)}, nil
+}
 func (s *stubUpdaterDocker) StopContainer(_ context.Context, _ string, _ int) error {
 	atomic.AddInt32(&s.stops, 1)
 	return nil
@@ -142,6 +145,7 @@ func TestScanApply_SafeUpdate_AppliesAndAdjustsAction(t *testing.T) {
 			"old-id": {
 				ID:              "old-id",
 				Name:            "/sonarr",
+				Image:           "sha256:old",
 				ImageRef:        "lscr.io/linuxserver/sonarr:4.0.10-ls45",
 				Running:         true,
 				Health:          docker.HealthNone,
@@ -311,6 +315,7 @@ func TestScanApply_ReviewWithApprovalApplies(t *testing.T) {
 			"old-id": {
 				ID:              "old-id",
 				Name:            "/app",
+				Image:           "sha256:old",
 				ImageRef:        "ghcr.io/owner/app:1.0",
 				Running:         true,
 				Health:          docker.HealthNone,
@@ -438,6 +443,7 @@ func TestScanApply_HealthFailureRollsBack(t *testing.T) {
 			"old-id": {
 				ID:              "old-id",
 				Name:            "/sonarr",
+				Image:           "sha256:old",
 				ImageRef:        "lscr.io/linuxserver/sonarr:4.0.10-ls45",
 				Running:         true,
 				Health:          docker.HealthNone,
@@ -523,6 +529,7 @@ func buildComposeFixture(t *testing.T, specs []composeSpec, health docker.Health
 		stubContainers[oldID] = &docker.ContainerInspect{
 			ID:              oldID,
 			Name:            "/" + sp.name,
+			Image:           "sha256:old",
 			ImageRef:        sp.imageRef,
 			Running:         true,
 			Health:          docker.HealthNone,

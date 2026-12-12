@@ -97,6 +97,7 @@ var dispositions = []disposition{
 	{"overrides.containers.*.rollback_hook", "cmd/bulwark/apply.go", "r.Override.RollbackHook"},
 	{"overrides.containers.*", "", ""},
 	{"exclude", "internal/scanner/scanner.go", "Exclude."},
+	{"label_mode", "internal/scanner/scanner.go", "OptIn"},
 	{"api.enabled", "cmd/bulwark/run.go", "API.Enabled"},
 	{"api.listen", "cmd/bulwark/run.go", "API.Listen"},
 	{"api.auth", "cmd/bulwark/auth.go", "API.Auth"},
