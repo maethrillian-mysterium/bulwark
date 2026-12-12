@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -78,6 +79,12 @@ type Result struct {
 	// honoured. The container is still scanned and notified about, but it is
 	// held: never auto-applied until the labels are fixed.
 	LabelProblems []string
+	// MonitorOnly is true when the operator set bulwark.monitor-only on the
+	// container: it is scanned and notified about, and never applied.
+	MonitorOnly bool
+	// Dependencies are the names from the operator's bulwark.depends-on label,
+	// used only to order apply (SortByDependencies).
+	Dependencies []string
 	// ImageBakedLabels lists the bulwark.* label keys the running image baked
 	// in. They have already been removed from Container.Labels; the apply
 	// pipeline also removes them from the recreated container so they are not
@@ -167,6 +174,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		}
 	}
 	var labelSourceProblems, imageBaked []string
+	enableUnverified := false // the operator's bulwark.enable could not be verified
 	if insp != nil {
 		src := docker.OperatorLabels(c.Labels, insp.Labels)
 		c.Labels = src.Labels
@@ -186,6 +194,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		// An unverifiable opt-out must hold, not hide: drop it so the
 		// container is still scanned and notified about.
 		if _, ok := c.Labels["bulwark.enable"]; ok {
+			enableUnverified = true
 			kept := make(map[string]string, len(c.Labels))
 			for k, v := range c.Labels {
 				if k != "bulwark.enable" {
@@ -210,6 +219,32 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		r.Skipped = true
 		r.SkipReason = "bulwark.enable=false on container"
 		return r
+	}
+	// Opt-in mode: only an operator-set bulwark.enable=true manages a
+	// container. Image-baked labels were already dropped above, so a publisher
+	// cannot opt itself in. Unlabelled, mislabelled and unverifiable
+	// (image not inspectable) containers are all ignored: fail closed.
+	// An operator mistake we can see (an unverifiable or unparseable enable
+	// label) is held and reported, not hidden: the container is scanned and
+	// notified about but never applied.
+	if s.Config.OptIn() && !overrides.OptedIn {
+		switch {
+		case enableUnverified:
+			overrides.Problems = append(overrides.Problems, "opt-in mode: bulwark.enable could not be verified as operator-set (running image could not be inspected)")
+		case hasEnableProblem(overrides.Problems):
+			// ParseLabels already reported the bad value; hold it.
+		default:
+			r.Skipped = true
+			r.SkipReason = "opt-in mode: container lacks an operator-set bulwark.enable=true"
+			if slices.Contains(imageBaked, "bulwark.enable") {
+				r.SkipReason += " (the image bakes one in, which is ignored; set a different spelling such as \"yes\" on the container)"
+			}
+			return r
+		}
+	}
+	r.MonitorOnly = overrides.MonitorOnly
+	if insp != nil { // an unverifiable depends-on label must not reorder peers
+		r.Dependencies = overrides.DependsOn
 	}
 	// Fail closed on the apply side only: a bulwark.* label we cannot honour
 	// (typo, not implemented yet, or bad value) holds the container (never
@@ -318,6 +353,9 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			}
 		}
 	}
+	if r.MonitorOnly {
+		assessment.Rationale = "MONITOR-ONLY (bulwark.monitor-only): reported, never applied. (" + assessment.Rationale + ")"
+	}
 	if len(overrides.Problems) > 0 {
 		if assessment.Level < types.RiskReview {
 			assessment.Level = types.RiskReview
@@ -327,6 +365,15 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	}
 	r.Assessment = assessment
 	return r
+}
+
+func hasEnableProblem(problems []string) bool {
+	for _, p := range problems {
+		if strings.HasPrefix(p, "bulwark.enable=") {
+			return true
+		}
+	}
+	return false
 }
 
 // hookSourceConflicts reports every hook that the container's own

@@ -153,6 +153,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			continue
 		}
 		project := r.Container.ComposeProject()
+		if r.MonitorOnly {
+			continue // bulwark.monitor-only: scanned and notified, never applied, not a hold
+		}
 		tier, why := applyEligibility(r, rec.st, gate)
 		if tier == tierHold {
 			if why != "" {
@@ -208,6 +211,22 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		r := c.r
 		if c.held != nil {
 			out[r.Container.Name] = *c.held
+			continue
+		}
+		// bulwark.depends-on: never apply on top of a dependency that did not
+		// apply cleanly this cycle (failed, rolled back, held or skipped).
+		depSkipped := false
+		for _, dep := range r.Dependencies {
+			if doc, ok := out[dep]; ok && !doc.Success {
+				out[r.Container.Name] = applyOutcome{StackSkipped: true, StackPeer: dep, OldImage: r.Container.Image, NewImage: r.Reference.String()}
+				detail := fmt.Sprintf("bulwark.depends-on: dependency %q did not apply cleanly earlier in this cycle", dep)
+				logger.Warn("apply: stack-skipped", "container", r.Container.Name, "peer", dep, "reason", detail, "dry_run", rec.dryRun)
+				rec.record(r, store.ActionStackSkipped, api.EventApplyStackSkipped, detail)
+				depSkipped = true
+				break
+			}
+		}
+		if depSkipped {
 			continue
 		}
 		if c.project != "" {
