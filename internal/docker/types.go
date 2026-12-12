@@ -85,6 +85,9 @@ type ContainerInspect struct {
 	Image           string // e.g. "sha256:abc..."
 	ImageRef        string // the human-readable ref (e.g. "lscr.io/.../sonarr:4.0.10")
 	Running         bool
+	Restarting      bool      // State.Restarting: the engine is mid restart-policy restart
+	RestartCount    int       // top-level RestartCount: restart-policy restarts so far
+	StartedAt       time.Time // State.StartedAt: zero when absent or unparsable
 	Health          HealthStatus
 	Config          json.RawMessage // Cmd, Env, Labels, ExposedPorts, Image, etc.
 	HostConfig      json.RawMessage // Binds, RestartPolicy, NetworkMode, etc.

@@ -74,6 +74,11 @@ type fakeDocker struct {
 
 	inspectCalls atomic.Int32
 
+	// inspectMutate, when set, edits a copy of the inspect result; n is the
+	// 0-based number of inspects of that id so far (U10k restart tests).
+	inspectMutate func(id string, n int, c *docker.ContainerInspect)
+	inspectByID   map[string]int
+
 	// missingImage makes InspectImage report the old image as absent.
 	missingImage bool
 
@@ -171,10 +176,19 @@ func (f *fakeDocker) InspectContainer(_ context.Context, id string) (*docker.Con
 		cp.Health = h
 		return &cp, nil
 	}
-	if f.healthTimeline != nil {
+	if f.healthTimeline != nil || f.inspectMutate != nil {
 		// Clone so the timeline doesn't mutate stored state.
 		cp := *c
-		cp.Health = f.healthTimeline(idx)
+		if f.healthTimeline != nil {
+			cp.Health = f.healthTimeline(idx)
+		}
+		if f.inspectMutate != nil {
+			if f.inspectByID == nil {
+				f.inspectByID = map[string]int{}
+			}
+			f.inspectMutate(id, f.inspectByID[id], &cp)
+			f.inspectByID[id]++
+		}
 		return &cp, nil
 	}
 	return c, nil
@@ -304,10 +318,11 @@ func TestApply_HappyPath_NoHealthcheck(t *testing.T) {
 	fd.healthTimeline = func(i int) docker.HealthStatus { return docker.HealthNone }
 
 	u := &Updater{
-		Docker:         fd,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	// After CreateContainer adds the entry, also flag it Running so the
 	// no-HEALTHCHECK path accepts it.
@@ -374,10 +389,11 @@ func TestApply_HappyPath_WithHealthcheck(t *testing.T) {
 	}
 
 	u := &Updater{
-		Docker:         fd,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 	if res.Err != nil {
@@ -399,11 +415,12 @@ func TestApplyWithOptions_TakesSnapshotAndDestroysOnSuccess(t *testing.T) {
 	fd.healthTimeline = func(i int) docker.HealthStatus { return docker.HealthNone }
 	snap := &fakeSnapshotBackend{}
 	u := &Updater{
-		Docker:         fd,
-		Snapshots:      snap,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		Snapshots:       snap,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "lscr.io/.../sonarr:1.1",
 		ApplyOptions{SnapshotTarget: "tank/data/sonarr", SnapshotLabel: "pre"})
@@ -438,11 +455,12 @@ func TestApplyWithOptions_RestoresSnapshotOnHealthFailure(t *testing.T) {
 	}
 	snap := &fakeSnapshotBackend{}
 	u := &Updater{
-		Docker:         fd,
-		Snapshots:      snap,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		Snapshots:       snap,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0",
 		ApplyOptions{SnapshotTarget: "tank/data/app"})
@@ -469,11 +487,12 @@ func TestApplyWithOptions_NoSnapshotTargetSkipsSnapshotting(t *testing.T) {
 	fd.healthTimeline = func(i int) docker.HealthStatus { return docker.HealthNone }
 	snap := &fakeSnapshotBackend{}
 	u := &Updater{
-		Docker:         fd,
-		Snapshots:      snap,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		Snapshots:       snap,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "x:2", ApplyOptions{})
 	if res.Err != nil {
@@ -531,11 +550,12 @@ func TestApplyWithOptions_SnapshotRestoreFailureIsRollbackFailed(t *testing.T) {
 	}
 	snap := &fakeSnapshotBackend{failOnRestore: true}
 	u := &Updater{
-		Docker:         fd,
-		Snapshots:      snap,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		Snapshots:       snap,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0",
 		ApplyOptions{SnapshotTarget: "tank/data/app"})
@@ -568,10 +588,11 @@ func TestApply_RollbackOnUnhealthy(t *testing.T) {
 		return docker.HealthUnhealthy
 	}
 	u := &Updater{
-		Docker:         fd,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 	if res.Err == nil {
@@ -604,10 +625,11 @@ func TestApply_RollbackOnStartFailure(t *testing.T) {
 		failurePoints: map[string]error{"start": errors.New("oom")},
 	}
 	u := &Updater{
-		Docker:         fd,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 	// First start (the new container) fails; second start (the old one,
@@ -690,11 +712,12 @@ func TestApplyWithOptions_PreUpdateHookFires(t *testing.T) {
 	hr := hooks.NewFakeRunner()
 	hr.On("/hooks/pre.sh", []byte("ok"), nil)
 	u := &Updater{
-		Docker:         fd,
-		Hooks:          hr,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		Hooks:           hr,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "lscr.io/.../sonarr:2",
 		ApplyOptions{PreUpdateHook: "/hooks/pre.sh"})
@@ -752,11 +775,12 @@ func TestApplyWithOptions_PostUpdateHookFiresOnSuccess(t *testing.T) {
 	hr := hooks.NewFakeRunner()
 	hr.On("/hooks/post.sh", nil, nil)
 	u := &Updater{
-		Docker:         fd,
-		Hooks:          hr,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		Hooks:           hr,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	if res := u.ApplyWithOptions(context.Background(), "old-id", "x:2",
 		ApplyOptions{PostUpdateHook: "/hooks/post.sh"}); res.Err != nil {
@@ -784,11 +808,12 @@ func TestApplyWithOptions_PostUpdateFailureNonFatal(t *testing.T) {
 	hr := hooks.NewFakeRunner()
 	hr.On("/hooks/post.sh", []byte("oops"), errors.New("exit 1"))
 	u := &Updater{
-		Docker:         fd,
-		Hooks:          hr,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		Hooks:           hr,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "x:2",
 		ApplyOptions{PostUpdateHook: "/hooks/post.sh"})
@@ -812,11 +837,12 @@ func TestApplyWithOptions_RollbackHookFiresOnRollback(t *testing.T) {
 	hr := hooks.NewFakeRunner()
 	hr.On("/hooks/rb.sh", nil, nil)
 	u := &Updater{
-		Docker:         fd,
-		Hooks:          hr,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          fd,
+		Hooks:           hr,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "x:2",
 		ApplyOptions{RollbackHook: "/hooks/rb.sh"})
@@ -845,10 +871,11 @@ func TestWaitForHealthy_TimesOutWhenStuckStarting(t *testing.T) {
 		healthTimeline: func(_ int) docker.HealthStatus { return docker.HealthStarting },
 	}
 	u := &Updater{
-		Docker:         fd,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  20 * time.Millisecond,
+		Docker:          fd,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   20 * time.Millisecond,
 	}
 	healthy, status, err := u.waitForHealthy(context.Background(), "x", 0)
 	if healthy {
@@ -883,10 +910,11 @@ func TestWaitForHealthy_StartPeriodOverrideExtendsTimeout(t *testing.T) {
 		},
 	}
 	u := &Updater{
-		Docker:         fd,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  3 * time.Millisecond, // less than 4 polls × 1ms
+		Docker:          fd,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   3 * time.Millisecond, // less than 4 polls × 1ms
 	}
 	// Override of 50ms = much longer than the configured timeout. The
 	// new behaviour stretches the timeout; the container becomes

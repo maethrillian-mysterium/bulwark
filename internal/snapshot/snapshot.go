@@ -51,6 +51,16 @@ type Backend interface {
 	List(ctx context.Context, target string) ([]Snapshot, error)
 }
 
+// Identifier is an optional Backend interface: Identity returns a stable,
+// credential-free string naming WHICH target the backend operates on (for
+// example a Proxmox node/kind/vmid, or a restic repository). It is recorded
+// next to a retained snapshot so a later prune never destroys a snapshot id
+// through a backend that was reconfigured to point somewhere else. Backends
+// whose name already identifies the target (zfs, btrfs) do not implement it.
+type Identifier interface {
+	Identity() string
+}
+
 // Snapshot is the minimal record returned by List. The ID is whatever the
 // backend uses to identify the snapshot internally (e.g. "pool/data@bulwark-20260501T0900").
 type Snapshot struct {

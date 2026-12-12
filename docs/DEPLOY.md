@@ -622,6 +622,88 @@ snapshots:
 The password file must be readable by the `bulwark` user. Create
 it on the host with `umask 077; echo $REPO_PASSWORD > restic.password`.
 
+**Retention.** The pre-update snapshot of a *successful* update is kept
+rather than destroyed at once, so the data can still be restored by
+hand (for Proxmox, the VM/LXC snapshot is the only restore point).
+`snapshots.retention` (default `24h`; `0s` = destroy at the next
+successful cycle) sets the minimum age. A kept snapshot is destroyed by
+the first successful `--apply` scan cycle that starts after the update
+*and* once the retention has elapsed, whichever is later. Retained
+snapshots are recorded in `snapshot-retention.json` under `--data-dir`;
+without a data dir there is nowhere to record them and they are
+destroyed immediately, as before.
+
+Pruning happens only in a cycle that ran inside the maintenance window
+(or when no window is configured). A cycle outside the window, including
+an urgent-only apply (`auto_apply_urgent_safe`), never prunes, so with a
+narrow window retention lasts until the next window.
+
+**restic: Bulwark only forgets.** Destroying a restic snapshot runs
+`restic forget <id>` without `--prune` (a prune of a large or remote
+repository outlives the 2-minute destroy timeout and would be killed). The
+space is reclaimed only when your own restic maintenance runs
+`restic prune` (or `restic forget --prune`) on the repository; schedule it.
+
+Proxmox snapshot and destroy calls only submit the request; Bulwark does not
+wait for or check the result of the asynchronous Proxmox task. Snapshot
+names always keep their full timestamp (only the container label is
+shortened to fit Proxmox's 40-character limit).
+
+A failed destroy is retried next cycle; if the backend lists other
+snapshots for the target but not this one (it was removed by hand), the
+record is dropped. An empty or failed listing (an unmounted dataset, an
+unreachable repository) keeps the record, so a record whose snapshot was
+the last one on its target and was deleted by hand stays until you clear
+it manually (see "Orphaned and stuck records" below). IDs match when equal
+or when one is a prefix of the other (at least 8 characters), because
+restic may report a short ID at backup time. One prune
+pass is bounded to 5 minutes (2 minutes per destroy); records not
+reached wait for the next cycle. A container whose update rolled back or
+failed keeps its earlier record only through that cycle: once a later
+cycle succeeds and the retention has elapsed, it is destroyed like any
+other.
+
+**A snapshot kept after a failed rollback is never destroyed
+automatically** (for example the Proxmox snapshot you must restore by
+hand). It is not in the retention file; delete it yourself once you no
+longer need it.
+
+*Orphaned and stuck records.* Each record stores the backend, the
+snapshot target and the backend identity (Proxmox: node/kind/vmid;
+restic: the repository location without credentials). A prune never
+destroys through a backend whose name or identity differs from the
+record: it logs a warning and keeps the record. Switching backend,
+changing the Proxmox guest or restic repository, or removing
+`--data-dir` therefore orphans the retained snapshots; they are left for
+manual cleanup (for example `zfs list -t snapshot | grep bulwark-`;
+Bulwark names its snapshots `bulwark-...`). To clear a stuck record
+(for example one for a backend you no longer use): stop bulwark, edit or
+delete `snapshot-retention.json` under the data dir, start bulwark. The
+file is never reset automatically; a corrupt file is reported as an
+error. Restoring a snapshot that contains the data dir itself (a whole
+Proxmox guest, or the dataset holding `snapshot-retention.json`) rolls
+the file back too: records for snapshots taken after that point are
+lost and those snapshots must be deleted by hand.
+
+**Health for containers without a HEALTHCHECK.** Such a container is
+healthy only once it has stayed Running, with no restart, for
+`health.stability_window` (default `60s`) and the grace period. Any
+restart during the wait (restart-policy crash loop) fails the update
+and rolls it back, with or without a HEALTHCHECK. `health.timeout`
+(default `120s`, also the `--health-timeout` default) should be longer
+than the window plus two `health.interval`s. The window never
+blocks an existing setup: if the timeout (config, `--health-timeout`,
+dashboard override or the `bulwark.health.timeout` label, such as an old
+`60s`) is too short for it (the window is shortened to the timeout minus two
+`health.interval`s), the window is shortened for that update and a
+warning says so; if the shortened window is under 10s, crash-loop
+detection for containers without a HEALTHCHECK is effectively off and an
+ERROR says so, with the `health.timeout` to raise it to. Only a
+`health.stability_window` you set explicitly in the config whose window
+plus two `health.interval`s does not fit the config's own `health.timeout`
+is refused at load. An unset or
+empty `stability_window` means `60s`.
+
 ---
 
 ## Step 13 — Private registry credentials
