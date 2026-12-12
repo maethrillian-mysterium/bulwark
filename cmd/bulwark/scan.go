@@ -491,6 +491,12 @@ func filterByApproval(st *store.Store, events []notifier.Event, logger *slog.Log
 			kept = append(kept, e)
 			continue
 		}
+		// A monitor-only container is never applied, so an approval does
+		// nothing for it: keep reporting rather than go quiet.
+		if e.MonitorOnly {
+			kept = append(kept, e)
+			continue
+		}
 		key := store.ApprovalKey{ContainerID: e.Container, RegistryDigest: e.RegistryDigest}
 		rec, err := st.LookupDecision(key)
 		if err != nil {

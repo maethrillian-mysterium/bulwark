@@ -18,7 +18,9 @@ import (
 //
 // Accepted labels and their consumers:
 //
-//	bulwark.enable            scanner (opt-out)
+//	bulwark.enable            scanner (opt-out; required =true in opt-in mode)
+//	bulwark.monitor-only      scanner + apply gate (scan and notify, never apply)
+//	bulwark.depends-on        apply ordering (scanner.SortByDependencies)
 //	bulwark.risk              scanner (ratchets risk up only)
 //	bulwark.hook.pre-update   apply pipeline (cmd/bulwark/apply.go)
 //	bulwark.hook.post-update  apply pipeline
@@ -48,7 +50,7 @@ func imageMayAsk(k string) bool {
 
 // holdWhenImageBaked reports whether dropping image-baked label k=v would
 // silently skip a step the operator may be relying on: a hook (for example a
-// pre-update backup), a snapshot, or an opt-out. Such a container is held from
+// pre-update backup), a snapshot, an opt-out, or monitor-only. Such a container is held from
 // auto-apply instead of being updated without the step, but it is still
 // scanned and notified about, so a publisher cannot hide its image from
 // bulwark's alerts either.
@@ -59,6 +61,11 @@ func holdWhenImageBaked(k, v string) bool {
 	case k == labelPrefix+"enable":
 		b, ok := parseBoolStrict(v)
 		return ok && !b
+	case k == labelPrefix+"monitor-only":
+		// The operator may have set the same value the image bakes in; dropping
+		// it would let the container be applied after all. Hold instead.
+		b, ok := parseBoolStrict(v)
+		return !ok || b
 	}
 	return false
 }
@@ -102,7 +109,11 @@ func OperatorLabels(containerLabels, imageLabels map[string]string) LabelSource 
 	}
 	sort.Strings(out.Removed)
 	for _, k := range out.Removed {
-		if holdWhenImageBaked(k, containerLabels[k]) {
+		if k == labelPrefix+"monitor-only" && holdWhenImageBaked(k, containerLabels[k]) {
+			out.Problems = append(out.Problems, fmt.Sprintf(
+				"%s is baked into the image and ignored (only the operator may set it); to monitor this container set it on the container with a different spelling of the same value (for example \"yes\" for a baked \"true\")",
+				k))
+		} else if holdWhenImageBaked(k, containerLabels[k]) {
 			out.Problems = append(out.Problems, fmt.Sprintf(
 				"%s is baked into the image and ignored (only the operator may set it); set it on the container to a different value, or \"\" for none (a matching overrides.containers hook still applies)",
 				k))
@@ -129,8 +140,21 @@ func GatedLabels(labels map[string]string) []string {
 // LabelOverrides is the parsed view of a container's bulwark.* labels.
 type LabelOverrides struct {
 	// Enabled is true unless an explicit "bulwark.enable=false" label exists.
-	// Bulwark's policy is opt-out: containers participate by default.
+	// Bulwark's default policy is opt-out: containers participate by default.
 	Enabled bool
+
+	// OptedIn is true only when a valid "bulwark.enable=true" label exists.
+	// Opt-in mode (config label_mode) manages a container only when this is
+	// set; an absent or unparseable label never opts a container in.
+	OptedIn bool
+
+	// MonitorOnly is true when "bulwark.monitor-only" is truthy: the
+	// container is scanned and notified about but never applied.
+	MonitorOnly bool
+
+	// DependsOn lists the names from "bulwark.depends-on" (comma separated):
+	// containers or compose services that must be applied before this one.
+	DependsOn []string
 
 	// RiskOverride is the parsed value of "bulwark.risk", or RiskUnknown if
 	// the label is absent or unparseable.
@@ -185,6 +209,21 @@ func ParseLabels(labels map[string]string) LabelOverrides {
 				break
 			}
 			out.Enabled = b
+			out.OptedIn = b
+		case "monitor-only":
+			b, ok := parseBoolStrict(v)
+			if !ok {
+				out.problem("%s=%q is not a boolean (true/false)", k, v)
+				break
+			}
+			out.MonitorOnly = b
+		case "depends-on":
+			names, err := parseDependsOn(v)
+			if err != nil {
+				out.problem("%s=%q: %v", k, v, err)
+				break
+			}
+			out.DependsOn = names
 		case "risk":
 			lvl := types.ParseRiskLevel(v)
 			if lvl == types.RiskUnknown {
@@ -262,6 +301,50 @@ func ParseLabels(labels map[string]string) LabelOverrides {
 
 func (o *LabelOverrides) problem(format string, args ...any) {
 	o.Problems = append(o.Problems, fmt.Sprintf(format, args...))
+}
+
+// maxDependsOn bounds one bulwark.depends-on label so a hostile or mistaken
+// value cannot make the apply ordering quadratic.
+const maxDependsOn = 32
+
+// parseDependsOn splits a bulwark.depends-on value: comma-separated container
+// or compose service names, whitespace around each ignored, duplicates
+// dropped. An empty value means none. A malformed name is an error so the
+// container is held instead of silently losing its ordering.
+func parseDependsOn(v string) ([]string, error) {
+	if strings.TrimSpace(v) == "" {
+		return nil, nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(v, ",") {
+		n := strings.TrimSpace(part)
+		if !validDependsOnName(n) {
+			return nil, fmt.Errorf("%q is not a container or service name (letters, digits, _ . -)", n)
+		}
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	if len(out) > maxDependsOn {
+		return nil, fmt.Errorf("more than %d names", maxDependsOn)
+	}
+	return out, nil
+}
+
+func validDependsOnName(n string) bool {
+	if n == "" || len(n) > 128 {
+		return false
+	}
+	for i, r := range n {
+		alnum := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9'
+		if !alnum && (i == 0 || (r != '_' && r != '.' && r != '-')) {
+			return false
+		}
+	}
+	return true
 }
 
 // parseBoolStrict parses the truthy/falsy spellings accepted for boolean
