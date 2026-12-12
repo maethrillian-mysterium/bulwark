@@ -3,7 +3,7 @@ TARGET http://hooks.example.com/in
 Content-Type: application/json
 
 {
-  "source": "bulwark",
+  "source": "<generic_extra_source>",
   "subject": "Review needed: web",
   "text": "registry.example.com/app/web:1.2\n1.2.3 → 1.2.4\nstack: shop\n\nbecause"
 }

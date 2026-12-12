@@ -1,5 +1,5 @@
-POST /api/webhooks/<secret>/<secret>?thread_id=555
-TARGET https://discord.com/api/webhooks/<secret>/<secret>
+POST /api/webhooks/<discord_id>/<discord_token>?thread_id=555
+TARGET https://discord.com/api/webhooks/<discord_id>/<discord_token>
 Content-Type: application/json
 
 {

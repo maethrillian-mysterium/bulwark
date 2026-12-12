@@ -24,7 +24,10 @@ func parseTelegram(u *url.URL) (*ShoutrrrChannel, error) {
 		return nil, fmt.Errorf("the bot token must look like 123456:SECRET")
 	}
 	token := id + ":" + sec
-	q := lowerQuery(u.Query())
+	q, err := queryParams(u)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkParams(q, "chats", "channels", "parsemode", "notification", "preview"); err != nil {
 		return nil, err
 	}

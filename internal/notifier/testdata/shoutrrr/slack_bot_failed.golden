@@ -1,6 +1,6 @@
 POST /api/chat.postMessage
 TARGET https://slack.com/api/chat.postMessage
-Authorization: Bearer <secret>
+Authorization: Bearer <slack_bot_token>
 Content-Type: application/json; charset=utf-8
 
 {

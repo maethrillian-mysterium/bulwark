@@ -27,7 +27,10 @@ func parsePushover(u *url.URL) (*ShoutrrrChannel, error) {
 	if !pushoverKeyRe.MatchString(token) || !pushoverKeyRe.MatchString(user) {
 		return nil, fmt.Errorf("expected pushover://shoutrrr:API_TOKEN@USER_KEY/")
 	}
-	q := lowerQuery(u.Query())
+	q, err := queryParams(u)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkParams(q, "devices", "priority"); err != nil {
 		return nil, err
 	}

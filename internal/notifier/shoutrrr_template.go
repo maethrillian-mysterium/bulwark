@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"text/template"
 	"text/template/parse"
 	"time"
@@ -65,29 +67,110 @@ func newShoutrrrView(e Event) ShoutrrrView {
 	}
 }
 
+// errTemplateFuncOut is returned by any func whose result would exceed
+// maxTemplateOut. Every func checks its result size before (replace) or right
+// after (others) producing it, and its inputs are already bounded, so chained
+// calls cannot amplify memory.
+var errTemplateFuncOut = errors.New("template function result too long")
+
+func capOut(s string) (string, error) {
+	if len(s) > maxTemplateOut {
+		return "", errTemplateFuncOut
+	}
+	return s, nil
+}
+
+// capped wraps a string->string helper with the output cap.
+func capped(f func(string) string) func(string) (string, error) {
+	return func(s string) (string, error) { return capOut(f(s)) }
+}
+
+// checkFormat refuses printf verbs with a '*' or a width/precision above 1000:
+// "%2000000000s" would otherwise allocate gigabytes before any cap applies.
+func checkFormat(format string) error {
+	n := 0
+	for i := 0; i < len(format); i++ {
+		c := format[i]
+		switch {
+		case c == '*':
+			return errors.New("printf: '*' width is not supported")
+		case c >= '0' && c <= '9':
+			n = n*10 + int(c-'0')
+			if n > 1000 {
+				return errors.New("printf: width or precision too large")
+			}
+			continue
+		}
+		n = 0
+	}
+	return nil
+}
+
 // shoutrrrFuncs are pure string helpers: no env, file, network or time access.
+// printf/print/println/html/js/urlquery override the builtins of the same name
+// so their output is capped too.
 var shoutrrrFuncs = template.FuncMap{
-	"upper":      strings.ToUpper,
-	"lower":      strings.ToLower,
+	"upper":      capped(strings.ToUpper),
+	"lower":      capped(strings.ToLower),
 	"trim":       strings.TrimSpace,
 	"trimPrefix": func(p, s string) string { return strings.TrimPrefix(s, p) },
 	"trimSuffix": func(p, s string) string { return strings.TrimSuffix(s, p) },
 	"contains":   func(sub, s string) bool { return strings.Contains(s, sub) },
 	"hasPrefix":  func(p, s string) bool { return strings.HasPrefix(s, p) },
 	"hasSuffix":  func(p, s string) bool { return strings.HasSuffix(s, p) },
-	"replace":    func(old, new, s string) string { return strings.ReplaceAll(s, old, new) },
-	"truncate":   func(n int, s string) string { return truncRunes(s, n) },
-	"default": func(def, s string) string {
-		if s == "" {
-			return def
+	"replace": func(old, new, s string) (string, error) {
+		if old == "" {
+			return "", errors.New("replace: the old string must not be empty")
 		}
-		return s
+		n := strings.Count(s, old)
+		if n == 0 {
+			return s, nil
+		}
+		if len(s)+n*(len(new)-len(old)) > maxTemplateOut {
+			return "", errTemplateFuncOut
+		}
+		return strings.ReplaceAll(s, old, new), nil
 	},
-	"quote": func(s string) string { return fmt.Sprintf("%q", s) },
+	"truncate": func(n int, s string) (string, error) {
+		if n > maxTemplateOut {
+			n = maxTemplateOut
+		}
+		return capOut(truncRunes(s, n))
+	},
+	"default": func(def, s string) (string, error) {
+		if s == "" {
+			return capOut(def)
+		}
+		return capOut(s)
+	},
+	"quote": func(s string) (string, error) { return capOut(fmt.Sprintf("%q", s)) },
+	"printf": func(format string, a ...any) (string, error) {
+		if err := checkFormat(format); err != nil {
+			return "", err
+		}
+		return capOut(fmt.Sprintf(format, a...))
+	},
+	"print":    func(a ...any) (string, error) { return capOut(fmt.Sprint(a...)) },
+	"println":  func(a ...any) (string, error) { return capOut(fmt.Sprintln(a...)) },
+	"html":     func(a ...any) (string, error) { return capOut(template.HTMLEscaper(a...)) },
+	"js":       func(a ...any) (string, error) { return capOut(template.JSEscaper(a...)) },
+	"urlquery": func(a ...any) (string, error) { return capOut(template.URLQueryEscaper(a...)) },
 }
 
 type shoutrrrTemplates struct {
 	title, body *template.Template
+	// tripped is the per-channel breaker: set once a template execution times
+	// out, after which every event uses the default text (until restart), so a
+	// hanging template costs one budget in total, never one per event.
+	tripped atomic.Bool
+}
+
+// clone returns a copy with its own breaker (one per channel).
+func (t *shoutrrrTemplates) clone() *shoutrrrTemplates {
+	if t == nil {
+		return nil
+	}
+	return &shoutrrrTemplates{title: t.title, body: t.body}
 }
 
 func (t *shoutrrrTemplates) any() bool { return t != nil && (t.title != nil || t.body != nil) }
@@ -111,7 +194,7 @@ func newShoutrrrTemplates(title, body string) (*shoutrrrTemplates, error) {
 			errs = append(errs, fmt.Errorf("%s template: %w", name, err))
 			return nil
 		}
-		if err := rejectRange(tm); err != nil {
+		if err := rejectUnsupported(tm); err != nil {
 			errs = append(errs, fmt.Errorf("%s template: %w", name, err))
 			return nil
 		}
@@ -152,35 +235,48 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 
-// rejectRange refuses {{range}}: the view has no list fields, so the only
-// thing a range can iterate is an integer ({{ range 2000000000 }}), which is
-// a CPU hazard and never useful here.
-func rejectRange(tm *template.Template) error {
-	for _, t := range tm.Templates() {
-		if t.Tree != nil && hasRange(t.Tree.Root) {
+// rejectUnsupported refuses what the flat view never needs and what makes
+// execution unbounded: {{range}} (an integer range is a CPU hazard) and
+// {{template}}/{{block}}/{{define}} (recursion, e.g. a self-calling define,
+// can run far past any output cap without writing a byte).
+func rejectUnsupported(tm *template.Template) error {
+	ts := tm.Templates()
+	for _, t := range ts {
+		if t.Tree != nil && hasNode(t.Tree.Root, func(n parse.Node) bool { _, ok := n.(*parse.RangeNode); return ok }) {
 			return errors.New("{{ range }} is not supported in notification templates")
+		}
+	}
+	for _, t := range ts {
+		if t.Tree == nil {
+			continue
+		}
+		if t.Name() != tm.Name() || hasNode(t.Tree.Root, func(n parse.Node) bool { _, ok := n.(*parse.TemplateNode); return ok }) {
+			return errors.New("{{ define }}, {{ template }} and {{ block }} are not supported in notification templates")
 		}
 	}
 	return nil
 }
 
-func hasRange(n parse.Node) bool {
+func hasNode(n parse.Node, match func(parse.Node) bool) bool {
+	if n == nil || reflect.ValueOf(n).IsNil() {
+		return false
+	}
+	if match(n) {
+		return true
+	}
 	switch n := n.(type) {
 	case *parse.ListNode:
-		if n == nil {
-			return false
-		}
 		for _, c := range n.Nodes {
-			if hasRange(c) {
+			if hasNode(c, match) {
 				return true
 			}
 		}
-	case *parse.RangeNode:
-		return true
 	case *parse.IfNode:
-		return hasRange(n.List) || (n.ElseList != nil && hasRange(n.ElseList))
+		return hasNode(n.List, match) || hasNode(n.ElseList, match)
 	case *parse.WithNode:
-		return hasRange(n.List) || (n.ElseList != nil && hasRange(n.ElseList))
+		return hasNode(n.List, match) || hasNode(n.ElseList, match)
+	case *parse.RangeNode:
+		return hasNode(n.List, match) || hasNode(n.ElseList, match)
 	}
 	return false
 }
@@ -221,25 +317,27 @@ func (t *shoutrrrTemplates) render(e Event, lim shoutrrrLimits) (title, body str
 	v := newShoutrrrView(e)
 	title, body = v.DefaultTitle, v.DefaultBody
 	var errs []error
-	if t != nil {
+	if t != nil && !t.tripped.Load() {
 		if t.title != nil {
 			out, err := execTemplate(t.title, v)
 			out = strings.TrimSpace(out)
 			switch {
 			case err != nil:
 				errs = append(errs, fmt.Errorf("title template (action %s): %w", e.Action, err))
+				t.trip(&errs, err)
 			case out == "":
 				errs = append(errs, fmt.Errorf("title template (action %s) rendered empty", e.Action))
 			default:
 				title = oneLine(out)
 			}
 		}
-		if t.body != nil {
+		if t.body != nil && !t.tripped.Load() {
 			out, err := execTemplate(t.body, v)
 			out = strings.TrimSpace(out)
 			switch {
 			case err != nil:
 				errs = append(errs, fmt.Errorf("body template (action %s): %w", e.Action, err))
+				t.trip(&errs, err)
 			case out == "":
 				errs = append(errs, fmt.Errorf("body template (action %s) rendered empty", e.Action))
 			default:
@@ -253,6 +351,14 @@ func (t *shoutrrrTemplates) render(e Event, lim shoutrrrLimits) (title, body str
 	title = truncUnits(title, lim.Title, lim.UTF16)
 	body = fitBody(body, e, lim.Body, lim.UTF16)
 	return title, body, errors.Join(errs...)
+}
+
+// trip opens the breaker after a timeout and adds the one-time note (the
+// caller logs the returned note, so this is logged exactly once).
+func (t *shoutrrrTemplates) trip(errs *[]error, err error) {
+	if errors.Is(err, errTemplateTimeout) && t.tripped.CompareAndSwap(false, true) {
+		*errs = append(*errs, errors.New("template timed out: default text is used for all later events on this channel until restart"))
+	}
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }

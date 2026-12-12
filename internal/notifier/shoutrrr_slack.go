@@ -22,7 +22,10 @@ func parseSlack(u *url.URL) (*ShoutrrrChannel, error) {
 	if u.User == nil {
 		return nil, fmt.Errorf("expected slack://hook:TOKEN@webhook or slack://xoxb:TOKEN@CHANNEL")
 	}
-	q := lowerQuery(u.Query())
+	q, err := queryParams(u)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkParams(q, "botname", "username", "icon", "thread_ts"); err != nil {
 		return nil, err
 	}
@@ -96,20 +99,25 @@ func parseSlack(u *url.URL) (*ShoutrrrChannel, error) {
 				return err
 			}
 			req.Header.Set("Authorization", "Bearer "+token)
-			code, snip, err := c.do(req)
+			code, full, err := c.doBody(req, maxScrubbedBody)
 			if err != nil {
 				return err
 			}
 			if code/100 != 2 {
-				return c.fail("server returned HTTP %d: %s", code, snip)
+				return c.fail("server returned HTTP %d: %s", code, truncRunes(full, 256))
 			}
-			// chat.postMessage answers 200 with {"ok":false,"error":"..."}.
+			// chat.postMessage answers 200 with {"ok":false,"error":"..."}; the
+			// verdict is read from the whole (scrubbed) body, and a body that is
+			// not JSON is an error, not a success.
 			var r struct {
 				OK    bool   `json:"ok"`
 				Error string `json:"error"`
 			}
-			if json.Unmarshal([]byte(snip), &r) == nil && !r.OK {
-				return c.fail("slack API error: %s", r.Error)
+			if err := json.Unmarshal([]byte(full), &r); err != nil {
+				return c.fail("slack API returned an unreadable response: %s", truncRunes(full, 256))
+			}
+			if !r.OK {
+				return c.fail("slack API error: %s", truncRunes(r.Error, 256))
 			}
 			return nil
 		}

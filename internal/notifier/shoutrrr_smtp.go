@@ -27,7 +27,10 @@ func parseSMTPURL(u *url.URL) (*ShoutrrrChannel, error) {
 	if host == "" {
 		return nil, errors.New("a host is required")
 	}
-	q := lowerQuery(u.Query())
+	q, err := queryParams(u)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkParams(q, "from", "fromaddress", "to", "toaddresses", "auth", "encryption", "subject", "fromname"); err != nil {
 		return nil, err
 	}

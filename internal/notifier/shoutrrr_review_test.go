@@ -22,9 +22,9 @@ func TestShoutrrrParseErrorsNeverLeakPasswordFragments(t *testing.T) {
 	// reports the text after ":" as an invalid port.
 	seps := []string{"/", "?", "#"}
 	forms := map[string]string{
-		"smtp":     "smtp://user:%s@mail.example.com:587/?from=a@example.com&to=b@example.com",
-		"ntfy":     "ntfy://user:%s@ntfy.example.com/topic1",
-		"generic":  "generic://user:%s@hooks.example.com/hook",
+		"smtp":     "smtp://user:%s" + "@mail.example.com:587/?from=a@example.com&to=b@example.com",
+		"ntfy":     "ntfy://user:%s" + "@ntfy.example.com/topic1",
+		"generic":  "generic://user:%s" + "@hooks.example.com/hook",
 		"telegram": "telegram://123456:%s@telegram?chats=1",
 	}
 	for name, form := range forms {

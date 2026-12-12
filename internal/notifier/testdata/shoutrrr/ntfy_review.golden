@@ -11,5 +11,5 @@ Content-Type: application/json
     "box"
   ],
   "title": "Review needed: web",
-  "topic": "<secret>"
+  "topic": "<ntfy_topic>"
 }

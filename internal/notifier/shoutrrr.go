@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -85,11 +86,28 @@ func (c *ShoutrrrChannel) RenderEvent(e Event) (title, body string, err error) {
 	return title, c.scrub(body), c.scrubErr(err)
 }
 
-// Notify renders and sends each event. A template failure never drops an
-// event: the default text is sent and the problem is logged.
+// Notify renders and sends each event, failure-class events first so alarms
+// are never queued behind routine notices. A template failure never drops an
+// event: the default text is sent and the problem is logged. ctx is checked
+// before every send; events left unsent are counted in the returned error.
 func (c *ShoutrrrChannel) Notify(ctx context.Context, events []Event) error {
-	var errs []error
+	ordered := make([]Event, 0, len(events))
 	for _, e := range events {
+		if e.IsFailure() {
+			ordered = append(ordered, e)
+		}
+	}
+	for _, e := range events {
+		if !e.IsFailure() {
+			ordered = append(ordered, e)
+		}
+	}
+	var errs []error
+	for i, e := range ordered {
+		if cerr := ctx.Err(); cerr != nil {
+			errs = append(errs, fmt.Errorf("%s: %d events not sent: %w", c.name, len(ordered)-i, cerr))
+			break
+		}
 		title, body, rerr := c.tmpl.render(e, c.limits)
 		if rerr != nil {
 			slog.Warn("shoutrrr template failed; sent default text", "channel", c.name, "err", c.scrubErr(rerr))
@@ -102,16 +120,24 @@ func (c *ShoutrrrChannel) Notify(ctx context.Context, events []Event) error {
 	return errors.Join(errs...)
 }
 
-// scrub removes every known secret (and its URL-escaped forms) from s, then
-// masks generic credential shapes.
-func (c *ShoutrrrChannel) scrub(s string) string {
+// scrubVariants returns every secret form to mask, longest first so a secret
+// that contains another is replaced whole.
+func (c *ShoutrrrChannel) scrubVariants() []string {
+	var vs []string
 	for _, sec := range c.secrets {
 		if len(sec) < 3 {
 			continue
 		}
-		for _, v := range []string{sec, url.QueryEscape(sec), url.PathEscape(sec)} {
-			s = strings.ReplaceAll(s, v, "***")
-		}
+		vs = append(vs, sec, url.QueryEscape(sec), url.PathEscape(sec))
+	}
+	sort.SliceStable(vs, func(i, j int) bool { return len(vs[i]) > len(vs[j]) })
+	return vs
+}
+
+// scrub removes every known secret (and its URL-escaped forms) from s.
+func (c *ShoutrrrChannel) scrub(s string) string {
+	for _, v := range c.scrubVariants() {
+		s = strings.ReplaceAll(s, v, "***")
 	}
 	return s
 }
@@ -129,10 +155,39 @@ func (c *ShoutrrrChannel) fail(format string, a ...any) error {
 	return fmt.Errorf("%s: %s", c.name, c.scrub(msg))
 }
 
-// do performs req and returns the (bounded) response body and status. Any
-// transport error is reduced to its cause: *url.Error embeds the full request
-// URL, which for Telegram contains the bot token.
+// maxScrubbedBody bounds the full response body read for APIs whose success
+// is in the body (Slack chat.postMessage).
+const maxScrubbedBody = 64 * 1024
+
+// readScrubbed reads up to limit bytes of resp plus the longest secret form,
+// then scrubs the whole buffer: a secret straddling the end of the buffer can
+// only leave a partial beyond the first limit bytes, which callers never use.
+func (c *ShoutrrrChannel) readScrubbed(resp *http.Response, limit int) string {
+	longest := 0
+	for _, v := range c.scrubVariants() {
+		longest = max(longest, len(v))
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, int64(limit+longest)))
+	s := c.scrub(strings.TrimSpace(string(raw)))
+	if len(s) > limit {
+		s = s[:limit]
+	}
+	return s
+}
+
+// do performs req and returns the (bounded) response snippet and status.
 func (c *ShoutrrrChannel) do(req *http.Request) (int, string, error) {
+	code, full, err := c.doBody(req, 4*256)
+	if err != nil {
+		return 0, "", err
+	}
+	return code, truncRunes(full, 256), nil
+}
+
+// doBody performs req and returns the status and the scrubbed body (at most
+// limit bytes). Any transport error is reduced to its cause: *url.Error
+// embeds the full request URL, which for Telegram contains the bot token.
+func (c *ShoutrrrChannel) doBody(req *http.Request, limit int) (int, string, error) {
 	if c.reqHook != nil {
 		c.reqHook(req)
 	}
@@ -152,11 +207,7 @@ func (c *ShoutrrrChannel) do(req *http.Request) (int, string, error) {
 		return 0, "", c.fail("request failed: %v", err)
 	}
 	defer resp.Body.Close()
-	// Scrub the whole read buffer first, then cut: a secret straddling the cut
-	// would otherwise survive as an unrecognisable partial.
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	snippet := truncRunes(c.scrub(strings.TrimSpace(string(raw))), 256)
-	return resp.StatusCode, snippet, nil
+	return resp.StatusCode, c.readScrubbed(resp, limit), nil
 }
 
 // expect2xx runs req and turns a non-2xx status into a scrubbed error.
@@ -225,7 +276,7 @@ func parseShoutrrr(index int, raw string, min types.RiskLevel, tmpl *shoutrrrTem
 	ch.name = fmt.Sprintf("shoutrrr[%d]:%s", index, base)
 	ch.service = base
 	ch.min = min
-	ch.tmpl = tmpl
+	ch.tmpl = tmpl.clone() // own breaker per channel
 	if ch.client == nil {
 		ch.client = &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect}
 	}
@@ -333,7 +384,25 @@ var unsupportedParams = map[string]bool{
 	"useheader": true, "retry": true, "expire": true, "timestamp": true,
 	"encryptionkey": true, "clienthost": true, "timeout": true, "json": true,
 	"splitlines": true, "mentions": true, "thread_name": true,
+	// Documented shoutrrr keys of the 8 services that are rejected here.
+	"usestarttls": true, "requirestarttls": true, "level": true,
+	"auth": true, "encryption": true, "fromaddress": true, "toaddresses": true,
+	"subject": true, "host": true, "port": true, "password": true, "username": true,
+	"color": true, "colorerror": true, "colordebug": true, "colorinfo": true, "colorwarn": true,
+	"avatar": true, "avatarurl": true, "threadid": true, "thread_id": true,
+	"actions": true, "attach": true, "cache": true, "delay": true, "email": true,
+	"firebase": true, "filename": true, "url": true, "urltitle": true, "sound": true,
+	"ttl": true, "html": true, "devices": true, "priority": true, "tags": true,
+	"notification": true, "parsemode": true, "preview": true, "chats": true,
+	"channels": true, "botname": true, "icon": true, "token": true, "scheme": true,
+	"disabletls": true, "click": true, "markdown": true, "method": true,
+	"contenttype": true, "template": true, "titlekey": true, "messagekey": true,
+	"from": true, "to": true, "fromname": true,
 }
+
+// knownParams are names safe to echo in a duplicate-key error: every
+// documented shoutrrr parameter (supported or not) of these services.
+var knownParams = unsupportedParams
 
 // checkParams validates query parameters: every key must be in allowed. The
 // offending key is echoed only when it is a known-unsupported shoutrrr key or
@@ -384,17 +453,37 @@ func editDistance(a, b string) int {
 	return prev[len(b)]
 }
 
+// queryParams parses u's query with url.ParseQuery (u.Query() silently drops
+// pairs containing ';', which would turn a credential like token=a;b into an
+// empty one) and lower-cases the keys. The error never echoes the value.
+func queryParams(u *url.URL) (url.Values, error) {
+	raw, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, errMalformedQuery
+	}
+	return lowerQuery(raw)
+}
+
+var errMalformedQuery = errors.New("malformed query string (percent-encode ';' and '&' in values)")
+
 // lowerQuery returns q with lower-cased keys (shoutrrr params are case
-// insensitive). Duplicate keys keep the first value.
-func lowerQuery(q url.Values) url.Values {
+// insensitive). A key given twice, also by case ("?Priority=1&priority=9"),
+// is an error; it is named only when it is a known parameter name.
+func lowerQuery(q url.Values) (url.Values, error) {
 	out := url.Values{}
 	for k, v := range q {
 		lk := strings.ToLower(k)
-		if _, dup := out[lk]; !dup && len(v) > 0 {
+		if _, dup := out[lk]; dup || len(v) > 1 {
+			if knownParams[lk] {
+				return nil, fmt.Errorf("parameter %q is a duplicate", lk)
+			}
+			return nil, errors.New("a duplicate parameter is present")
+		}
+		if len(v) > 0 {
 			out[lk] = v
 		}
 	}
-	return out
+	return out, nil
 }
 
 func parseYesNo(name, v string, def bool) (bool, error) {

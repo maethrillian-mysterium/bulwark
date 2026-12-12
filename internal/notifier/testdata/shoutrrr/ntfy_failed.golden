@@ -12,5 +12,5 @@ Content-Type: application/json
     "box"
   ],
   "title": "ROLLBACK: web",
-  "topic": "<secret>"
+  "topic": "<ntfy_topic>"
 }

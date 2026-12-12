@@ -2,6 +2,7 @@ package notifier
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -45,12 +46,47 @@ type recorded struct {
 	Method, URI, Header, Body string
 }
 
-// redactAuth keeps the scheme of an Authorization value and hides the secret.
-func redactAuth(v string) string {
-	if scheme, _, ok := strings.Cut(v, " "); ok {
-		return scheme + " <secret>"
+// fixtureLabels names every credential fixture, so goldens show WHICH value
+// was sent where (e.g. "Bearer <ntfy_token>"): sending the wrong credential
+// changes the golden. Longest values are replaced first.
+var fixtureLabels = []struct{ val, label string }{
+	{tokNtfy, "ntfy_token"},
+	{"p4ss", "ntfy_pass"},
+	{"alerts-topic", "ntfy_topic"},
+	{tokDiscord, "discord_token"},
+	{idDiscord, "discord_id"},
+	{"xoxb-3344-fakebottok", "slack_bot_token"},
+	{hookSecret, "slack_hook_secret"},
+	{tokGotify, "gotify_token"},
+	{tokPushApp, "pushover_app_token"},
+	{keyPushUser, "pushover_user_key"},
+	{tokTG, "telegram_token"},
+	{"abc12345", "generic_header_secret"},
+	{"extrasrc77", "generic_extra_source"},
+}
+
+func labelFixtures(s string) string {
+	ls := append([]struct{ val, label string }(nil), fixtureLabels...)
+	sort.SliceStable(ls, func(i, j int) bool { return len(ls[i].val) > len(ls[j].val) })
+	for _, l := range ls {
+		s = strings.ReplaceAll(s, l.val, "<"+l.label+">")
 	}
-	return "<secret>"
+	return s
+}
+
+// redactAuth keeps the scheme of an Authorization value and names the
+// credential; Basic values are decoded so the user:pass pair is checked.
+func redactAuth(v string) string {
+	scheme, cred, ok := strings.Cut(v, " ")
+	if !ok {
+		return labelFixtures(v)
+	}
+	if scheme == "Basic" {
+		if dec, err := base64.StdEncoding.DecodeString(cred); err == nil {
+			return "Basic <base64 " + labelFixtures(string(dec)) + ">"
+		}
+	}
+	return scheme + " " + labelFixtures(cred)
 }
 
 type recServer struct {
@@ -72,7 +108,7 @@ func newRecServer(t *testing.T) *recServer {
 			case "Authorization":
 				hs = append(hs, "Authorization: "+redactAuth(strings.Join(v, ",")))
 			case "X-Gotify-Key":
-				hs = append(hs, "X-Gotify-Key: <secret>")
+				hs = append(hs, "X-Gotify-Key: "+labelFixtures(strings.Join(v, ",")))
 			case "User-Agent", "Accept-Encoding", "Content-Length":
 			default:
 				hs = append(hs, k+": "+strings.Join(v, ","))
@@ -123,14 +159,16 @@ func testEvent(a types.UpdateAction, r types.RiskLevel) Event {
 // ---- golden -----------------------------------------------------------------
 
 func normalise(ch *ShoutrrrChannel, s string) string {
+	s = labelFixtures(s)
 	for _, sec := range ch.secrets {
 		// Generic secrets include the whole path; redact only the secret
 		// segment so the golden still shows the path shape.
 		if ch.service == "generic" && strings.Contains(sec, "/") {
 			continue
 		}
-		if len(sec) >= 6 {
-			s = strings.ReplaceAll(s, sec, "<secret>")
+		// Anything long that is not a named fixture must not leak either.
+		if len(sec) >= 6 && !strings.Contains(sec, "<") {
+			s = strings.ReplaceAll(s, sec, "<unlabelled_secret>")
 		}
 	}
 	return s
@@ -166,6 +204,7 @@ func goldenCheck(t *testing.T, name, got string) {
 var goldenCases = []struct{ name, url string }{
 	{"ntfy", "ntfy://ntfy.example.com/alerts-topic?tags=whale,box&click=https://example.com/c"},
 	{"ntfy_auth_http", "ntfy://u:p4ss@example.com:8080/alerts-topic?scheme=http&priority=low&token=" + tokNtfy},
+	{"ntfy_basic", "ntfy://u:p4ss@example.com/alerts-topic"},
 	{"discord", "discord://" + tokDiscord + "@" + idDiscord + "?thread_id=555&username=bulwark"},
 	{"slack_hook", "slack://hook:T0A1-B0C2-" + hookSecret + "@webhook?botname=bulwark&icon=:whale:"},
 	{"slack_bot", "slack://xox" + tokSlackBot + "@C0123?thread_ts=1700000000.0001"},
@@ -173,7 +212,7 @@ var goldenCases = []struct{ name, url string }{
 	{"pushover", "pushover://shoutrrr:" + tokPushApp + "@" + keyPushUser + "/?devices=phone,tablet"},
 	{"telegram", "telegram://" + tokTG + "@telegram?chats=@example_chan,-100200&parsemode=HTML&preview=no"},
 	{"generic_text", "generic+https://hooks.example.com/in/" + hookSecret + "?@X-Token=abc12345&method=PUT"},
-	{"generic_json", "generic://hooks.example.com/in?template=json&titlekey=subject&messagekey=text&$source=bulwark&disabletls=yes"},
+	{"generic_json", "generic://hooks.example.com/in?template=json&titlekey=subject&messagekey=text&$source=extrasrc77&disabletls=yes"},
 }
 
 func TestShoutrrrGolden(t *testing.T) {

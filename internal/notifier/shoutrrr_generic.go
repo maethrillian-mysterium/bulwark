@@ -22,13 +22,19 @@ func parseGenericURL(u *url.URL, scheme string) (*ShoutrrrChannel, error) {
 	if u.Host == "" {
 		return nil, errors.New("a host is required")
 	}
-	raw := u.Query()
+	raw, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, errMalformedQuery
+	}
 	headers := map[string]string{}
 	extras := map[string]string{}
 	rest := url.Values{}
 	for k, v := range raw {
 		if len(v) == 0 {
 			continue
+		}
+		if len(v) > 1 {
+			return nil, errors.New("a duplicate parameter is present")
 		}
 		switch {
 		case strings.HasPrefix(k, "@"):
@@ -46,7 +52,10 @@ func parseGenericURL(u *url.URL, scheme string) (*ShoutrrrChannel, error) {
 			rest[k] = v
 		}
 	}
-	q := lowerQuery(rest)
+	q, err := lowerQuery(rest)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkParams(q, "method", "contenttype", "template", "titlekey", "messagekey", "disabletls"); err != nil {
 		return nil, err
 	}
@@ -120,6 +129,11 @@ func parseGenericURL(u *url.URL, scheme string) (*ShoutrrrChannel, error) {
 	}
 	for _, v := range headers {
 		ch.secrets = append(ch.secrets, v)
+	}
+	for _, v := range extras {
+		if len(v) >= 6 {
+			ch.secrets = append(ch.secrets, v)
+		}
 	}
 	ch.send = func(ctx context.Context, c *ShoutrrrChannel, m shoutrrrOut) error {
 		var body []byte

@@ -19,7 +19,10 @@ func parseGotify(u *url.URL) (*ShoutrrrChannel, error) {
 	if u.Host == "" {
 		return nil, fmt.Errorf("a host is required")
 	}
-	q := lowerQuery(u.Query())
+	q, err := queryParams(u)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkParams(q, "priority", "disabletls"); err != nil {
 		return nil, err
 	}

@@ -28,7 +28,10 @@ func parseDiscord(u *url.URL) (*ShoutrrrChannel, error) {
 	if !discordIDRe.MatchString(token) || !discordWebhookIDRe.MatchString(id) {
 		return nil, fmt.Errorf("expected discord://TOKEN@WEBHOOK_ID")
 	}
-	q := lowerQuery(u.Query())
+	q, err := queryParams(u)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkParams(q, "thread_id", "username", "avatar", "avatarurl", "color"); err != nil {
 		return nil, err
 	}

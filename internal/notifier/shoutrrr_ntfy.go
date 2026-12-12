@@ -21,7 +21,10 @@ func parseNtfy(u *url.URL) (*ShoutrrrChannel, error) {
 	if host == "" {
 		host = "ntfy.sh" // documented default for ntfy:///TOPIC
 	}
-	q := lowerQuery(u.Query())
+	q, err := queryParams(u)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkParams(q, "priority", "tags", "scheme", "disabletls", "token", "click", "icon", "markdown"); err != nil {
 		return nil, err
 	}
@@ -79,9 +82,7 @@ func parseNtfy(u *url.URL) (*ShoutrrrChannel, error) {
 
 	ch := &ShoutrrrChannel{limits: shoutrrrLimits{Title: 250, Body: 3900}}
 	ch.secrets = []string{token, user, pass}
-	if len(topic) >= 6 {
-		ch.secrets = append(ch.secrets, topic)
-	}
+	ch.secrets = append(ch.secrets, topic) // scrub() ignores anything under 3 chars
 	ch.send = func(ctx context.Context, c *ShoutrrrChannel, m shoutrrrOut) error {
 		e := m.Event
 		p := prio

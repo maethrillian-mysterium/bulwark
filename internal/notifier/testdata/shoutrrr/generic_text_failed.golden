@@ -1,7 +1,7 @@
-PUT /in/<secret>
-TARGET https://hooks.example.com/in/<secret>
+PUT /in/<slack_hook_secret>
+TARGET https://hooks.example.com/in/<slack_hook_secret>
 Content-Type: text/plain; charset=utf-8
-X-Token: <secret>
+X-Token: <generic_header_secret>
 
 ROLLBACK: web
 

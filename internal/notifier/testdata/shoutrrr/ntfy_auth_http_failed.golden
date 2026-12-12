@@ -1,6 +1,6 @@
 POST /
 TARGET http://example.com:8080/
-Authorization: Bearer <secret>
+Authorization: Bearer <ntfy_token>
 Content-Type: application/json
 
 {
@@ -11,5 +11,5 @@ Content-Type: application/json
     "rotating_light"
   ],
   "title": "ROLLBACK: web",
-  "topic": "<secret>"
+  "topic": "<ntfy_topic>"
 }

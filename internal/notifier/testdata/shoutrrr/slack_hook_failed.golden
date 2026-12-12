@@ -1,5 +1,5 @@
-POST /services/T0A1/B0C2/<secret>
-TARGET https://hooks.slack.com/services/T0A1/B0C2/<secret>
+POST /services/T0A1/B0C2/<slack_hook_secret>
+TARGET https://hooks.slack.com/services/T0A1/B0C2/<slack_hook_secret>
 Content-Type: application/json
 
 {

@@ -1,5 +1,5 @@
-POST /bot<secret>/sendMessage
-TARGET https://api.telegram.org/bot<secret>/sendMessage
+POST /bot<telegram_token>/sendMessage
+TARGET https://api.telegram.org/bot<telegram_token>/sendMessage
 Content-Type: application/json
 
 {
