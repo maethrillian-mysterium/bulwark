@@ -1,15 +1,28 @@
 name: integration
 
-# Acceptance/integration lane (runs post-merge and nightly). Deliberately kept
-# OFF pull_request to protect the fast PR gate (<~10 min target) -- this lane
-# pulls and boots real containers via
-# testcontainers-go and is expected to be slower, and occasionally flakier,
-# than the unit/fuzz lanes. Mirrors expanded.yml's trigger shape (push-to-main
-# + cron) rather than ci.yml's (push + pull_request). Runs post-merge on
-# main, nightly, and on-demand via workflow_dispatch.
+# Acceptance/integration lane: real Docker Engines, real updates, real rollback.
+# Runs post-merge on main, nightly, on demand via workflow_dispatch, and on
+# pull requests that touch only this lane's own files (the paths filter
+# below). Every other PR skips it, which protects the fast PR gate (<~10 min
+# target): the lane boots registries and containers and is slower, and
+# occasionally flakier, than the unit/fuzz lanes. Mirrors expanded.yml's
+# trigger shape (push-to-main + cron) rather than ci.yml's.
+#
+# The matrix installs pinned Docker Engine static releases (sha256 verified)
+# in place of the runner's preinstalled engine:
+#   25.0.5   API 1.44, the oldest API bulwark supports
+#   29.0.4   API 1.52, bulwark's MaxAPIVersion and the maintainer's soak host
+#   29.10.2  newer than bulwark's cap: proves negotiation down
+# Each leg runs `make integration` (which includes the CLI-level rollback
+# drill) and then the soak-ledger check on the drill's data dir.
 on:
   push:
     branches: [main]
+  pull_request:
+    paths:
+      - ".github/workflows/integration.yml"
+      - "test/integration/**"
+      - "scripts/soak-ledger.sh"
   schedule:
     - cron: "17 6 * * *"  # nightly; offset from expanded.yml's weekly "25 5 * * 1"
   workflow_dispatch: {}
@@ -19,11 +32,25 @@ permissions:
 
 jobs:
   integration:
-    name: integration (testcontainers-go)
+    name: integration (engine ${{ matrix.engine }})
     timeout-minutes: 30
-    runs-on: ubuntu-latest  # Docker Engine ships preinstalled on GitHub-hosted ubuntu-latest runners
+    runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: "25.0.5"
+            sha256: d5ff82e5fd469aab5ce73f01c27fa4ca8df85e5376d8245d012c73694dc2fc95
+          - engine: "29.0.4"
+            sha256: b7790cf19d58e738ff2d68760a7f9da84dc2d889af1f9d5cdf14727b9e456055
+          - engine: "29.10.2"
+            sha256: 6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9
+    env:
+      ENGINE_VERSION: ${{ matrix.engine }}
+      ENGINE_SHA256: ${{ matrix.sha256 }}
+      BULWARK_DRILL_OUT: ${{ github.workspace }}/.drill-out/datadir.path
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -36,8 +63,88 @@ jobs:
       - name: Verify modules
         run: go mod verify
 
-      - name: Docker sanity check
-        run: docker version
+      - name: Install pinned Docker Engine
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker containerd || true
+          sudo pkill dockerd || true
+          sudo pkill containerd || true
+          sudo rm -f /var/run/docker.sock
+
+          dest="${RUNNER_TEMP}/docker-${ENGINE_VERSION}"
+          mkdir -p "${dest}"
+          url="https://download.docker.com/linux/static/stable/x86_64/docker-${ENGINE_VERSION}.tgz"
+          curl -fsSL --retry 3 -o "${dest}.tgz" "${url}"
+          echo "${ENGINE_SHA256}  ${dest}.tgz" | sha256sum -c -
+          tar -xzf "${dest}.tgz" -C "${dest}"
+
+          # The extracted dir goes first on PATH: its docker CLI, and the
+          # containerd and runc that this dockerd starts and uses.
+          bin="${dest}/docker"
+          echo "${bin}" >> "${GITHUB_PATH}"
+
+          root="${RUNNER_TEMP}/dockerd-${ENGINE_VERSION}"
+          mkdir -p "${root}/data" "${root}/exec"
+          echo '{}' > "${root}/daemon.json"
+          # The log is written by this (unprivileged) shell on purpose: the
+          # runner owns RUNNER_TEMP, so later steps can read it without sudo.
+          # shellcheck disable=SC2024
+          sudo env "PATH=${bin}:${PATH}" nohup "${bin}/dockerd" \
+            --config-file "${root}/daemon.json" \
+            --data-root "${root}/data" \
+            --exec-root "${root}/exec" \
+            --pidfile "${root}/dockerd.pid" \
+            --host unix:///var/run/docker.sock \
+            > "${root}/dockerd.log" 2>&1 &
+          echo "ENGINE_LOG=${root}/dockerd.log" >> "${GITHUB_ENV}"
+
+          for _ in $(seq 1 60); do
+            if [ -S /var/run/docker.sock ] && sudo "${bin}/docker" version >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          sudo chmod 666 /var/run/docker.sock
+
+      - name: Assert engine version
+        run: |
+          set -euo pipefail
+          docker version
+          got="$(docker version --format '{{.Server.Version}}')"
+          if [ "${got}" != "${ENGINE_VERSION}" ]; then
+            echo "engine under test is ${got}, matrix expects ${ENGINE_VERSION}" >&2
+            exit 1
+          fi
 
       - name: Run integration lane
-        run: make integration
+        run: |
+          mkdir -p "$(dirname "${BULWARK_DRILL_OUT}")"
+          make integration
+
+      - name: Soak ledger check on the drill
+        run: |
+          set -euo pipefail
+          data_dir="$(cat "${BULWARK_DRILL_OUT}")"
+          out="$(bash scripts/soak-ledger.sh --data-dir "${data_dir}" --ledger "${GITHUB_WORKSPACE}/.drill-out/ledger.md")"
+          echo "${out}"
+          echo "${out}" | grep -Fx 'VERDICT: rollback exercised, good'
+          cat "${GITHUB_WORKSPACE}/.drill-out/ledger.md" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Collect diagnostics
+        if: failure()
+        run: |
+          mkdir -p .drill-out
+          cp "${ENGINE_LOG}" .drill-out/dockerd.log || true
+          if [ -f "${BULWARK_DRILL_OUT}" ]; then
+            data_dir="$(cat "${BULWARK_DRILL_OUT}")"
+            cp "${data_dir}/audit.jsonl" .drill-out/audit.jsonl || true
+          fi
+
+      - name: Upload engine log and drill ledger
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: integration-engine-${{ matrix.engine }}
+          path: .drill-out/
+          if-no-files-found: ignore
+          retention-days: 14
