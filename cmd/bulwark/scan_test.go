@@ -76,7 +76,12 @@ func TestCmdScan_JSON_OneUpdate_OneNoChange_OneSkipped(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	err := cmdScanWith([]string{"--json", "--no-fetch-notes"}, &stdout, &stderr,
-		scanDeps{Docker: fd, Registry: fr})
+		scanDeps{Docker: fd, Registry: fr, TrustedLabels: func(name string) map[string]string {
+			if name == "secret" {
+				return map[string]string{"bulwark.enable": "false"} // the operator recorded the opt-out
+			}
+			return nil
+		}})
 	if err != nil {
 		t.Fatalf("cmdScan: %v\nstderr: %s", err, stderr.String())
 	}

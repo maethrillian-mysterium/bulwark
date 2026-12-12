@@ -28,7 +28,18 @@ func lmScan(t *testing.T, mode string, labels, imageLabels map[string]string, in
 	fr := &fakeRegistry{digests: map[string]string{lmImage: "sha256:new"}}
 	cfg := config.Defaults()
 	cfg.LabelMode = mode
-	s := &Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg}
+	// The operator recorded every trust label on the container (U10l);
+	// these cases are about label modes, not provenance.
+	recorded := map[string]string{}
+	for k, v := range labels {
+		if docker.IsTrustLabel(k) && v != "" {
+			recorded[k] = v
+		}
+	}
+	s := &Scanner{
+		Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg,
+		TrustedLabels: func(string) map[string]string { return recorded },
+	}
 	res, err := s.Scan(context.Background(), false)
 	if err != nil || len(res) != 1 {
 		t.Fatalf("scan: %v %d", err, len(res))
@@ -272,5 +283,94 @@ func TestSortByDependencies_ComposeLabelIgnoresContainerNames(t *testing.T) {
 	got := SortByDependencies([]Result{web, other}, nil)
 	if !equalNames(got, []string{"web", "db"}) {
 		t.Fatalf("order = %v", names(got))
+	}
+}
+
+// U10l: in opt-in mode an enable=true that the operator has not recorded
+// (it may have been copied from an earlier image) does not opt in, and the
+// skip reason says how to record it.
+func TestOptIn_UnrecordedEnableDoesNotOptIn(t *testing.T) {
+	fd := &fakeDocker{
+		containers: []docker.Container{{ID: "c1", Name: "sonarr", Image: lmImage, ImageID: "sha256:img",
+			Labels: map[string]string{"bulwark.enable": "true"}}},
+		images: map[string]*docker.ImageInspect{"sha256:img": {}},
+	}
+	cfg := config.Defaults()
+	cfg.LabelMode = config.LabelModeOptIn
+	s := &Scanner{Docker: fd, Registry: &fakeRegistry{}, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg}
+	res, err := s.Scan(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res[0].Skipped || !contains(res[0].SkipReason, "labels trust") {
+		t.Fatalf("unrecorded opt-in must not manage the container: %+v", res[0])
+	}
+}
+
+// U10l x U13 with NOTHING recorded: an unrecorded enable never manages a
+// container in opt-in mode and never applies; only a plain opt-in is
+// skipped quietly, everything else is held (scanned and reported).
+func TestLabelModes_UnrecordedEnableMatrix(t *testing.T) {
+	type want struct{ skipped, held bool }
+	cases := []struct {
+		mode, value string
+		want        want
+	}{
+		{config.LabelModeOptIn, "true", want{skipped: true}},
+		{config.LabelModeOptIn, "yes", want{skipped: true}},
+		{config.LabelModeOptIn, "false", want{held: true}},
+		{config.LabelModeOptIn, "ture", want{held: true}},
+		{config.LabelModeOptIn, "", want{held: true}},
+		{config.LabelModeOptOut, "true", want{}},
+		{config.LabelModeOptOut, "yes", want{}},
+		{config.LabelModeOptOut, "false", want{held: true}},
+		{config.LabelModeOptOut, "ture", want{held: true}},
+		{config.LabelModeOptOut, "", want{held: true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode+"/"+tc.value, func(t *testing.T) {
+			fd := &fakeDocker{
+				containers: []docker.Container{{ID: "c1", Name: "sonarr", Image: lmImage, ImageID: "sha256:img",
+					Labels: map[string]string{"bulwark.enable": tc.value}}},
+				images: map[string]*docker.ImageInspect{"sha256:img": {}},
+			}
+			cfg := config.Defaults()
+			cfg.LabelMode = tc.mode
+			s := &Scanner{Docker: fd, Registry: &fakeRegistry{digests: map[string]string{lmImage: "sha256:new"}},
+				Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg}
+			res, err := s.Scan(context.Background(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := res[0]
+			if tc.value != "" && strings.Contains(r.SkipReason, tc.value+"\"") {
+				t.Fatalf("skip reason must not echo the label value: %q", r.SkipReason)
+			}
+			held := !r.Skipped && len(r.LabelProblems) > 0
+			if r.Skipped != tc.want.skipped || held != tc.want.held {
+				t.Fatalf("skipped=%v held=%v (reason %q, problems %v), want %+v", r.Skipped, held, r.SkipReason, r.LabelProblems, tc.want)
+			}
+		})
+	}
+}
+
+// A recorded value that differs from the label is not a record of it: in
+// opt-in mode the container is not opted in.
+func TestOptIn_RecordMismatchDoesNotOptIn(t *testing.T) {
+	fd := &fakeDocker{
+		containers: []docker.Container{{ID: "c1", Name: "sonarr", Image: lmImage, ImageID: "sha256:img",
+			Labels: map[string]string{"bulwark.enable": "yes"}}},
+		images: map[string]*docker.ImageInspect{"sha256:img": {}},
+	}
+	cfg := config.Defaults()
+	cfg.LabelMode = config.LabelModeOptIn
+	s := &Scanner{Docker: fd, Registry: &fakeRegistry{}, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg,
+		TrustedLabels: func(string) map[string]string { return map[string]string{"bulwark.enable": "true"} }}
+	res, err := s.Scan(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res[0].Skipped {
+		t.Fatalf("a mismatched record must not opt in: %+v", res[0])
 	}
 }

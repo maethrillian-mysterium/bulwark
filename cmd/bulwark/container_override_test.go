@@ -24,7 +24,7 @@ import (
 // U05 acceptance: overrides.containers from the example config, end to end
 // through the real scanner and the real apply pipeline.
 
-const coImage = "ghcr.io/example/db:16.3"
+const coImage = "ghcr.io/example/db:16.3.0" // patch-precise: a floating tag would be REVIEW (U10g)
 
 // orderRunner is a hooks.Runner that records, for every hook call, how many
 // image pulls had happened when it ran, so a test can prove the pre-update
@@ -77,7 +77,18 @@ func overrideRunWith(t *testing.T, cfg *config.Config, name string, labels, imag
 		}},
 	}
 	fr := &fakeRegistry{digests: map[string]string{coImage: "sha256:new"}}
-	sc := &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(cfg.ClassifierConfig()), Config: cfg}
+	// The operator recorded every trust label on the container (U10l); these
+	// cases are about overrides, not provenance.
+	recorded := map[string]string{}
+	for k, v := range labels {
+		if docker.IsTrustLabel(k) && v != "" {
+			recorded[k] = v
+		}
+	}
+	sc := &scanner.Scanner{
+		Docker: fd, Registry: fr, Classifier: classifier.New(cfg.ClassifierConfig()), Config: cfg,
+		TrustedLabels: func(string) map[string]string { return recorded },
+	}
 	results, err := sc.Scan(context.Background(), false)
 	if err != nil || len(results) != 1 {
 		t.Fatalf("scan: %v (results=%d)", err, len(results))

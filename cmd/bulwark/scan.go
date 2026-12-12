@@ -40,6 +40,9 @@ type scanDeps struct {
 	Gate         *verify.Gate           // with Updater: the deploy-time gate (tests); production builds it via attachVerifyGate
 	DigestBuffer *notifier.DigestBuffer // optional digest buffer for tests; production wiring happens in `bulwark run`
 	Now          func() time.Time       // for deterministic dedup tests; defaults to time.Now
+	// TrustedLabels overrides the trust-label record read from the config
+	// store in --data-dir (tests). nil = read the store.
+	TrustedLabels func(name string) map[string]string
 }
 
 // cmdScan implements `bulwark scan`. It enumerates the containers on the
@@ -161,16 +164,21 @@ Flags:`)
 	if cveErr != nil {
 		return fmt.Errorf("scan: %w", cveErr)
 	}
+	trusted := deps.TrustedLabels
+	if trusted == nil {
+		trusted = trustedLabelLookup(*dataDir, logger)
+	}
 	scn := &scanner.Scanner{
-		Logger:       logger,
-		Docker:       dockerClient,
-		Registry:     regClient,
-		Notes:        notesFetcher,
-		Classifier:   classifier.New(cfg),
-		Config:       loaded,
-		Concurrency:  *concurrency,
-		CVE:          cveSource,
-		CVEThreshold: cveThreshold,
+		Logger:        logger,
+		Docker:        dockerClient,
+		Registry:      regClient,
+		Notes:         notesFetcher,
+		Classifier:    classifier.New(cfg),
+		Config:        loaded,
+		Concurrency:   *concurrency,
+		CVE:           cveSource,
+		CVEThreshold:  cveThreshold,
+		TrustedLabels: trusted,
 	}
 
 	var dispatcher *notifier.Dispatcher
