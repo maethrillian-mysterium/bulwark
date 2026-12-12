@@ -18,6 +18,8 @@ type trivyReport struct {
 	} `json:"Metadata"`
 	Results []struct {
 		Target          string `json:"Target"`
+		Class           string `json:"Class"`
+		Type            string `json:"Type"`
 		Vulnerabilities []struct {
 			VulnerabilityID string `json:"VulnerabilityID"`
 			PkgName         string `json:"PkgName"`
@@ -47,13 +49,36 @@ func vulnsFromReport(rep trivyReport) []Vuln {
 	return out
 }
 
-// errTrivyNoResults: a Trivy report with no Results analysed nothing. Trivy
-// lists one Result per scanned target (the OS packages, each language
-// lockfile) even when that target has no vulnerabilities, so a report without
-// any is an image Trivy could not analyse (no detectable OS or packages) or a
-// truncated file. Either way the image is unknown, not clean.
+// hasVulnTarget reports whether a Trivy report analysed packages for
+// vulnerabilities. Trivy lists one Result per scanned package target (Class
+// "os-pkgs" for the OS, "lang-pkgs" for each language lockfile or binary)
+// even when it has no vulnerabilities. A report without one analysed no
+// packages: Trivy found no OS or packages, the file is truncated, or it was
+// a secret or misconfiguration scan (Class "secret", "config", ...). A Result
+// carrying vulnerabilities counts whatever its Class. Reports
+// from Trivy versions before Class existed count when a Result names a
+// package Type.
+func hasVulnTarget(rep trivyReport) bool {
+	for _, res := range rep.Results {
+		if len(res.Vulnerabilities) > 0 {
+			return true // findings prove packages were analysed
+		}
+		switch res.Class {
+		case "os-pkgs", "lang-pkgs":
+			return true
+		case "":
+			if res.Type != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// errTrivyNoResults: the report analysed no packages (see hasVulnTarget), so
+// the image is unknown, not clean.
 func errTrivyNoResults(name string) error {
-	return fmt.Errorf("cve: trivy report for %q has no Results (nothing was analysed, or the file is truncated) - unknown, not clean", name)
+	return fmt.Errorf("cve: trivy report for %q has no package Results (nothing was scanned for vulnerabilities, or the file is truncated) - unknown, not clean", name)
 }
 
 // ParseTrivyReport parses one Trivy JSON report, returning the artifact name
@@ -64,7 +89,7 @@ func ParseTrivyReport(data []byte) (artifact string, vulns []Vuln, err error) {
 	if err := json.Unmarshal(data, &rep); err != nil {
 		return "", nil, fmt.Errorf("cve: parse trivy report: %w", err)
 	}
-	if len(rep.Results) == 0 {
+	if !hasVulnTarget(rep) {
 		return rep.ArtifactName, nil, errTrivyNoResults(rep.ArtifactName)
 	}
 	return rep.ArtifactName, vulnsFromReport(rep), nil
@@ -106,7 +131,7 @@ func (t TrivyDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, error) {
 			continue
 		}
 		if matchArtifact(ref, rep.ArtifactName, rep.Metadata.RepoDigests, rep.Metadata.RepoTags) {
-			if len(rep.Results) == 0 {
+			if !hasVulnTarget(rep) {
 				return nil, errTrivyNoResults(ref)
 			}
 			return vulnsFromReport(rep), nil

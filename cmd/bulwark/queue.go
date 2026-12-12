@@ -184,7 +184,9 @@ func buildQueueRows(st *store.Store, showAll bool) ([]queueRow, error) {
 				if !r.UpdateAvailable {
 					continue
 				}
-				if r.Level != types.RiskReview && r.Level != types.RiskBreaking {
+				// SAFE too: an unsigned SAFE update waits for approval like a
+				// REVIEW one (decision C), and approving needs its digest.
+				if r.Level != types.RiskSafe && r.Level != types.RiskReview && r.Level != types.RiskBreaking {
 					continue
 				}
 				key := store.ApprovalKey{ContainerID: r.ContainerName, RegistryDigest: r.RegistryDigest}
@@ -394,12 +396,14 @@ func cmdQueueClear(args []string, stdout, stderr io.Writer, deps queueDeps) erro
 func confirmReviewedDigest(decision store.ApprovalDecision, reviewed, pending string) error {
 	if reviewed == "" {
 		if decision == store.DecisionApproved {
-			return fmt.Errorf("--digest is required: pass the full digest you reviewed (the pending update is %s; see `bulwark queue list`)", pending)
+			return errors.New("--digest is required: pass the full digest you reviewed, as shown by `bulwark queue list`")
 		}
 		return nil
 	}
 	if reviewed != pending {
-		return fmt.Errorf("the pending update is now %s, not the %s you reviewed: a newer image was found under the same tag; review it and decide again", pending, reviewed)
+		// Never print the new digest here: pasting it from an error would
+		// approve an image nobody reviewed.
+		return fmt.Errorf("%s is not the pending update any more: a newer image was found under the same tag; review it (`bulwark queue list`) and decide again", reviewed)
 	}
 	return nil
 }

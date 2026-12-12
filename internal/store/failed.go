@@ -74,17 +74,31 @@ func (s *Store) failedLockPath() string {
 	return filepath.Join(s.DataDir, "failed-applies.lock")
 }
 
+// failedLockWait bounds how long a writer waits for another process's lock.
+// A stuck holder must not stall the apply cycle: the caller keeps the record
+// in memory instead and logs the error.
+var failedLockWait = 30 * time.Second
+
 // lockFailed takes an exclusive advisory lock (flock) on the failed-applies
-// lock file and returns the function that releases it. bulwark ships for
-// Linux only; flock is also available on the BSDs and macOS.
+// lock file and returns the function that releases it, waiting at most
+// failedLockWait. bulwark ships for Linux only; flock is also available on
+// the BSDs and macOS.
 func (s *Store) lockFailed() (func(), error) {
 	f, err := os.OpenFile(s.failedLockPath(), os.O_RDWR|os.O_CREATE, 0o600) // #nosec G304 -- fixed name under the data dir
 	if err != nil {
 		return nil, fmt.Errorf("store: open failed-applies lock: %w", err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil { // #nosec G115 -- a file descriptor fits in int
-		_ = f.Close()
-		return nil, fmt.Errorf("store: lock failed applies: %w", err)
+	deadline := time.Now().Add(failedLockWait)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) // #nosec G115 -- a file descriptor fits in int
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) || time.Now().After(deadline) {
+			_ = f.Close()
+			return nil, fmt.Errorf("store: lock failed applies: %w", err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	return func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) // #nosec G115 -- a file descriptor fits in int
@@ -101,7 +115,10 @@ func (s *Store) loadFailed() ([]FailedApplyRecord, error) {
 		return nil, fmt.Errorf("store: read failed applies: %w", err)
 	}
 	if len(data) == 0 {
-		return nil, nil
+		// Every write replaces the file atomically with a JSON document, so
+		// an existing empty file is damage (a crash before the data reached
+		// the disk), not "never failed".
+		return nil, errors.New("store: failed applies file is empty (damaged); restore it or delete it after review")
 	}
 	var f failedFile
 	if err := json.Unmarshal(data, &f); err != nil {

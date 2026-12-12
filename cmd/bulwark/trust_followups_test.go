@@ -29,9 +29,12 @@ func breakGlassLabels() map[string]string {
 	}
 }
 
-// Item 1: approving digest X under a tag never covers a newer digest Y the
-// tag points at later. The approval is keyed by the digest the reviewer
-// confirmed; Y waits for its own review.
+// Item 1, apply side: an approval of digest X under a tag never covers a
+// newer digest Y the tag points at later (approvals were already keyed by
+// digest; this pins it). The new binding at approval time, which stops a
+// reviewer of X from recording an approval of Y, is tested by
+// TestCmdQueueApprove_BindsToReviewedDigest and
+// TestPostDecision_ApprovalBindsToReviewedDigest.
 func TestU10n_ApprovalOfOldDigestDoesNotApplyNewDigest(t *testing.T) {
 	st, _ := store.Open(t.TempDir())
 	reviewed := "sha256:" + strings.Repeat("a", 64)
@@ -84,35 +87,50 @@ type staticVulns []cve.Vuln
 func (s staticVulns) Vulns(context.Context, string) ([]cve.Vuln, error) { return s, nil }
 
 // Item 3: a held failed dependency whose scan errored this cycle still
-// stack-skips its compose peers and its depends-on dependents.
+// stack-skips its compose peers and its depends-on dependents, judged the
+// same way as on a cycle where its scan succeeds.
 func TestU10n_ErroredScanFailedDependencyStackSkips(t *testing.T) {
-	mk := func(name, project string, digest string) scanner.Result {
+	failedDigest := "sha256:" + strings.Repeat("1", 64)
+	mk := func(name, project string) scanner.Result {
 		r := u10eResult(types.RiskSafe)
-		r.Container.ID, r.Container.Name, r.RegistryDigest = "id-"+name, name, digest
+		r.Container.ID, r.Container.Name, r.RegistryDigest = "id-"+name, name, ""
 		r.Container.CreatedAt = time.Now().UTC().Add(-24 * time.Hour)
 		if project != "" {
 			r.Container.Labels = map[string]string{"com.docker.compose.project": project, "com.docker.compose.service": name}
 		}
 		return r
 	}
-	failedDigest := "sha256:" + strings.Repeat("1", 64)
+	// history records a previous good scan of db with candidate digest d.
+	history := func(t *testing.T, st *store.Store, d string) {
+		t.Helper()
+		row := store.ScanResultRecord{ContainerID: "id-db", ContainerName: "db", UpdateAvailable: d != "", RegistryDigest: d, Level: types.RiskSafe}
+		if _, err := st.RecordScan(store.ScanRecord{StartedAt: time.Now().UTC().Add(-time.Hour), Results: []store.ScanResultRecord{row}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fail := func(t *testing.T, st *store.Store, id, name, d string) {
+		t.Helper()
+		if err := st.RecordFailedApply(store.FailedApplyRecord{ContainerID: id, ContainerName: name, RegistryDigest: d, RolledBack: true, FailedAt: time.Now().UTC().Add(-time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	setup := func(t *testing.T, project string) (*store.Store, scanner.Result, scanner.Result) {
 		st, _ := store.Open(t.TempDir())
-		db := mk("db", project, "")
+		db := mk("db", project)
 		db.Err = errors.New("registry resolve: 503")
-		web := mk("web", project, "sha256:"+strings.Repeat("2", 64))
+		web := mk("web", project)
+		web.RegistryDigest = "sha256:" + strings.Repeat("2", 64)
 		if project == "" {
 			web.Dependencies = []string{"db"}
 		}
 		pinResults(t, st, []scanner.Result{web})
-		if err := st.RecordFailedApply(store.FailedApplyRecord{ContainerID: "id-db", ContainerName: "db", RegistryDigest: failedDigest, RolledBack: true, FailedAt: time.Now().UTC().Add(-time.Hour)}); err != nil {
-			t.Fatal(err)
-		}
 		return st, db, web
 	}
 	for name, project := range map[string]string{"compose peer": "demo", "depends-on label": ""} {
 		t.Run(name, func(t *testing.T) {
 			st, db, web := setup(t, project)
+			history(t, st, failedDigest)
+			fail(t, st, "id-db", "db", failedDigest)
 			// nil Docker: an attempted apply of web would panic.
 			out := applyEligibleUpdates(context.Background(), []scanner.Result{db, web}, &updater.Updater{}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
 			if oc := out["web"]; !oc.StackSkipped || oc.StackPeer != "db" {
@@ -123,40 +141,86 @@ func TestU10n_ErroredScanFailedDependencyStackSkips(t *testing.T) {
 			}
 		})
 	}
-	// Not held: re-approved after the failure, recreated since, or the
-	// failed digest is what runs now.
-	for name, adjust := range map[string]func(*store.Store, *scanner.Result){
-		"re-approved":    func(st *store.Store, db *scanner.Result) { approveAt(t, st, "db", failedDigest, time.Now().UTC()) },
-		"recreated":      func(_ *store.Store, db *scanner.Result) { db.Container.CreatedAt = time.Now().UTC() },
-		"running digest": func(_ *store.Store, db *scanner.Result) { db.LocalDigest = failedDigest },
-	} {
-		t.Run("released when "+name, func(t *testing.T) {
+	held := map[string]func(*testing.T, *store.Store, *scanner.Result){
+		// A recreate is not a review: the hold stays.
+		"recreated since the failure": func(t *testing.T, st *store.Store, db *scanner.Result) {
+			history(t, st, failedDigest)
+			fail(t, st, "id-db", "db", failedDigest)
+			db.Container.CreatedAt = time.Now().UTC()
+		},
+		// Keyed by digest: a failure of the same digest on another container.
+		"failed on another container": func(t *testing.T, st *store.Store, _ *scanner.Result) {
+			history(t, st, failedDigest)
+			fail(t, st, "id-app1", "app1", failedDigest)
+		},
+		"no history, own failure": func(t *testing.T, st *store.Store, _ *scanner.Result) {
+			fail(t, st, "id-db", "db", failedDigest)
+		},
+		"no history, recreated": func(t *testing.T, st *store.Store, db *scanner.Result) {
+			fail(t, st, "id-db", "db", failedDigest)
+			db.Container.CreatedAt = time.Now().UTC()
+		},
+		"unreadable failure memory": func(t *testing.T, st *store.Store, _ *scanner.Result) {
+			history(t, st, failedDigest)
+			if err := os.WriteFile(filepath.Join(st.DataDir, "failed-applies.json"), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"unreadable history": func(t *testing.T, st *store.Store, _ *scanner.Result) {
+			history(t, st, failedDigest)
+			files, _ := filepath.Glob(filepath.Join(st.DataDir, "history", "scan-*.json"))
+			for _, f := range files {
+				if err := os.WriteFile(f, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		},
+	}
+	for name, arrange := range held {
+		t.Run("held when "+name, func(t *testing.T) {
 			st, db, _ := setup(t, "demo")
-			adjust(st, &db)
-			if why := erroredScanHold(db, st); why != "" {
-				t.Fatalf("must not hold: %s", why)
+			arrange(t, st, &db)
+			if why := erroredScanHold(db, st, scanGate()); why == "" {
+				t.Fatal("must hold")
 			}
 		})
 	}
-	// Unknown creation time does not release (fail closed), and an errored
-	// scan with no failure on record holds nothing (a locally built image
-	// whose registry lookup always fails must not freeze its stack).
-	st, db, _ := setup(t, "demo")
-	db.Container.CreatedAt = time.Time{}
-	if erroredScanHold(db, st) == "" {
-		t.Fatal("an unknown creation time must not release the hold")
+	released := map[string]func(*testing.T, *store.Store, *scanner.Result){
+		"re-approved after the failure": func(t *testing.T, st *store.Store, _ *scanner.Result) {
+			history(t, st, failedDigest)
+			fail(t, st, "id-db", "db", failedDigest)
+			approveAt(t, st, "db", failedDigest, time.Now().UTC())
+		},
+		"the candidate is running": func(t *testing.T, st *store.Store, db *scanner.Result) {
+			history(t, st, failedDigest)
+			fail(t, st, "id-db", "db", failedDigest)
+			db.LocalDigest = failedDigest
+		},
+		// The tag moved on from a failed digest to one that never failed.
+		"stale failure, new candidate": func(t *testing.T, st *store.Store, _ *scanner.Result) {
+			fail(t, st, "id-db", "db", failedDigest)
+			history(t, st, "sha256:"+strings.Repeat("3", 64))
+		},
+		"last good scan found no update": func(t *testing.T, st *store.Store, _ *scanner.Result) {
+			fail(t, st, "id-db", "db", failedDigest)
+			history(t, st, "")
+		},
+		"no history, re-approved": func(t *testing.T, st *store.Store, _ *scanner.Result) {
+			fail(t, st, "id-db", "db", failedDigest)
+			approveAt(t, st, "db", failedDigest, time.Now().UTC())
+		},
+		// A locally built image whose registry lookup always fails must not
+		// freeze its stack.
+		"nothing on record": func(*testing.T, *store.Store, *scanner.Result) {},
 	}
-	clean, _ := store.Open(t.TempDir())
-	if why := erroredScanHold(db, clean); why != "" {
-		t.Fatalf("no failure on record: no hold, got %q", why)
-	}
-	// Unreadable failure memory holds.
-	bad, _ := store.Open(t.TempDir())
-	if err := os.WriteFile(filepath.Join(bad.DataDir, "failed-applies.json"), []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if erroredScanHold(db, bad) == "" {
-		t.Fatal("unreadable failure memory must hold")
+	for name, arrange := range released {
+		t.Run("released when "+name, func(t *testing.T) {
+			st, db, _ := setup(t, "demo")
+			arrange(t, st, &db)
+			if why := erroredScanHold(db, st, scanGate()); why != "" {
+				t.Fatalf("must not hold: %s", why)
+			}
+		})
 	}
 }
 
@@ -171,6 +235,7 @@ func TestU10n_EmptyScannerReportBlocks(t *testing.T) {
 		"trivy no Results":   {func(d string) cve.Source { return cve.TrivyDirSource{Dir: d} }, `{"ArtifactName":"` + ref + `"}`},
 		"trivy null Results": {func(d string) cve.Source { return cve.TrivyDirSource{Dir: d} }, `{"ArtifactName":"` + ref + `","Results":null}`},
 		"trivy [] Results":   {func(d string) cve.Source { return cve.TrivyDirSource{Dir: d} }, `{"ArtifactName":"` + ref + `","Results":[]}`},
+		"trivy secret only":  {func(d string) cve.Source { return cve.TrivyDirSource{Dir: d} }, `{"ArtifactName":"` + ref + `","Results":[{"Target":"/app/.env","Class":"secret"}]}`},
 		"grype no matches":   {func(d string) cve.Source { return cve.GrypeDirSource{Dir: d} }, `{"source":{"target":{"userInput":"` + ref + `"}}}`},
 	}
 	for name, tc := range reports {

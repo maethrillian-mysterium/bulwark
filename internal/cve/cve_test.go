@@ -129,6 +129,9 @@ func TestTrivy_NoResultsIsNotClean(t *testing.T) {
 		"absent": `{"ArtifactName":"` + ref + `"}`,
 		"null":   `{"ArtifactName":"` + ref + `","Results":null}`,
 		"empty":  `{"ArtifactName":"` + ref + `","Results":[]}`,
+		// A secret or misconfiguration scan analysed no packages.
+		"secret only": `{"ArtifactName":"` + ref + `","Results":[{"Target":"/app/.env","Class":"secret","Secrets":[{"RuleID":"x"}]}]}`,
+		"config only": `{"ArtifactName":"` + ref + `","Results":[{"Target":"Dockerfile","Class":"config","Type":"dockerfile"}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, v, err := ParseTrivyReport([]byte(body)); err == nil || v != nil {
@@ -148,5 +151,14 @@ func TestTrivy_NoResultsIsNotClean(t *testing.T) {
 	clean := `{"ArtifactName":"` + ref + `","Results":[{"Target":"app (alpine 3.20)","Class":"os-pkgs","Type":"alpine"}]}`
 	if _, v, err := ParseTrivyReport([]byte(clean)); err != nil || len(v) != 0 {
 		t.Fatalf("clean report: %v %v", v, err)
+	}
+	// Older Trivy (no Class) naming a package Type, and a lang-pkgs target.
+	for _, ok := range []string{
+		`{"ArtifactName":"` + ref + `","Results":[{"Target":"app","Type":"alpine"}]}`,
+		`{"ArtifactName":"` + ref + `","Results":[{"Target":"app/go.mod","Class":"lang-pkgs","Type":"gomod"}]}`,
+	} {
+		if _, _, err := ParseTrivyReport([]byte(ok)); err != nil {
+			t.Fatalf("%s: %v", ok, err)
+		}
 	}
 }

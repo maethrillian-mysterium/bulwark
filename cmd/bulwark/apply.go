@@ -157,7 +157,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			// container still carries a failed update nobody approved again,
 			// it is a held dependency all the same: its compose peers and
 			// depends-on dependents must not move on without it.
-			if why := erroredScanHold(r, rec.st); why != "" {
+			if why := erroredScanHold(r, rec.st, gate); why != "" {
 				logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "reason", why, "dry_run", rec.dryRun)
 				markHeld(project, r.Container.Name)
 			}
@@ -649,7 +649,7 @@ func withFailedHolds(subset, all []scanner.Result, st *store.Store, gate *verify
 			continue
 		}
 		if r.Err != nil {
-			if erroredScanHold(r, st) != "" {
+			if erroredScanHold(r, st, gate) != "" {
 				out = append(out, r)
 			}
 			continue
@@ -664,47 +664,119 @@ func withFailedHolds(subset, all []scanner.Result, st *store.Store, gate *verify
 	return out
 }
 
+// erroredScanHoldLookback is how many recorded scans erroredScanHold reads
+// back to find a container's last known candidate digest.
+const erroredScanHoldLookback = 20
+
 // erroredScanHold decides whether a container whose scan errored this cycle
-// (so no candidate digest is known) is still a held failed dependency. It is
-// when the failure memory holds a failure on this container (by ID or name)
-// that is still outstanding: the failed digest is not what runs now, the
-// container was not recreated since (a later apply or operator recreate
-// supersedes it; an unknown creation time does not), and no human approved
-// that digest again after the failure. Unreadable failure or approval state
-// holds (fail closed). The returned reason is empty when it is not held.
-func erroredScanHold(r scanner.Result, st *store.Store) string {
+// (so no candidate digest is known) is still a held failed dependency. It
+// must agree with applyEligibility on a cycle where the scan succeeds:
+//
+//   - The container's last known candidate digest comes from scan history
+//     (the newest recorded row for this container ID or name with a pending
+//     update and a digest). If that digest is what runs now, nothing is
+//     pending. Otherwise applyEligibility judges it, so a digest that failed
+//     on ANY container holds this one too, and only a re-approval after the
+//     failure releases it.
+//   - With no such row, the container's own failure records decide: one
+//     holds unless its digest is what runs now or a human approved it again
+//     after the failure. Recreating the container is not a review, so it
+//     releases nothing.
+//
+// Unreadable failure, approval or history state holds (fail closed). A
+// container with no candidate in history and no failure on record holds
+// nothing, so a locally built image whose registry lookup always fails does
+// not freeze its stack. The returned reason is empty when it is not held.
+func erroredScanHold(r scanner.Result, st *store.Store, gate *verify.Gate) string {
 	if st == nil {
+		return ""
+	}
+	cause := notifier.FailureReason(r.Err)
+	cand, known, err := lastCandidate(st, r.Container.ID, r.Container.Name)
+	if err != nil {
+		return fmt.Sprintf("scan failed (%s) and scan history is unreadable: %v", cause, err)
+	}
+	if known && cand == nil {
+		return "" // its last good scan found no update pending
+	}
+	if cand != nil {
+		if cand.RegistryDigest == r.LocalDigest {
+			return "" // the last candidate is running: nothing pending
+		}
+		probe := r
+		probe.Err = nil
+		probe.RegistryDigest = cand.RegistryDigest
+		probe.Assessment = &types.RiskAssessment{Level: cand.Level}
+		// Read errors hold here explicitly (applyEligibility reports them as
+		// an ordinary hold, which is not a failed hold).
+		if _, err := st.LookupFailedDigest(cand.RegistryDigest); err != nil {
+			return fmt.Sprintf("scan failed (%s) and the failed-update memory is unreadable: %v", cause, err)
+		}
+		if _, err := latestDecision(probe, st); err != nil {
+			return fmt.Sprintf("scan failed (%s) and the approval state is unreadable: %v", cause, err)
+		}
+		tier, why := applyEligibility(probe, st, gate)
+		if tier == tierFailedHold {
+			return fmt.Sprintf("scan failed (%s); its last known update %s is held: %s", cause, cand.RegistryDigest, why)
+		}
 		return ""
 	}
 	recs, err := st.FailedAppliesForContainer(r.Container.ID, r.Container.Name)
 	if err != nil {
-		return "scan failed and the failed-update memory is unreadable: " + err.Error()
+		return fmt.Sprintf("scan failed (%s) and the failed-update memory is unreadable: %v", cause, err)
 	}
 	recs = append(recs, unrecordedFailures.forContainer(r.Container.ID, r.Container.Name)...)
 	for _, f := range recs {
 		if f.RegistryDigest == r.LocalDigest {
-			continue // that digest is running now: a later re-approved apply succeeded
-		}
-		if created := r.Container.CreatedAt; !created.IsZero() && created.After(f.FailedAt) {
-			continue // recreated since the failure
+			continue // that digest is running now
 		}
 		probe := r
 		probe.RegistryDigest = f.RegistryDigest
 		dec, derr := latestDecision(probe, st)
 		if derr != nil {
-			return "scan failed and the approval state is unreadable: " + derr.Error()
+			return fmt.Sprintf("scan failed (%s) and the approval state is unreadable: %v", cause, derr)
 		}
 		if dec != nil && dec.Decision == store.DecisionApproved && dec.DecidedAt.After(f.FailedAt) {
-			continue // approved again after the failure: no longer held
+			continue // approved again after the failure
 		}
 		what := "failed"
 		if f.RolledBack {
 			what = "rolled back"
 		}
-		return fmt.Sprintf("scan failed (%v), and its update to %s %s at %s and was not approved again; held, with its dependents",
-			notifier.FailureReason(r.Err), f.RegistryDigest, what, f.FailedAt.UTC().Format(time.RFC3339))
+		return fmt.Sprintf("scan failed (%s), and its update to %s %s at %s and was not approved again",
+			cause, f.RegistryDigest, what, f.FailedAt.UTC().Format(time.RFC3339))
 	}
 	return ""
+}
+
+// lastCandidate reads the newest recorded scan of the container (by ID or
+// name) that did not error. known is false when history has none. When it
+// has one, cand is its pending update (nil when that scan found none).
+func lastCandidate(st *store.Store, id, name string) (cand *store.ScanResultRecord, known bool, err error) {
+	scans, err := st.ListScans(erroredScanHoldLookback)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, sc := range scans {
+		full, err := st.GetScan(sc.ID)
+		if err != nil {
+			return nil, false, err
+		}
+		for i := range full.Results {
+			row := full.Results[i]
+			if (id == "" || row.ContainerID != id) && row.ContainerName != name {
+				continue
+			}
+			if row.Error != "" || row.Skipped {
+				continue // learned nothing about its candidate
+			}
+			if !row.UpdateAvailable || row.RegistryDigest == "" {
+				return nil, true, nil
+			}
+			return &row, true, nil
+		}
+	}
+	return nil, false, nil
 }
 
 // latestDecision returns the most recent approval decision for r's container

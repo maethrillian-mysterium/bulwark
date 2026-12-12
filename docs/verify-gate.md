@@ -73,10 +73,12 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    Without one, nothing auto-applies, approved or not, and `--apply` only
    notifies; the daemon says so at startup. A digest with no scan report yet
    is unscanned, not clean: it is blocked until a report for it appears. So
-   is a report that analysed nothing: a Trivy report with no `Results` (Trivy
-   lists every scanned target, even a clean one) or a Grype report with no
-   `matches` field (Grype writes `[]` when clean) is an error, not a clean
-   scan.
+   is a Trivy report that scanned no packages: one with no `os-pkgs` or
+   `lang-pkgs` Result (Trivy lists every scanned package target, even a clean
+   one), such as an empty report or a secret-only scan. A Grype report with no
+   `matches` field (truncated, or not a Grype report) is an error too. Grype
+   writes `"matches": []` both for a clean image and for one where it found
+   no packages to match, so those two cannot be told apart from the report.
    Reports must name the scanned image with its digest: a docker-scout or
    registry-advisory report identified only by its filename never matches a
    digest, so those images stay blocked (and get no security urgency).
@@ -105,10 +107,12 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    across processes (an flock on `failed-applies.lock`), so the daemon and a
    `scan --apply` sharing the data dir never drop each other's record. An
    unreadable file holds every update, and a failure that cannot be written is
-   held in memory until restart. A held container still holds its compose
+   held in memory until restart (also when another process holds the write
+   lock for more than 30 seconds). A held container still holds its compose
    project and its `bulwark.depends-on` dependents in a cycle where its own
-   scan errors (no candidate digest), unless it was recreated or re-approved
-   since the failure. Any failure counts, including a pull or
+   scan errors: its last candidate digest is taken from scan history and
+   judged the same way, and without history its own failures hold until
+   re-approved. Recreating it releases nothing. Any failure counts, including a pull or
    pre-update hook failure that never touched the container, so a transient
    registry error also needs a re-approval; a shutdown that interrupts an
    update before any rollback is not counted. Until re-approved, a held update
@@ -224,8 +228,10 @@ Upgrading:
   `POST /api/v1/queue` needs `registry_digest` to approve (both dashboards send
   it). Scripts that approved by container name alone now fail instead of
   approving whatever the tag points at.
-- A break-glass no longer covers a digest whose vulnerability scan errored or
-  found no report, at verify-before-pull and in `bulwark admit` too.
+- A break-glass no longer covers a digest whose block-mode vulnerability scan
+  errored or found no report, at verify-before-pull and in `bulwark admit` too.
+- An existing but empty `failed-applies.json` now holds every update (it can
+  only be damage); restore or delete it after review.
 - Break-glass, hook, snapshot and `bulwark.enable` labels must be recorded with
   `bulwark labels trust` before they count; until then their containers are
   held ([label-provenance.md](label-provenance.md)).

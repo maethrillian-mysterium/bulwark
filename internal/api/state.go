@@ -423,7 +423,9 @@ func (h *StateHandler) postDecision(w http.ResponseWriter, r *http.Request) {
 		// A newer scan found another image under the same tag since the
 		// reviewer loaded the queue. Refuse rather than approve (or veto)
 		// an image they never saw.
-		writeJSON(w, http.StatusConflict, errEnvelope(fmt.Errorf("the pending update for %q changed since it was reviewed (now %s): reload the queue and decide again", req.Container, match.RegistryDigest)))
+		// The new digest is deliberately not echoed: a client must reload
+		// and show it for review, not resubmit it from an error.
+		writeJSON(w, http.StatusConflict, errEnvelope(fmt.Errorf("the pending update for %q changed since it was reviewed: reload the queue, review it and decide again", req.Container)))
 		return
 	}
 

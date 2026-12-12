@@ -136,11 +136,37 @@ func TestFailedApply_CorruptFailsClosed(t *testing.T) {
 	if err := st.RecordFailedApply(rec("", "web", "sha256:x", time.Time{})); err == nil {
 		t.Fatal("recording over a corrupt file must not silently reset it")
 	}
+	// An existing empty file is damage (writes are atomic JSON documents),
+	// not "never failed".
 	if err := os.WriteFile(st.failedPath(), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := st.LookupFailedDigest("sha256:x"); r != nil || err != nil {
-		t.Fatal("an empty file is an empty store")
+	if _, err := st.LookupFailedDigest("sha256:x"); err == nil {
+		t.Fatal("an empty failed-applies file must be an error")
+	}
+}
+
+// A writer that cannot get the lock in time returns an error (the caller
+// keeps the record in memory) instead of stalling the apply cycle.
+func TestFailedApply_LockWaitIsBounded(t *testing.T) {
+	st, _ := Open(t.TempDir())
+	unlock, err := st.lockFailed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	old := failedLockWait
+	failedLockWait = 100 * time.Millisecond
+	t.Cleanup(func() { failedLockWait = old })
+	done := make(chan error, 1)
+	go func() { done <- st.RecordFailedApply(rec("", "web", "sha256:x", time.Time{})) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("must fail while another holder keeps the lock")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("lock wait is not bounded")
 	}
 }
 
