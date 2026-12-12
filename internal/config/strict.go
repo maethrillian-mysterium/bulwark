@@ -49,9 +49,6 @@ var notImplemented = []notImplementedKey{
 	{"overrides.stacks.*.snapshot_dataset", "per-stack snapshot dataset"},
 	{"overrides.stacks.*.classification_policy", "per-stack classification policy"},
 
-	// Shoutrrr notification URLs.
-	{"notifications.shoutrrr", "shoutrrr notification channel"},
-
 	// CVE server mode: only report_dir backends exist.
 	{"security.cve_source.trivy.server_url", "CVE server mode"},
 	{"security.cve_source.grype.server_url", "CVE server mode"},

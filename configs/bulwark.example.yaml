@@ -267,11 +267,33 @@ notifications:
     token:      "${BULWARK_NTFY_TOKEN}"
     min_level:  review
 
-  # shoutrrr is NOT IMPLEMENTED YET: setting notifications.shoutrrr is a
-  # startup error until it ships.
-  # shoutrrr:
-  #   enabled: true
-  #   urls:    []
+  # shoutrrr-style notification URLs, implemented natively (no shoutrrr
+  # dependency). Supported schemes: ntfy, discord, slack, smtp, gotify,
+  # pushover, telegram, generic (and generic+http / generic+https). An
+  # unknown scheme, unknown URL parameter or broken template is a startup
+  # error. Failures (rolled back, failed, trust-gate blocked) always alarm:
+  # they bypass min_level and are sent at the service's highest urgency.
+  # Examples (fake values; keep real tokens in ${ENV} / secret files):
+  #   ntfy://ntfy.example.com/bulwark-alerts?priority=low&tags=whale
+  #   discord://WEBHOOK_TOKEN@WEBHOOK_ID?username=bulwark
+  #   slack://hook:T0000-B0000-SECRET@webhook
+  #   smtp://user:pass@example.com:587/?from=bulwark@example.com&to=ops@example.com
+  #   gotify://gotify.example.com/APP_TOKEN?priority=5
+  #   pushover://shoutrrr:API_TOKEN@USER_KEY/?devices=phone
+  #   telegram://123456:BOT_SECRET@telegram?chats=@example_channel
+  #   generic+https://hooks.example.com/bulwark?template=json&@Authorization=Bearer%20TOKEN
+  # Templates are Go text/template; fields: .Container .Image .Stack .Risk
+  # .Action .From .To .Kind .Rationale .ReleaseURL .Changelog .Timestamp
+  # .Failure .DefaultTitle .DefaultBody. Preview with
+  # `bulwark notify-test --render`.
+  shoutrrr:
+    enabled:   false
+    min_level: review
+    urls:
+      - "ntfy://ntfy.example.com/bulwark-alerts"
+    templates:
+      title: "{{ .DefaultTitle }}"
+      body:  "{{ .Container }}: {{ .From }} -> {{ .To }}{{ if .Rationale }}\n{{ .Rationale }}{{ end }}"
 
   digest:
     enabled:  false

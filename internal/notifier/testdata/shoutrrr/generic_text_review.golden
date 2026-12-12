@@ -1,0 +1,11 @@
+PUT <secret>
+Content-Type: text/plain; charset=utf-8
+X-Token: <secret>
+
+Review needed: web
+
+registry.example.com/app/web:1.2
+1.2.3 → 1.2.4
+stack: shop
+
+because

@@ -478,13 +478,71 @@ security:
 - **Private-registry auth**: explicit YAML credentials per host, with optional
   fall-back to `~/.docker/config.json` (auths, credHelpers, credsStore).
 - **Notifications**: Slack, Discord, Home Assistant, SMTP, ntfy, and generic
-  webhooks, each with a `min_level`. Digest mode batches non-urgent events;
+  webhooks, each with a `min_level`, plus [shoutrrr-style URLs](#shoutrrr-style-notification-urls)
+  (ntfy, Discord, Slack, SMTP, Gotify, Pushover, Telegram, generic) with Go templates. Digest mode batches non-urgent events;
   BREAKING and rollback events still fire immediately.
 - **DIUN webhook receiver**: `api.diun.token` (or `--diun-token` /
   `BULWARK_DIUN_TOKEN`) secures the `POST /api/v1/webhooks/diun` endpoint so
   existing DIUN deployments can drive Bulwark as the decision engine.
 
 ---
+
+### Shoutrrr-style notification URLs
+
+`notifications.shoutrrr` accepts [shoutrrr](https://shoutrrr.nickfedor.com/)-format
+URLs, implemented natively (no shoutrrr dependency). Only the services below
+exist; any other scheme is a **startup error** naming the scheme, as is an
+unknown URL parameter (naming the parameter) or a template that does not parse.
+Errors never echo the URL, so tokens stay out of logs.
+
+```yaml
+notifications:
+  shoutrrr:
+    enabled: true
+    min_level: review          # failures always bypass this
+    urls:
+      - "ntfy://ntfy.example.com/bulwark-alerts?priority=low"
+    templates:                 # optional Go text/template; empty = built-in
+      title: "{{ .DefaultTitle }}"
+      body:  "{{ .Container }} {{ .From }} -> {{ .To }}"
+```
+
+| Scheme | URL form | Parameters |
+|---|---|---|
+| `ntfy` | `ntfy://[user:pass@]host[:port]/topic` | `priority` (1-5 or min..max), `tags`, `scheme`, `disabletls`, `token`, `click`, `icon`, `markdown` |
+| `discord` | `discord://TOKEN@WEBHOOK_ID` | `thread_id`, `username`, `avatar`, `color` |
+| `slack` | `slack://hook:T..-B..-SECRET@webhook` or `slack://xoxb:TOKEN@CHANNEL` | `botname`/`username`, `icon`, `thread_ts` (bot form) |
+| `smtp` | `smtp://[user:pass@]host[:port]/?from=..&to=a,b` | `from`/`fromaddress`, `to`/`toaddresses`, `fromname`, `auth` (None, Plain, Login, CRAMMD5), `encryption` (Auto, None, ExplicitTLS, ImplicitTLS), `subject` |
+| `gotify` | `gotify://host[:port][/path]/APP_TOKEN` | `priority` (0-10), `disabletls` |
+| `pushover` | `pushover://shoutrrr:API_TOKEN@USER_KEY/` | `devices`, `priority` (-2..1) |
+| `telegram` | `telegram://BOT_ID:SECRET@telegram?chats=ID,@chan` | `chats`, `parsemode`, `notification`, `preview` |
+| `generic` | `generic://host/path`, `generic+https://...`, `generic+http://...` | `method`, `contenttype`, `template=json`, `titlekey`, `messagekey`, `disabletls` (generic:// only), `@Header=value`, `$extra=value` (JSON only) |
+
+Everything uses HTTPS unless the service has an explicit opt-out (`disabletls`,
+`scheme=http`, `generic+http`). Titles come from templates, so shoutrrr's
+`title` parameter is not accepted; `skiptlsverify` is not supported.
+
+**Failures always alarm.** Rolled-back, failed and trust-gate-blocked events
+bypass `min_level` and are sent at the service's highest urgency whatever the
+URL says (ntfy priority 5, Gotify 10, Pushover 1, Telegram never silent,
+Discord red). The failure reason is always in the body: if your body template
+leaves it out it is appended. A template that errors at run time or renders
+empty falls back to the built-in text for that event and logs a warning; a
+failure alert is never dropped.
+
+**Template fields** (`.Field`): `Container ContainerID Image Stack Risk Action
+From To Kind Confidence Rationale ReleaseURL Changelog NotesSource Timestamp
+Security Synthetic Failure MonitorOnly LocalDigest RegistryDigest DefaultTitle
+DefaultBody`. Functions: `upper lower trim trimPrefix trimSuffix contains
+hasPrefix hasSuffix replace truncate default quote` plus the Go built-ins
+(`printf`, `if`, `eq`...). No environment or file access. Output is capped per
+service (Discord 2000, Telegram 4096, Pushover 1024 characters).
+
+Preview templates without sending anything:
+`bulwark notify-test --config bulwark.yaml --render` renders a synthetic event
+for every action type (including rolled-back, failed, blocked) and exits
+non-zero on any template error. Plain `bulwark notify-test` sends a real test
+message through every channel, shoutrrr ones included.
 
 ## Architecture
 

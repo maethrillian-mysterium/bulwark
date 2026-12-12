@@ -94,6 +94,9 @@ Flags:`)
 		if err != nil {
 			return err
 		}
+		if err := notifier.ValidateShoutrrr(c); err != nil {
+			return err
+		}
 		loaded = c
 		cfg = loaded.ClassifierConfig()
 		if !loaded.API.Enabled {

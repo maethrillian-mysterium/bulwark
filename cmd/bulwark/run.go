@@ -134,6 +134,9 @@ Flags:`)
 		if err != nil {
 			return err
 		}
+		if err := notifier.ValidateShoutrrr(c); err != nil {
+			return err
+		}
 		loaded = c
 		cfg = loaded.ClassifierConfig()
 		// logging.level / logging.format take effect now that the config is

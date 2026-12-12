@@ -1,0 +1,9 @@
+POST /sub/message
+Content-Type: application/json
+X-Gotify-Key: <redacted>
+
+{
+  "message": "registry.example.com/app/web:1.2\n1.2.3 → 1.2.4\nstack: shop\n\nbecause",
+  "priority": 4,
+  "title": "Review needed: web"
+}

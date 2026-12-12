@@ -1,0 +1,8 @@
+POST /services/T0A1/B0C2/<secret>
+Content-Type: application/json
+
+{
+  "icon_emoji": ":whale:",
+  "text": "*Review needed: web*\nregistry.example.com/app/web:1.2\n1.2.3 → 1.2.4\nstack: shop\n\nbecause",
+  "username": "bulwark"
+}
