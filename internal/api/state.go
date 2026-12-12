@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -324,6 +325,13 @@ func (h *StateHandler) postScan(w http.ResponseWriter, r *http.Request) {
 	// Parse the raw query ourselves: r.URL.Query() silently drops pairs it
 	// cannot parse (a ';' separator, a bad %-escape), which would turn a
 	// malformed ?image= request into a full apply cycle.
+	// The trigger takes no parameters in the body: only an empty body or an
+	// empty JSON object (the dashboard sends "{}") is accepted, so a form body
+	// such as `-d image=nginx` is never silently ignored into a full cycle.
+	if !emptyTriggerBody(r) {
+		writeJSON(w, http.StatusBadRequest, errEnvelope(errors.New("POST /api/v1/scans takes no body parameters; use ?image= to select images")))
+		return
+	}
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, errEnvelope(errors.New("malformed query string")))
@@ -904,4 +912,18 @@ func (h *StateHandler) deleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, ClearCookie(isSecureRequest(r)))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// emptyTriggerBody reports whether the request body is absent, empty, or an
+// empty JSON object. Anything else (or an unreadable body) is not empty.
+func emptyTriggerBody(r *http.Request) bool {
+	if r.Body == nil || r.ContentLength == 0 {
+		return true
+	}
+	b, err := io.ReadAll(io.LimitReader(r.Body, 64))
+	if err != nil {
+		return false
+	}
+	t := strings.Join(strings.Fields(string(b)), "")
+	return t == "" || t == "{}"
 }

@@ -245,3 +245,49 @@ func TestPostScanRejectsUnknownQueryParams(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond) // let a wrongly started goroutine trip t.Error
 }
+
+func TestPostScanRejectsBodyAndEmptyImage(t *testing.T) {
+	srv := scanTriggerServer(t, &StateHandler{
+		TriggerScan:         func(context.Context) error { t.Error("full scan must not run"); return nil },
+		TriggerScanFiltered: func(context.Context, ScanFilter) error { t.Error("filtered scan must not run"); return nil },
+	})
+	resp, err := http.Post(srv.URL+"/api/v1/scans", "application/x-www-form-urlencoded", strings.NewReader("image=nginx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("form body: status = %d, want 400", resp.StatusCode)
+	}
+	for _, q := range []string{"?image", "?image=", "?=x"} {
+		resp, err := http.Post(srv.URL+"/api/v1/scans"+q, "application/json", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", q, resp.StatusCode)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+}
+
+func TestPostScanAcceptsDashboardEmptyJSONBody(t *testing.T) {
+	ran := make(chan struct{}, 1)
+	srv := scanTriggerServer(t, &StateHandler{
+		TriggerScan: func(context.Context) error { ran <- struct{}{}; return nil },
+	})
+	resp, err := http.Post(srv.URL+"/api/v1/scans", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("dashboard {} body: status = %d, want 202", resp.StatusCode)
+	}
+	select {
+	case <-ran:
+	case <-time.After(2 * time.Second):
+		t.Fatal("full scan did not run")
+	}
+}

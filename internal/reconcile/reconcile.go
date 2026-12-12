@@ -218,8 +218,11 @@ var errOverwriteHeld = errors.New("reconcile: existing pin held")
 // data. An update reached through the new-tag fallback replaces an existing
 // record only when that record is itself a reconcile proposal still in the
 // candidate state; a captured pin, a promoted pin or a legacy record describes
-// what is running now and is kept. A same-tag update otherwise replaces as it
-// always did.
+// what is running now and is kept. A captured (non-proposal) candidate that
+// carries rollback data (BackupPath) is kept for any update. A same-tag update
+// otherwise replaces as it always did, including a promoted pin; that drops
+// the promoted pin's BackupPath, as before U17 (known follow-up: keep
+// proposals apart from the running pin instead of in the same record).
 func overwriteHold(existing store.PinRecord, u Update) string {
 	if existing.CanaryState == store.CanaryActive {
 		return "an active canary exists for this key; promote or roll it back first"
@@ -228,7 +231,7 @@ func overwriteHold(existing store.PinRecord, u Update) string {
 	// reconcile proposal) still carries its rollback data; a proposal must not
 	// replace it and silently drop that data.
 	if !existing.Proposed && existing.CanaryState == store.CanaryCandidate && existing.BackupPath != "" {
-		return "a captured pin with rollback data exists for this key; promote or clear it first"
+		return "a captured pin with rollback data exists for this key; resolve it (canary start and promote, or roll back) first"
 	}
 	if u.NewTag && !(existing.Proposed && existing.CanaryState == store.CanaryCandidate) {
 		return "the current pin must be promoted or cleared first: a new tag does not replace it"
