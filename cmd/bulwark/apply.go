@@ -34,6 +34,12 @@ type applyOutcome struct {
 	Err          error
 	NewImage     string
 	OldImage     string
+
+	// NewContainerID and Dependents report what an applied update created:
+	// the container's new ID and the shared-network dependents that were
+	// recreated onto it (they have new IDs too).
+	NewContainerID string
+	Dependents     []updater.DependentResult
 }
 
 // snapshotOverrideLookup yields the per-container override for the
@@ -137,7 +143,10 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 	// services come up after the things they depend on are already on
 	// their new image. Containers without a Compose project pass through
 	// in scan order — they have no ordering relationship to anything else.
-	ordered := scanner.SortByDependencies(results, logger)
+	// A container sharing another's network (network_mode: container:X) goes
+	// after that parent, whose update re-attaches it.
+	ordered := orderNetworkParentsFirst(scanner.SortByDependencies(results, logger))
+	idmap := newNetIDs()
 	out := make(map[string]applyOutcome)
 	heldStacks := make(map[string]string)   // project → first held peer
 	failedStacks := make(map[string]string) // project → first peer that failed in phase 2
@@ -229,6 +238,15 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		if depSkipped {
 			continue
 		}
+		if peer, ok := netParentSkip(r, results, out); ok {
+			// The container shares this peer's network, which did not update
+			// cleanly: leave it as it is, project or not.
+			out[r.Container.Name] = applyOutcome{StackSkipped: true, StackPeer: peer, OldImage: r.Container.Image, NewImage: r.Reference.String()}
+			detail := fmt.Sprintf("shares the network of %q, whose update did not apply cleanly earlier in this cycle", peer)
+			logger.Warn("apply: stack-skipped", "container", r.Container.Name, "peer", peer, "reason", detail, "dry_run", rec.dryRun)
+			rec.record(r, store.ActionStackSkipped, api.EventApplyStackSkipped, detail)
+			continue
+		}
 		if c.project != "" {
 			peer, skip := heldStacks[c.project]
 			why := "was held"
@@ -258,7 +276,8 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		if c.pinned {
 			applyU = withPinnedVerifier(u)
 		}
-		oc := applyOne(ctx, r, applyU, rec, c.opts)
+		oc := applyOne(ctx, idmap.substitute(r), applyU, rec, c.opts)
+		idmap.learn(r.Container.ID, oc)
 		out[r.Container.Name] = oc
 		if !oc.Success && c.project != "" {
 			// Record this stack as failed so subsequent peers in the
@@ -421,6 +440,14 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		Success:    res.Err == nil && !res.RolledBack,
 		RolledBack: res.RolledBack,
 		Err:        res.Err,
+
+		NewContainerID: res.NewContainerID,
+		Dependents:     res.Dependents,
+	}
+	if res.DependentsBlocked {
+		// Nothing was touched: a hold re-evaluated every cycle, not a failure.
+		oc.Blocked = true
+		oc.HoldReason = "shared-network dependents: " + notifier.FailureReason(res.Err)
 	}
 	if res.VerifyBlocked {
 		// The updater's own verify-before-pull refused the image: nothing
@@ -439,6 +466,9 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 	case oc.Success:
 		ev.Action = store.ActionApplied
 		ev.Detail = fmt.Sprintf("%s → %s", res.OldImage, res.NewImage)
+		if len(res.Dependents) > 0 {
+			ev.Detail += "; re-attached shared-network dependents: " + dependentNames(res.Dependents)
+		}
 		liveType = api.EventApplySuccess
 		logger.Info("apply: success", "container", r.Container.Name, "new_id", res.NewContainerID)
 	case oc.RolledBack:
@@ -707,7 +737,7 @@ func withPinnedVerifier(u *updater.Updater) *updater.Updater {
 // on the image either. A deadline (e.g. the API-triggered scan timeout)
 // still counts.
 func recordFailure(r scanner.Result, rec applyRecorder, oc applyOutcome, res updater.Result, detail string) {
-	if oc.Success || res.VerifyBlocked || (!res.RolledBack && errors.Is(res.Err, context.Canceled)) {
+	if oc.Success || res.VerifyBlocked || res.DependentsBlocked || (!res.RolledBack && errors.Is(res.Err, context.Canceled)) {
 		return
 	}
 	key := store.FailedApplyKey{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest}

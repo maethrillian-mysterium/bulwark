@@ -51,6 +51,7 @@ type DockerClient interface {
 	RemoveContainer(ctx context.Context, id string, force bool) error
 	RenameContainer(ctx context.Context, id, newName string) error
 	CreateContainer(ctx context.Context, name string, cfg docker.CreateContainerConfig) (string, error)
+	ListContainers(ctx context.Context, all bool) ([]docker.Container, error)
 }
 
 // Updater applies a single container update with health-verified rollback.
@@ -201,6 +202,14 @@ type Result struct {
 	// by a valid, audited break-glass label at the verify-before-pull step.
 	VerifyBreakGlass bool
 
+	// DependentsBlocked is true when the update was refused because the
+	// containers sharing this one's network namespace could not be verified
+	// (ErrDependentsUnverifiable). Nothing was touched.
+	DependentsBlocked bool
+	// Dependents lists the shared-network dependents recreated onto the new
+	// container; set only when the update was applied.
+	Dependents []DependentResult
+
 	Err error
 }
 
@@ -253,7 +262,7 @@ type ApplyOptions struct {
 // ApplyWithOptions runs the full update pipeline with the specified options.
 // The returned Result is always non-zero — Err is set when the update was
 // not successful (whether or not rollback succeeded).
-func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage string, opts ApplyOptions) Result {
+func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage string, opts ApplyOptions) (res Result) {
 	logger := u.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -262,7 +271,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	if hookRunner == nil {
 		hookRunner = hooks.ExecRunner{}
 	}
-	res := Result{NewImage: targetImage, Outcome: OutcomeFailed}
+	res = Result{NewImage: targetImage, Outcome: OutcomeFailed}
 
 	// A per-container bulwark.health.timeout that cannot succeed under the
 	// daemon's health interval/threshold/grace would guarantee a rollback
@@ -352,6 +361,18 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		return res
 	}
 
+	// --- 1.441. Shared-network dependents (network_mode: container:X) ----
+	// Found and prepared before the parent is touched: they must be
+	// recreated onto the new parent, and an unverifiable set blocks the update.
+	deps, err := u.findDependents(ctx, insp)
+	if err != nil {
+		res.DependentsBlocked = true
+		res.Err = err
+		logger.Warn("updater: shared-network dependents unverifiable; NOT updating",
+			"container", originalName, "err", err)
+		return res
+	}
+
 	// --- 1.45. An auto-inferred snapshot target (ApplyOptions.
 	// SnapshotInferred) is only trusted while no other running container
 	// shares it; the caller resolved it with InferSnapshotTarget, and the
@@ -427,6 +448,11 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}
 	}
 
+	// Once the parent may go down, its dependents lose their network: unless
+	// the update ends Applied they are restarted, and a failure to do so
+	// downgrades the outcome.
+	defer func() { u.settleDependents(&res, deps, logger) }()
+
 	// --- 3. Stop the old container -----------------------------------------
 	logger.Info("updater: stopping old container", "container", originalName, "id", insp.ID)
 	if err := u.Docker.StopContainer(ctx, insp.ID, u.StopTimeoutSec); err != nil {
@@ -478,6 +504,17 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, cause, rbErr)
 		return res
+	}
+
+	// --- 7.5. Re-attach shared-network dependents to the new container ----
+	if len(deps) > 0 {
+		results, cause, undoErr := u.repointDependents(ctx, deps, newID, logger)
+		if cause != nil {
+			rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+			finishRollback(&res, cause, joinRollbackErrs(undoErr, rbErr))
+			return res
+		}
+		res.Dependents = results
 	}
 
 	// --- 8. Cleanup: remove the preserved old container + snapshot --------

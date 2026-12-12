@@ -55,6 +55,15 @@ type stubUpdaterDocker struct {
 	// runningAfterPull is added to running once an image was pulled (a
 	// container that starts during the update).
 	runningAfterPull []docker.Container
+
+	// imageIDs overrides the ID InspectImage reports for a reference.
+	imageIDs map[string]string
+	// createdAs gives CreateContainer a ready inspect for a container name
+	// (so a re-created container can be updated in turn).
+	createdAs map[string]*docker.ContainerInspect
+	// inspectIDs records every InspectContainer id, in order.
+	inspectMu  sync.Mutex
+	inspectIDs []string
 }
 
 func (s *stubUpdaterDocker) ListContainers(_ context.Context, _ bool) ([]docker.Container, error) {
@@ -76,9 +85,15 @@ func (s *stubUpdaterDocker) PullImage(_ context.Context, ref string) error {
 }
 func (s *stubUpdaterDocker) InspectContainer(_ context.Context, id string) (*docker.ContainerInspect, error) {
 	atomic.AddInt32(&s.inspects, 1)
+	s.inspectMu.Lock()
+	s.inspectIDs = append(s.inspectIDs, id)
+	s.inspectMu.Unlock()
 	return s.containers[id], nil
 }
 func (s *stubUpdaterDocker) InspectImage(_ context.Context, id string) (*docker.ImageInspect, error) {
+	if v, ok := s.imageIDs[id]; ok {
+		return &docker.ImageInspect{ID: v, Config: json.RawMessage(`{}`)}, nil
+	}
 	return &docker.ImageInspect{ID: id, Config: json.RawMessage(`{}`)}, nil
 }
 func (s *stubUpdaterDocker) StopContainer(_ context.Context, _ string, _ int) error {
@@ -108,6 +123,13 @@ func (s *stubUpdaterDocker) CreateContainer(_ context.Context, name string, cfg 
 	atomic.AddInt32(&s.creates, 1)
 	s.lastCreate = cfg
 	id := "new-" + name
+	if tmpl, ok := s.createdAs[name]; ok {
+		cp := *tmpl
+		cp.ID = id
+		cp.Running = false
+		s.containers[id] = &cp
+		return id, nil
+	}
 	s.containers[id] = &docker.ContainerInspect{
 		ID:      id,
 		Name:    "/" + name,

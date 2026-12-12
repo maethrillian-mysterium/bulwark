@@ -76,6 +76,31 @@ type fakeDocker struct {
 
 	// missingImage makes InspectImage report the old image as absent.
 	missingImage bool
+
+	// listed is what ListContainers returns; failurePoints["list"] fails it.
+	listed []docker.Container
+	// imageIDs overrides the ID InspectImage reports for a reference.
+	imageIDs map[string]string
+	// healthByID pins the health reported for one container ID.
+	healthByID map[string]docker.HealthStatus
+	// createCfgs records every create body, in order.
+	createCfgs []docker.CreateContainerConfig
+}
+
+// fail returns the injected error for op, or the per-target "op:target" one.
+func (f *fakeDocker) fail(op, target string) error {
+	if err := f.failurePoints[op+":"+target]; err != nil {
+		return err
+	}
+	return f.failurePoints[op]
+}
+
+func (f *fakeDocker) ListContainers(_ context.Context, _ bool) ([]docker.Container, error) {
+	f.ops = append(f.ops, "list")
+	if err := f.failurePoints["list"]; err != nil {
+		return nil, err
+	}
+	return f.listed, nil
 }
 
 type createRecord struct {
@@ -102,6 +127,11 @@ func (f *fakeDocker) InspectContainer(_ context.Context, id string) (*docker.Con
 	if !ok {
 		return nil, nil
 	}
+	if h, ok := f.healthByID[id]; ok {
+		cp := *c
+		cp.Health = h
+		return &cp, nil
+	}
 	if f.healthTimeline != nil {
 		// Clone so the timeline doesn't mutate stored state.
 		cp := *c
@@ -119,16 +149,19 @@ func (f *fakeDocker) InspectImage(_ context.Context, id string) (*docker.ImageIn
 	if f.missingImage {
 		return nil, nil
 	}
+	if v, ok := f.imageIDs[id]; ok {
+		return &docker.ImageInspect{ID: v, Config: json.RawMessage(`{"Env":["PATH=/usr/bin"]}`)}, nil
+	}
 	return &docker.ImageInspect{ID: id, Config: json.RawMessage(`{"Env":["PATH=/usr/bin"]}`)}, nil
 }
 
 func (f *fakeDocker) StopContainer(_ context.Context, id string, _ int) error {
 	f.ops = append(f.ops, "stop:"+id)
-	return f.failurePoints["stop"]
+	return f.fail("stop", id)
 }
 func (f *fakeDocker) StartContainer(_ context.Context, id string) error {
 	f.ops = append(f.ops, "start:"+id)
-	if err := f.failurePoints["start"]; err != nil {
+	if err := f.fail("start", id); err != nil {
 		return err
 	}
 	if c, ok := f.containers[id]; ok {
@@ -138,11 +171,11 @@ func (f *fakeDocker) StartContainer(_ context.Context, id string) error {
 }
 func (f *fakeDocker) RemoveContainer(_ context.Context, id string, _ bool) error {
 	f.ops = append(f.ops, "remove:"+id)
-	return f.failurePoints["remove"]
+	return f.fail("remove", id)
 }
 func (f *fakeDocker) RenameContainer(_ context.Context, id, newName string) error {
 	f.ops = append(f.ops, "rename:"+id+"->"+newName)
-	if err := f.failurePoints["rename"]; err != nil {
+	if err := f.fail("rename", id); err != nil {
 		return err
 	}
 	// Update the indexed entry so subsequent lookups by new name work.
@@ -151,9 +184,10 @@ func (f *fakeDocker) RenameContainer(_ context.Context, id, newName string) erro
 	}
 	return nil
 }
-func (f *fakeDocker) CreateContainer(_ context.Context, name string, _ docker.CreateContainerConfig) (string, error) {
+func (f *fakeDocker) CreateContainer(_ context.Context, name string, cfg docker.CreateContainerConfig) (string, error) {
 	f.ops = append(f.ops, "create:"+name)
-	if err := f.failurePoints["create"]; err != nil {
+	f.createCfgs = append(f.createCfgs, cfg)
+	if err := f.fail("create", name); err != nil {
 		return "", err
 	}
 	newID := "new-" + name
@@ -222,6 +256,7 @@ func TestApply_HappyPath_NoHealthcheck(t *testing.T) {
 	want := []string{
 		"inspect:old-id",
 		"inspect-image:sha256:old-old-id",
+		"list",
 		"pull:lscr.io/linuxserver/sonarr:4.0.11-ls47",
 		"stop:old-id",
 		"rename:old-id->sonarr-bulwark-old",

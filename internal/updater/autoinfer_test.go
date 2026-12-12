@@ -141,7 +141,8 @@ func TestAutoInfer_FailsClosed(t *testing.T) {
 			return u, fd, snap
 		},
 		"client cannot list": func() (*Updater, *fakeDocker, *fakeSnapshotBackend) {
-			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"s-id": bindInspect("s-id", "sonarr", "/mnt/tank/apps/sonarr")}}
+			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"s-id": bindInspect("s-id", "sonarr", "/mnt/tank/apps/sonarr")},
+				failurePoints: map[string]error{"list": errors.New("no listing")}}
 			snap := &fakeSnapshotBackend{}
 			return autoInferUpdater(fd, snap), fd, snap
 		},

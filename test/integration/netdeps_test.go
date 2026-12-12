@@ -1,0 +1,167 @@
+//go:build integration
+
+package integration
+
+import (
+	"context"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/updater"
+)
+
+// Containers that share another's network (network_mode: container:X) lose
+// their network when the parent is recreated, and the engine cannot restart
+// them against a removed parent. The updater must recreate them onto the new
+// parent, and undo everything when they do not come up healthy there.
+
+func netParent(version string, serve bool) string {
+	cmd := `exec sleep 3600`
+	if serve {
+		cmd = `mkdir -p /www && echo ` + version + ` > /www/index.html && exec httpd -f -p 8080 -h /www`
+	}
+	return "FROM busybox:1.36\nCMD [\"sh\",\"-c\",\"" + strings.ReplaceAll(cmd, `"`, `\"`) + "\"]\n"
+}
+
+func netDependent(extra string) string {
+	return "FROM busybox:1.36\n" + extra +
+		"HEALTHCHECK --interval=1s --timeout=2s --retries=1 CMD wget -q -T 2 -O /dev/null http://127.0.0.1:8080/\n" +
+		"CMD [\"sh\",\"-c\",\"exec sleep 3600\"]\n"
+}
+
+func netUpdater() *updater.Updater {
+	return &updater.Updater{
+		Docker:         docker.New(""),
+		StartupGrace:   time.Second,
+		HealthInterval: 500 * time.Millisecond,
+		HealthTimeout:  30 * time.Second,
+		StopTimeoutSec: 2,
+	}
+}
+
+func rmAll(t *testing.T, names ...string) {
+	t.Helper()
+	for _, n := range names {
+		_, _ = exec.Command("docker", "rm", "-f", "-v", n).CombinedOutput()
+	}
+	t.Cleanup(func() {
+		for _, n := range names {
+			_, _ = exec.Command("docker", "rm", "-f", "-v", n).CombinedOutput()
+			_, _ = exec.Command("docker", "rm", "-f", "-v", n+"-bulwark-old").CombinedOutput()
+		}
+	})
+}
+
+// netState asserts the dependent runs, joins parentID's namespace, and has a
+// non-loopback route and a working view of the parent's port.
+func netState(t *testing.T, dep, parentID, wantBody string) {
+	t.Helper()
+	if got := dockerCLI(t, "inspect", "-f", "{{.State.Running}}", dep); got != "true" {
+		t.Fatalf("dependent %s running = %s", dep, got)
+	}
+	if got := dockerCLI(t, "inspect", "-f", "{{.HostConfig.NetworkMode}}", dep); got != "container:"+parentID {
+		t.Fatalf("dependent NetworkMode = %s, want container:%s", got, parentID)
+	}
+	route := dockerCLI(t, "exec", dep, "cat", "/proc/net/route")
+	if len(strings.Split(strings.TrimSpace(route), "\n")) < 2 {
+		t.Fatalf("dependent has no non-loopback route:\n%s", route)
+	}
+	if wantBody != "" {
+		if got := dockerCLI(t, "exec", dep, "wget", "-q", "-T", "2", "-O", "-", "http://127.0.0.1:8080/"); got != wantBody {
+			t.Fatalf("dependent sees %q from the parent, want %q", got, wantBody)
+		}
+	}
+}
+
+func TestNetDeps_DependentRecreatedOnNewParent(t *testing.T) {
+	const parent, dep = "bulwark-it-nd-parent", "bulwark-it-nd-dep"
+	reg := localRegistry(t)
+	p1, p2 := reg+"/bulwark-it/ndp:v1", reg+"/bulwark-it/ndp:v2"
+	depImg := "bulwark-it/nd-dep:v1"
+	buildAndPush(t, p1, netParent("v1", true))
+	buildAndPush(t, p2, netParent("v2", true))
+	buildImage(t, depImg, netDependent("EXPOSE 9000\n"))
+	rmAll(t, dep, parent)
+
+	pid := dockerCLI(t, "run", "-d", "--name", parent, p1)
+	dockerCLI(t, "run", "-d", "--name", dep, "--network", "container:"+parent, depImg)
+	time.Sleep(2 * time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
+	if res.Err != nil || res.Outcome != updater.OutcomeApplied {
+		t.Fatalf("apply: outcome=%s err=%v", res.Outcome, res.Err)
+	}
+	if len(res.Dependents) != 1 || res.Dependents[0].Name != dep {
+		t.Fatalf("Dependents = %+v", res.Dependents)
+	}
+	netState(t, dep, res.NewContainerID, "v2")
+	if got := dockerCLI(t, "inspect", "-f", "{{.Id}}", dep); got != res.Dependents[0].NewID {
+		t.Errorf("dependent id %s, result says %s", got, res.Dependents[0].NewID)
+	}
+	if out, _ := exec.Command("docker", "inspect", dep+"-bulwark-old").CombinedOutput(); strings.Contains(string(out), `"Running"`) {
+		t.Errorf("preserved old dependent was not removed")
+	}
+}
+
+func TestNetDeps_DependentUnhealthyRollsEverythingBack(t *testing.T) {
+	const parent, dep = "bulwark-it-ndr-parent", "bulwark-it-ndr-dep"
+	reg := localRegistry(t)
+	p1, p2 := reg+"/bulwark-it/ndrp:v1", reg+"/bulwark-it/ndrp:v2"
+	depImg := "bulwark-it/ndr-dep:v1"
+	buildAndPush(t, p1, netParent("v1", true))
+	buildAndPush(t, p2, netParent("v2", false)) // v2 serves nothing: the dependent's health check fails
+	buildImage(t, depImg, netDependent(""))
+	rmAll(t, dep, parent)
+
+	pid := dockerCLI(t, "run", "-d", "--name", parent, p1)
+	did := dockerCLI(t, "run", "-d", "--name", dep, "--network", "container:"+parent, depImg)
+	time.Sleep(2 * time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
+	if res.Outcome != updater.OutcomeRolledBack || !res.RolledBack {
+		t.Fatalf("outcome=%s rolledBack=%v err=%v", res.Outcome, res.RolledBack, res.Err)
+	}
+	if got := dockerCLI(t, "inspect", "-f", "{{.Id}}", parent); got != pid {
+		t.Errorf("parent is %s, want the original %s", got, pid)
+	}
+	if got := dockerCLI(t, "inspect", "-f", "{{.Id}}", dep); got != did {
+		t.Errorf("dependent is %s, want the original %s", got, did)
+	}
+	netState(t, dep, pid, "v1")
+}
+
+// Updating the dependent itself: its inspect carries the parent's short id
+// as Hostname and the image's ExposedPorts, both of which the engine refuses
+// on a create in container network mode.
+func TestNetDeps_UpdatingTheDependentItself(t *testing.T) {
+	const parent, dep = "bulwark-it-ndu-parent", "bulwark-it-ndu-dep"
+	reg := localRegistry(t)
+	pimg := reg + "/bulwark-it/ndup:v1"
+	d1, d2 := reg+"/bulwark-it/ndud:v1", reg+"/bulwark-it/ndud:v2"
+	buildAndPush(t, pimg, netParent("v1", true))
+	buildAndPush(t, d1, netDependent("EXPOSE 9000\n"))
+	buildAndPush(t, d2, netDependent("EXPOSE 9000\nLABEL v=2\n"))
+	rmAll(t, dep, parent)
+
+	pid := dockerCLI(t, "run", "-d", "--name", parent, pimg)
+	did := dockerCLI(t, "run", "-d", "--name", dep, "--network", "container:"+parent, d1)
+	time.Sleep(2 * time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	res := netUpdater().ApplyWithOptions(ctx, did, d2, updater.ApplyOptions{})
+	if res.Err != nil || res.Outcome != updater.OutcomeApplied {
+		t.Fatalf("apply: outcome=%s err=%v", res.Outcome, res.Err)
+	}
+	netState(t, dep, pid, "v1")
+	if got := dockerCLI(t, "inspect", "-f", "{{.Config.Image}}", dep); got != d2 {
+		t.Errorf("dependent image = %s, want %s", got, d2)
+	}
+}
