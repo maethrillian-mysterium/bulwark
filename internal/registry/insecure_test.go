@@ -27,7 +27,7 @@ func TestNormalizeInsecureHostRefusals(t *testing.T) {
 		"", " ", "registry.example.com ", " registry.example.com", "reg istry.example.com",
 		"*", "*.example.com", "registry.example.?om", "[::1]", "[::1]:5000", "::1",
 		"http://registry.example.com", "https://registry.example.com:5000",
-		"registry.example.com/path", "user@registry.example.com", "registry.example.com:",
+		"registry.example.com/path", "user" + "@registry.example.com", "registry.example.com:",
 		"registry.example.com:0", "registry.example.com:99999", "registry.example.com:abc",
 		"registry.example.com:05000", ".example.com", "example..com", "example.com.",
 		"docker.io", "Docker.IO", "index.docker.io", "registry-1.docker.io", "registry-1.docker.io:443",
@@ -80,15 +80,15 @@ func TestEndpointSchemeExactMatchOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	for host, want := range map[string]string{
-		"registry.example.com":          "http://",
-		"REGISTRY.example.com":          "http://", // case-insensitive host
-		"evil.registry.example.com":     "https://",
-		"registry.example.com:5000":     "https://", // port is significant
-		"registry.example.com.evil.net": "https://",
-		"notregistry.example.com":       "https://",
-		"registry-1.docker.io":          "https://",
-		"registry.example.com@evil.net": "https://",
-		"":                              "https://",
+		"registry.example.com":               "http://",
+		"REGISTRY.example.com":               "http://", // case-insensitive host
+		"evil.registry.example.com":          "https://",
+		"registry.example.com:5000":          "https://", // port is significant
+		"registry.example.com.evil.net":      "https://",
+		"notregistry.example.com":            "https://",
+		"registry-1.docker.io":               "https://",
+		"registry.example.com" + "@evil.net": "https://",
+		"":                                   "https://",
 	} {
 		if got := c.endpoint(host, "/v2/"); !strings.HasPrefix(got, want) {
 			t.Errorf("endpoint(%q) = %q, want prefix %s", host, got, want)
