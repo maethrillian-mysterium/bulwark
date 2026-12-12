@@ -228,6 +228,21 @@ curl -sH "Authorization: Bearer $TOKEN" "https://$HOST/api/v1/scans?limit=5" | j
 curl -sH "Authorization: Bearer $TOKEN" "https://$HOST/api/v1/queue" | jq
 ```
 
+To scan now but apply only to some images, name them (`repository` or
+`repository:tag`, comma-separated or repeated, at most 32; anything that is
+not a valid reference is a 400):
+
+```sh
+curl -sX POST -H "Authorization: Bearer $TOKEN" \
+  "https://$HOST/api/v1/scans?image=ghcr.io/example/app,registry.example.com/team/db:16"
+# 202 {"scheduled":true,"images":["ghcr.io/example/app","registry.example.com/team/db:16"]}
+```
+
+The cycle still scans every container (stack holds, dependencies and history
+stay correct); only the apply step is limited to containers whose image
+repository matches, and whose tag matches when you gave one. A POST without
+`image` is unchanged. Same auth and CSRF rules as a plain trigger.
+
 Then walk the [UAT smoke-test playbook](UAT.md) — sections 1 through 9 are
 read-only; sections 10–12 are destructive (`--apply`) and should be run
 against a throwaway test container first.
@@ -353,6 +368,16 @@ notif:
 
 Bulwark logs every received webhook and runs the same dedup +
 classification + notification pipeline as the periodic scan.
+
+A **new tag** of an image a container runs (running `app:1.2.3`, DIUN reports
+`app:1.2.4`) is matched to that container by repository, but only when exactly
+one container runs that repository; with several, nothing is reconciled and a
+warning is logged. With reconcile enabled it is queued as a **candidate** that
+stays in review until you promote it. `GET /api/v1/candidates` and
+`bulwark canary status` show each candidate pre-filled with its `review`:
+signature status, vulnerability scan result and changelog link, so approving
+is one action. Anything never recorded reads `unknown`, `not scanned` or
+`none recorded`, never clean.
 
 > The DIUN webhook uses its own `api.diun.token` (machine-to-machine
 > bearer), not `api.auth`. Server-to-server callers don't have a human
@@ -842,6 +867,28 @@ don't explode.
 | Dashboard loads but every API call returns 401 | Token in `.env` doesn't match the one in `bulwark.yaml` (or vice versa) | One token, one source — env-var substitution is your friend |
 | "no scan history yet" on `bulwark queue approve` | scans haven't been recorded — `--data-dir` not set or scheduler hasn't fired yet | Wait for the first scan, or trigger one with `docker exec bulwark bulwark scan --data-dir /data --notify` |
 | ZFS snapshots don't fire | `zfs` binary isn't visible inside the container | Bind-mount the host's `/usr/sbin/zfs` and `/dev/zfs`, or run with `--privileged` (less secure) |
+
+---
+
+## Small options
+
+All are off by default; see `configs/bulwark.example.yaml` for the keys.
+
+- **`schedule.jitter`**: a random delay in `[0, jitter]` before each scheduled
+  scan (max 1h, shorter than `scan_interval`). API triggers and the startup
+  scan are never delayed.
+- **`notifications.deadman.url` / `fail_url`**: healthchecks.io / Uptime Kuma
+  push style. After each scan cycle Bulwark GETs `url` when it completed
+  without error, `fail_url` when it errored (nothing if unset, so the missing
+  ping is the alarm). 10s timeout, http/https only, redirects not followed.
+  The URL is a secret: keep it in `${VAR}` / `VAR_FILE`; it is never logged
+  (only the host) and the dashboard shows it as `***`.
+- **`docker.include_restarting`**: containers Docker reports as `restarting`
+  are skipped (reason shown in the scan) unless this is `true`.
+- **`registries.plain_http` / `registries.insecure_tls`**: name each registry
+  explicitly (`host[:port]`, exact match, no wildcards, never Docker Hub).
+  Each is logged at WARN on startup. The Docker daemon needs its own
+  `insecure-registries` entry to actually pull from such a registry.
 
 ---
 

@@ -53,9 +53,14 @@ type scanCycleConfig struct {
 	Gate *verify.Gate
 	// Metrics receives verdict counters; nil-safe.
 	Metrics *api.Metrics
-	Now     func() time.Time // injected for deterministic tests
-	Logger  *slog.Logger
-	All     bool // include stopped containers
+	// ApplyOnly, when non-nil, limits the APPLY phase to results it accepts
+	// (a per-image API trigger). The scan, notifications and history still
+	// cover every container; failed-held peers still stack-skip dependents.
+	// nil is today's behaviour: every eligible update applies.
+	ApplyOnly func(scanner.Result) bool
+	Now       func() time.Time // injected for deterministic tests
+	Logger    *slog.Logger
+	All       bool // include stopped containers
 }
 
 // scanCycleResult holds everything callers want to render afterwards. We
@@ -139,6 +144,17 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 					"windows", len(cfg.MaintenanceWindows))
 				applyResults = nil
 			}
+		}
+		if cfg.ApplyOnly != nil && applyResults != nil {
+			var selected []scanner.Result
+			for _, r := range applyResults {
+				if cfg.ApplyOnly(r) {
+					selected = append(selected, r)
+				}
+			}
+			logger.Info("apply: per-image trigger limits apply to matching containers",
+				"selected", len(selected), "scanned", len(applyResults))
+			applyResults = withFailedHolds(selected, applyResults, cfg.Store, cfg.Gate)
 		}
 		for _, r := range applyResults {
 			considered[r.Container.Name] = true

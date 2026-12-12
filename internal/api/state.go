@@ -56,6 +56,12 @@ type StateHandler struct {
 	// firing. nil omits the route.
 	TriggerScan func(ctx context.Context) error
 
+	// TriggerScanFiltered, when set, serves POST /api/v1/scans?image=...: it
+	// runs one cycle that scans everything but applies only to containers the
+	// filter matches (see scan_trigger.go). Without it an ?image= request is
+	// refused rather than applying everything.
+	TriggerScanFiltered func(ctx context.Context, filter ScanFilter) error
+
 	// Sessions, when non-nil, enables HTTP-only session cookie auth so
 	// the dashboard can authenticate without a token-in-localStorage
 	// XSS vector. Auth is expected to be wrapped in CookieOrInnerAuth
@@ -308,6 +314,10 @@ func (h *StateHandler) getScan(w http.ResponseWriter, r *http.Request) {
 // long-running scans don't tie up the request: the cycle's outcome is
 // observable via the next `GET /api/v1/scans` listing.
 func (h *StateHandler) postScan(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Has("image") {
+		h.postScanFiltered(w, r)
+		return
+	}
 	if h.TriggerScan == nil {
 		writeJSON(w, http.StatusNotImplemented, errEnvelope(errors.New("scan trigger not configured")))
 		return

@@ -365,7 +365,7 @@ Flags:`)
 		upd.Verify = verifyGate
 	}
 
-	scanCycleJob := func(ctx context.Context) error {
+	scanCycleJob := func(ctx context.Context, only *api.ScanFilter) error {
 		if dockerClient == nil {
 			return nil
 		}
@@ -436,6 +436,7 @@ Flags:`)
 			Now:                deps.Now,
 			Logger:             logger,
 			All:                *all,
+			ApplyOnly:          applyOnlyFor(only),
 		})
 		if err != nil {
 			return err
@@ -474,8 +475,8 @@ Flags:`)
 		deadman = dm
 		logger.Info("run: dead-man ping enabled", "fail_url", loaded.Notifications.Deadman.FailURL != "")
 	}
-	scans := serializeScans(func(ctx context.Context) error {
-		err := scanCycleJob(ctx)
+	scans := serializeScans(func(ctx context.Context, only *api.ScanFilter) error {
+		err := scanCycleJob(ctx, only)
 		if dockerClient != nil {
 			deadman.Ping(ctx, err) // nil-safe; bounded by notifier.DeadmanTimeout
 		}
@@ -580,13 +581,15 @@ Flags:`)
 		Sessions:         sessions,
 		SessionInnerAuth: auth,         // bare; cookie can't renew itself
 		TriggerScan:      scans.TryRun, // POST /api/v1/scans queue-jumps the next periodic firing; skipped while a scan runs
-		Dispatcher:       dispatcher,
-		Registry:         notifierRegistry,
-		LoadedConfig:     loaded,
-		ConfigStore:      configStore,
-		SnapshotBackend:  buildSnapshotBackend(loaded, configStore, logger),
-		Events:           eventBus,
-		HostDetection:    &hostDetect,
+		// POST /api/v1/scans?image=...: same cycle, apply limited to matching containers.
+		TriggerScanFiltered: scans.TryRunFiltered,
+		Dispatcher:          dispatcher,
+		Registry:            notifierRegistry,
+		LoadedConfig:        loaded,
+		ConfigStore:         configStore,
+		SnapshotBackend:     buildSnapshotBackend(loaded, configStore, logger),
+		Events:              eventBus,
+		HostDetection:       &hostDetect,
 		// ReloadConfig is fired by PATCH /api/v1/config/{section}.
 		// scanJob already re-reads the configstore per cycle, so
 		// classification changes propagate automatically; the only
@@ -988,11 +991,22 @@ var errScanRunning = errors.New("a scan is already running; this trigger was ski
 // settings.
 type serializedScans struct {
 	sem chan struct{}
-	job func(context.Context) error
+	// job runs one cycle. A non-nil only limits the apply phase to matching
+	// containers (per-image API trigger); nil applies as configured.
+	job func(ctx context.Context, only *api.ScanFilter) error
 }
 
-func serializeScans(job func(context.Context) error) *serializedScans {
+func serializeScans(job func(ctx context.Context, only *api.ScanFilter) error) *serializedScans {
 	return &serializedScans{sem: make(chan struct{}, 1), job: job}
+}
+
+// applyOnlyFor adapts a per-image filter to the cycle's apply predicate; nil
+// (no filter) yields nil, i.e. today's behaviour.
+func applyOnlyFor(f *api.ScanFilter) func(scanner.Result) bool {
+	if f == nil {
+		return nil
+	}
+	return func(r scanner.Result) bool { return f.Matches(r.Container.Image) }
 }
 
 // Run waits for a running cycle (the scheduler), giving up when ctx ends.
@@ -1003,7 +1017,7 @@ func (s *serializedScans) Run(ctx context.Context) error {
 		return fmt.Errorf("waiting for the running scan: %w", ctx.Err())
 	}
 	defer func() { <-s.sem }()
-	return s.job(ctx)
+	return s.job(ctx, nil)
 }
 
 // TryRun runs a cycle only when none is running (a manual trigger): the
@@ -1016,7 +1030,20 @@ func (s *serializedScans) TryRun(ctx context.Context) error {
 		return errScanRunning
 	}
 	defer func() { <-s.sem }()
-	return s.job(ctx)
+	return s.job(ctx, nil)
+}
+
+// TryRunFiltered is TryRun for a per-image trigger: the cycle scans everything
+// but applies only to containers matching f. It shares the same semaphore, so
+// it can never overlap a scheduled or manual cycle.
+func (s *serializedScans) TryRunFiltered(ctx context.Context, f api.ScanFilter) error {
+	select {
+	case s.sem <- struct{}{}:
+	default:
+		return errScanRunning
+	}
+	defer func() { <-s.sem }()
+	return s.job(ctx, &f)
 }
 
 // checkHealthWithFlag reports whether the health settings of c still work
