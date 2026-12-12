@@ -37,7 +37,24 @@ const (
 // behind a failing block-mode gate. It returns the scan result, the apply
 // outcome (ok=false when the container was not even attempted) and the
 // number of image pulls the updater made.
+//
+// The operator is taken to have recorded every trust label on the container
+// (U10l), so these U10c cases exercise the image check alone. Use
+// labelTrustRunRecorded to control the record.
 func labelTrustRun(t *testing.T, containerLabels, imageLabels map[string]string) (scanner.Result, applyOutcome, bool, int32) {
+	t.Helper()
+	recorded := map[string]string{}
+	for k, v := range containerLabels {
+		if docker.IsTrustLabel(k) && v != "" {
+			recorded[k] = v
+		}
+	}
+	return labelTrustRunRecorded(t, containerLabels, imageLabels, recorded)
+}
+
+// labelTrustRunRecorded is labelTrustRun with an explicit trust-label record
+// for the container (nil = nothing recorded).
+func labelTrustRunRecorded(t *testing.T, containerLabels, imageLabels, recorded map[string]string) (scanner.Result, applyOutcome, bool, int32) {
 	t.Helper()
 	images := map[string]*docker.ImageInspect{}
 	if imageLabels != nil {
@@ -54,7 +71,15 @@ func labelTrustRun(t *testing.T, containerLabels, imageLabels map[string]string)
 		images: images,
 	}
 	fr := &fakeRegistry{digests: map[string]string{ltImage: "sha256:new"}}
-	sc := &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig())}
+	sc := &scanner.Scanner{
+		Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()),
+		TrustedLabels: func(name string) map[string]string {
+			if name != "sonarr" {
+				return nil
+			}
+			return recorded
+		},
+	}
 	results, err := sc.Scan(context.Background(), false)
 	if err != nil {
 		t.Fatalf("scan: %v", err)

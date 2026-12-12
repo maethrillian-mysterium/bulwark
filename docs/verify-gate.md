@@ -151,14 +151,19 @@ and not carried onto the recreated container. Use a different value (for a
 hook, a different path to the same script) or the dashboard's per-container
 settings.
 
-Known limit: the check compares against the image the container runs now. A
-label that some other tool (an older bulwark, Watchtower, a "recreate" button)
-copied from an earlier image onto the container as an explicit label, and that
-the current image no longer carries, looks operator-set. Break-glass exposure
-from this is bounded by the 30-day expiry cap.
+That check compares against the image the container runs now, so a label that
+another tool (an older bulwark, Watchtower, a "recreate" button) copied from an
+earlier image would still look operator-set. Break-glass, hooks, snapshot
+targets and `bulwark.enable` are therefore also checked against the operator's
+record in bulwark's config store: record them with `bulwark labels trust`, or
+they are ignored and the container is held. See
+[label-provenance.md](label-provenance.md), which also covers upgrading.
 
 Upgrading:
 
+- Break-glass, hook, snapshot and `bulwark.enable` labels must be recorded with
+  `bulwark labels trust` before they count; until then their containers are
+  held ([label-provenance.md](label-provenance.md)).
 - A break-glass label with no expiry, or one more than 30 days ahead, now holds
   its container, even with the verify gate disabled.
 - Hooks run only from `hooks.hooks_root` (default `/hooks`; it must be an

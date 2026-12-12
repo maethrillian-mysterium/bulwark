@@ -854,4 +854,7 @@ docker compose up -d bulwark
 
 Bulwark's own image is excluded from auto-update via the
 `bulwark.enable: "false"` label in the example compose — it shouldn't
-update itself.
+update itself. Record that label once
+(`docker exec bulwark bulwark labels trust --data-dir /data bulwark bulwark.enable=false`),
+or bulwark is held instead of skipped; see
+[label-provenance.md](label-provenance.md).

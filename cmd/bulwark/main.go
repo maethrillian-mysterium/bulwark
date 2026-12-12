@@ -18,6 +18,8 @@
 //	                             deployments can plug Bulwark in as the "brain"
 //	bulwark run                  run the daemon — periodic scan loop combined with
 //	                             the HTTP server in a single always-on process
+//	bulwark labels               record, list or revoke trust labels (hooks, snapshot,
+//	                             opt-out, break-glass) as operator-set
 //	bulwark queue                inspect / approve / reject pending REVIEW updates;
 //	                             decisions silence notifications about specific
 //	                             (container, digest) pairs forever
@@ -87,6 +89,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return cmdServe(args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
+	case "labels":
+		return cmdLabels(args[1:], stdout, stderr)
 	case "queue":
 		return cmdQueue(args[1:], stdout, stderr)
 	case "audit":
@@ -132,6 +136,7 @@ Commands:
   pin                 List captured digest pins or roll one back
   canary              Drive a pin through candidate -> canary -> promoted (or roll back)
   queue               Inspect / approve / reject pending REVIEW updates
+  labels              Record, list or revoke the operator's trust labels
   audit               Tail the append-only audit log of decisions + applies
   snapshot            List / restore / prune filesystem snapshots
   admit               Gate a compose deploy on supply-chain posture (exit-code)

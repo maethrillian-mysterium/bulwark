@@ -21,8 +21,14 @@ type Gate struct {
 
 // Input is one image about to be applied.
 type Input struct {
-	PinnedRef string            // digest-pinned reference the daemon will deploy
-	Labels    map[string]string // operator-set container labels (break-glass lives here); never image-baked ones
+	PinnedRef string // digest-pinned reference the daemon will deploy
+	// Labels are the container's operator-set labels (break-glass lives
+	// here). The scanner builds them: image-baked bulwark.* labels are
+	// dropped (docker.OperatorLabels), and so is any break-glass whose value
+	// the operator has not recorded in the config store
+	// (docker.RecordedLabels), so a break-glass inherited from an earlier
+	// image never reaches the gate. Callers must not pass raw Docker labels.
+	Labels map[string]string
 }
 
 // Evaluate runs the enabled axes and returns a Verdict.

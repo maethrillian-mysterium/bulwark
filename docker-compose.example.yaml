@@ -139,6 +139,9 @@ services:
       start_period: 20s
     labels:
       bulwark.enable: "false"        # Bulwark does not update itself
+      # Trust labels (enable, hook.*, snapshot.*, break-glass) count only once
+      # recorded: bulwark labels trust --data-dir /data bulwark bulwark.enable=false
+      # See docs/label-provenance.md.
 
 # To opt your OTHER services into Bulwark-managed updates, add labels:
 #   labels:
