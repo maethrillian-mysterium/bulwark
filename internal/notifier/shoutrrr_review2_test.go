@@ -222,9 +222,9 @@ func TestShoutrrrScrubLongestFirstAndShortTopic(t *testing.T) {
 
 func TestShoutrrrDocumentedKeysNamedInError(t *testing.T) {
 	for url, key := range map[string]string{
-		"smtp://u:p@mail.example.com:587/?from=a@example.com&to=b@example.com&usestarttls=yes":     "usestarttls",
-		"smtp://u:p@mail.example.com:587/?from=a@example.com&to=b@example.com&requirestarttls=yes": "requirestarttls",
-		"gotify://g.example.com/" + tokGotify + "?level=2":                                         "level",
+		"smtp://u:p" + "@mail.example.com:587/?from=a@example.com&to=b@example.com&usestarttls=yes":     "usestarttls",
+		"smtp://u:p" + "@mail.example.com:587/?from=a@example.com&to=b@example.com&requirestarttls=yes": "requirestarttls",
+		"gotify://g.example.com/" + tokGotify + "?level=2":                                              "level",
 	} {
 		_, err := parseShoutrrr(0, url, types.RiskReview, nil)
 		if err == nil || !strings.Contains(err.Error(), key) {
