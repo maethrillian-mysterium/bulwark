@@ -504,14 +504,6 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("overrides.stacks.%s.risk_override %q is invalid", stack, ov.RiskOverride)
 		}
 	}
-	for ctr, ov := range c.Overrides.Containers {
-		if ov.RiskOverride == "" {
-			continue
-		}
-		if level := types.ParseRiskLevel(ov.RiskOverride); level == types.RiskUnknown {
-			return fmt.Errorf("overrides.containers.%s.risk_override %q is invalid", ctr, ov.RiskOverride)
-		}
-	}
 	switch strings.ToLower(c.Snapshots.Backend) {
 	case "", "none", "zfs", "btrfs", "lvm", "restic", "volume":
 		// ok
@@ -531,6 +523,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.validateHooks(); err != nil {
+		return err
+	}
+	if err := c.validateContainerOverrides(); err != nil {
 		return err
 	}
 	if err := c.validateAuth(); err != nil {

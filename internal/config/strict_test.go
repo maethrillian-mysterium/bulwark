@@ -91,7 +91,11 @@ var dispositions = []disposition{
 	{"notifications.shoutrrr", "", ""},
 	{"overrides.stacks.*.risk_override", "internal/scanner/scanner.go", "Overrides.Stacks"},
 	{"overrides.stacks.*", "", ""},
-	{"overrides.containers", "", ""},
+	{"overrides.containers.*.risk_override", "internal/scanner/scanner.go", "Overrides.ForContainer"},
+	{"overrides.containers.*.pre_update_hook", "cmd/bulwark/apply.go", "r.Override.PreUpdateHook"},
+	{"overrides.containers.*.post_update_hook", "cmd/bulwark/apply.go", "r.Override.PostUpdateHook"},
+	{"overrides.containers.*.rollback_hook", "cmd/bulwark/apply.go", "r.Override.RollbackHook"},
+	{"overrides.containers.*", "", ""},
 	{"exclude", "internal/scanner/scanner.go", "Exclude."},
 	{"api.enabled", "cmd/bulwark/run.go", "API.Enabled"},
 	{"api.listen", "cmd/bulwark/run.go", "API.Listen"},
@@ -250,9 +254,14 @@ func TestNotImplementedKeysFailStartup(t *testing.T) {
 // A not-implemented key left at its zero value is fine (the example config
 // ships them commented out, but an explicit empty must not brick startup).
 func TestNotImplementedZeroValueAccepted(t *testing.T) {
-	p := writeTemp(t, "docker:\n  tls:\n    enabled: false\nnotifications:\n  shoutrrr:\n    urls: []\noverrides:\n  containers: {}\n")
+	p := writeTemp(t, "docker:\n  tls:\n    enabled: false\nnotifications:\n  shoutrrr:\n    urls: []\noverrides:\n  containers:\n    x: {}\n")
 	if _, err := Load(p); err != nil {
 		t.Fatalf("zero-valued not-implemented keys must be accepted: %v", err)
+	}
+	for _, body := range []string{"overrides:\n  containers: {}\n", "overrides:\n  containers:\n    x:\n      schedule: \"\"\n"} {
+		if _, err := Load(writeTemp(t, body)); err != nil {
+			t.Fatalf("zero-valued container override %q must be accepted: %v", body, err)
+		}
 	}
 }
 

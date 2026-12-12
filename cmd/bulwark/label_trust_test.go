@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -331,15 +332,17 @@ func TestLabelTrust_ApplyRefusesOptionLikeDataset(t *testing.T) {
 	}
 	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), lookup)
 	oc, ok := out["sonarr"]
-	if !ok || oc.Success || oc.Err == nil {
-		t.Fatalf("option-like dataset must fail the apply; outcome=%+v present=%v", oc, ok)
+	// Held (not applied, operator must fix the setting), not reported as a
+	// failed update: nothing was attempted.
+	if !ok || oc.Success || !oc.Blocked || !strings.Contains(oc.HoldReason, "snapshot target refused") {
+		t.Fatalf("option-like dataset must hold the apply; outcome=%+v present=%v", oc, ok)
 	}
 	if n := atomic.LoadInt32(&stubDoc.pulls); n != 0 {
 		t.Fatalf("refused apply must not pull; pulls=%d", n)
 	}
 	events, _ := st.ReadAudit(10)
-	if len(events) == 0 || events[0].Action != store.ActionAppliedFailed {
-		t.Fatalf("expected an %q audit event, got %+v", store.ActionAppliedFailed, events)
+	if len(events) == 0 || events[0].Action != store.ActionApplyBlocked {
+		t.Fatalf("expected an %q audit event, got %+v", store.ActionApplyBlocked, events)
 	}
 }
 

@@ -34,9 +34,12 @@ var notImplemented = []notImplementedKey{
 	// Docker TLS: the client only speaks unix sockets and plain tcp today.
 	{"docker.tls", "TLS to the Docker API"},
 
-	// Per-container overrides (risk override, pre/post-update and rollback
-	// hooks, health timeout, snapshot dataset, classification policy).
-	{"overrides.containers", "per-container overrides"},
+	// Per-container overrides: risk_override and the three hooks are consumed
+	// (scanner and cmd/bulwark/apply.go); these are not yet.
+	{"overrides.containers.*.schedule", "per-container schedule"},
+	{"overrides.containers.*.health_timeout", "per-container health timeout (use the bulwark.health.timeout label)"},
+	{"overrides.containers.*.snapshot_dataset", "per-container snapshot dataset (use the bulwark.snapshot.dataset label or the dashboard)"},
+	{"overrides.containers.*.classification_policy", "per-container classification policy"},
 	// Stack overrides: only risk_override is consumed (scanner.stackRiskOverride).
 	{"overrides.stacks.*.schedule", "per-stack schedule"},
 	{"overrides.stacks.*.pre_update_hook", "per-stack pre-update hook"},

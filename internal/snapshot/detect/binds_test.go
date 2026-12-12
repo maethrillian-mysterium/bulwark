@@ -45,7 +45,7 @@ func TestParseHostConfigBinds_EmptyRawIsNil(t *testing.T) {
 	}
 }
 
-func TestInferTargetFromBinds_ZFS(t *testing.T) {
+func TestResolveAlone_ZFS(t *testing.T) {
 	probe := fstest.MapFS{
 		"proc/mounts": &fstest.MapFile{Data: []byte(
 			"tank/services/sonarr /mnt/data/sonarr zfs rw 0 0\n" +
@@ -57,7 +57,7 @@ func TestInferTargetFromBinds_ZFS(t *testing.T) {
 		{Source: "/etc/timezone", Destination: "/etc/timezone"},
 		{Source: "/mnt/data/sonarr/config", Destination: "/config"},
 	}
-	target, ok := InferTargetFromBinds(binds, tbl)
+	target, ok := resolveAlone(binds, tbl)
 	if !ok {
 		t.Fatal("expected an inferred target")
 	}
@@ -66,7 +66,7 @@ func TestInferTargetFromBinds_ZFS(t *testing.T) {
 	}
 }
 
-func TestInferTargetFromBinds_Btrfs(t *testing.T) {
+func TestResolveAlone_Btrfs(t *testing.T) {
 	probe := fstest.MapFS{
 		"proc/mounts": &fstest.MapFile{Data: []byte(
 			"/dev/sdb /mnt/btrfs btrfs rw 0 0\n",
@@ -75,7 +75,7 @@ func TestInferTargetFromBinds_Btrfs(t *testing.T) {
 	tbl, _ := loadMountTableFromFS(probe)
 	// /mnt/btrfs/sonarr is its own subvolume (own st_dev, root inode 256).
 	tbl.stat = fakeStat{"/mnt/btrfs": {40, 256}, "/mnt/btrfs/sonarr": {41, 256}}.stat
-	target, ok := InferTargetFromBinds([]BindMount{
+	target, ok := resolveAlone([]BindMount{
 		{Source: "/mnt/btrfs/sonarr", Destination: "/config"},
 	}, tbl)
 	if !ok {
@@ -86,22 +86,29 @@ func TestInferTargetFromBinds_Btrfs(t *testing.T) {
 	}
 }
 
-func TestInferTargetFromBinds_NoMatchReturnsFalse(t *testing.T) {
+func TestResolveAlone_NoMatchReturnsFalse(t *testing.T) {
 	probe := fstest.MapFS{
 		"proc/mounts": &fstest.MapFile{Data: []byte(
 			"tank/data /mnt/data zfs rw 0 0\n",
 		)},
 	}
 	tbl, _ := loadMountTableFromFS(probe)
-	if _, ok := InferTargetFromBinds([]BindMount{
+	if _, ok := resolveAlone([]BindMount{
 		{Source: "/etc/timezone", Destination: "/etc/timezone"},
 	}, tbl); ok {
 		t.Error("expected no match for non-zfs binds")
 	}
 }
 
-func TestInferTargetFromBinds_NilTableSafe(t *testing.T) {
-	if _, ok := InferTargetFromBinds([]BindMount{{Source: "/x"}}, nil); ok {
+func TestResolveAlone_NilTableSafe(t *testing.T) {
+	if _, ok := resolveAlone([]BindMount{{Source: "/x"}}, nil); ok {
 		t.Error("nil table should yield no match (and not panic)")
 	}
+}
+
+// resolveAlone resolves the target ignoring other containers and the
+// backend filter: the table and bind rules alone.
+func resolveAlone(binds []BindMount, tbl *MountTable) (string, bool) {
+	t, err := ResolveTarget(binds, nil, tbl, "")
+	return t, err == nil
 }

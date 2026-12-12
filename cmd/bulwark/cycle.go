@@ -137,10 +137,11 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		case applyResults == nil:
 			// gated — nothing to apply this cycle
 		case cfg.DryRun:
-			// Dry-run: log what would be applied; produce synthetic
-			// success outcomes so the notification path renders the
-			// "Auto-updated" framing operators expect to inspect.
-			res.Applies = applyEligibleDryRun(applyResults, cfg.Store, logger)
+			// Dry-run: run the same holds as a real apply, then log what
+			// would be applied; synthetic success outcomes only for those,
+			// so the notification path renders "Auto-updated" for exactly
+			// the updates a real run would attempt.
+			res.Applies = applyEligibleDryRun(ctx, applyResults, cfg.Updater, cfg.Store, logger, cfg.Gate, cfg.SnapshotOverrides)
 		default:
 			res.Applies = applyEligibleUpdates(ctx, applyResults, cfg.Updater, cfg.Store, cfg.Events, logger, cfg.Gate, cfg.Metrics, cfg.SnapshotOverrides)
 		}

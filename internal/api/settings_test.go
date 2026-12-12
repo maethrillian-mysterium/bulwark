@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -301,5 +302,52 @@ func TestStateAPI_PinnedSettings(t *testing.T) {
 	}
 	if out := patch("health", `{"interval":"5s"}`); len(out.Warnings) != 0 {
 		t.Errorf("unpinned field warned: %v", out.Warnings)
+	}
+}
+
+// A patch the daemon could not run with its CLI flags (CheckEffective) is
+// refused with 400 and the reason, and nothing is persisted.
+func TestStateAPI_PatchSettings_CheckEffectiveRejects(t *testing.T) {
+	h, cs := newStateHandlerWithConfigStore(t)
+	h.CheckEffective = func(c *config.Config) error {
+		if c.Health.Threshold > 2 {
+			return errors.New("does not fit the pinned --health-timeout")
+		}
+		return nil
+	}
+	code, body := patchSection(t, h, "health", `{"threshold":3}`)
+	if code != http.StatusBadRequest || !strings.Contains(body, "pinned --health-timeout") {
+		t.Fatalf("status=%d body=%s, want 400 with the reason", code, body)
+	}
+	if cs.Settings().Health != nil {
+		t.Fatalf("rejected patch persisted: %+v", cs.Settings().Health)
+	}
+	if code, body := patchSection(t, h, "health", `{"threshold":2}`); code != http.StatusOK {
+		t.Fatalf("an accepted patch: status=%d body=%s", code, body)
+	}
+	// Only health patches are checked against the flags.
+	h.CheckEffective = func(*config.Config) error { return errors.New("health does not fit") }
+	if code, body := patchSection(t, h, "classification", `{}`); code != http.StatusOK {
+		t.Fatalf("a non-health patch must not fail the health check: status=%d body=%s", code, body)
+	}
+}
+
+// Only one JSON value, then end of input: trailing data of any kind,
+// including a stray closing brace or bracket, is refused.
+func TestDecodeStrictJSON_TrailingData(t *testing.T) {
+	type v struct {
+		A int `json:"a"`
+	}
+	for _, ok := range []string{`{"a":1}`, "{\"a\":1}\n", ` {"a":1}  `} {
+		var out v
+		if err := decodeStrictJSON([]byte(ok), &out); err != nil || out.A != 1 {
+			t.Errorf("%q: err=%v out=%+v, want accepted", ok, err, out)
+		}
+	}
+	for _, bad := range []string{`{"a":1}}`, `{"a":1}]`, `{"a":1}{}`, `{"a":1} x`, `{"a":1},`} {
+		var out v
+		if err := decodeStrictJSON([]byte(bad), &out); err == nil {
+			t.Errorf("%q: accepted, want refused", bad)
+		}
 	}
 }
