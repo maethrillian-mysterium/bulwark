@@ -7,6 +7,7 @@
 #
 # Usage:
 #   soak-ledger.sh --data-dir DIR [--container NAME] [--since TIME]
+#                  [--since-last-entry] [--verify-horizon DURATION]
 #                  [--ledger FILE] [--format md|json] [--no-docker]
 #
 #   --data-dir    bulwark data dir holding audit.jsonl and history/scan-*.json
@@ -17,10 +18,23 @@
 #   --since       start of the window, strictly RFC 3339, for example
 #                 2026-01-01T00:00:00Z or 2026-01-01T00:00:00+02:00
 #                 (default: the whole log)
+#   --since-last-entry
+#                 needs --ledger FILE: the window starts at the "generated"
+#                 time of the last entry already in FILE, so daily windows
+#                 are contiguous. md: the last "## Soak ledger entry <time>"
+#                 heading; json: the "generated" field of the last line. A
+#                 FILE with no entry needs --since (used then), else exit 1.
+#   --verify-horizon DURATION
+#                 good rollbacks older than this (relative to now) are not
+#                 checked against today's engine: "unverified (older than
+#                 verification horizon)". 36h, 2d, 90m (m, h or d); 0 = no
+#                 limit. Default 36h.
 #   --ledger      append the entry to FILE instead of printing it
 #   --format      md (default) or json (one compact JSON object per entry)
 #   --no-docker   do not use docker at all (no rollback verification, no
-#                 leftover-container check); for hand-made logs and tests
+#                 leftover-container check, no log cross-check); for
+#                 hand-made logs and tests. Without it, docker being
+#                 unreachable is an INCOMPLETE gap, never silent.
 #
 # Output: the entry goes to --ledger, else stdout. The verdict line is always
 # on stdout, exactly one of (strongest first):
@@ -35,10 +49,15 @@
 # not one JSON object per line (a torn write, pretty-printed JSON), events
 # whose time cannot be parsed (counted as inside the window), an
 # audit.cleared tombstone in the window, a missing audit.jsonl, rotated
-# audit.jsonl.* files (not read), and (docker reachable) a leftover container
-# named *-bulwark-old (engine-wide; the names are listed). With --container,
-# a count mismatch between bulwark's own log records and the audit log for
-# rolled-back or failed applies is INCOMPLETE too. A bad rollback outranks
+# audit.jsonl.* files (not read), docker unreachable without --no-docker (the
+# engine checks, the leftover check and the logs of --container were not
+# done), a docker inspect error other than "No such container", and (docker
+# reachable) a leftover container named *-bulwark-old (engine-wide; the names
+# are listed). With --container, a count mismatch between bulwark's own log
+# records and the audit log for rolled-back or failed applies is INCOMPLETE
+# too. If the container's logs begin after --since (recreated container,
+# rotated logs), only audit events from that point on are compared and the
+# entry says so (informational, not a gap). A bad rollback outranks
 # INCOMPLETE, which outranks "good" and "no rollback".
 #
 # "Good" starts as bulwark's own claim (apply.rolled_back). When docker is
@@ -46,24 +65,31 @@
 # must be running, not restarting (crash-looping), not unhealthy, and its
 # image must not carry the audited target digest, or the rollback counts as
 # bad. A health check still "starting" leaves it unverified. A rollback whose
-# container was updated again later (any later apply.success, apply.rolled_back
-# or apply.failed for it in the whole log) is "superseded" and counts as
-# good-unverified, since the engine now shows the later state. Without docker
-# the rollback stays "good" but is marked unverified, and the verdict line
-# says so. With --container, a "updater: ROLLBACK FAILED" log record with no
+# container was updated again later (a later apply.success or apply.rolled_back
+# for it, or an apply.failed that touched the container: "rollback failed" or
+# a "stop old:" / "rename old:" cause; a pull or verify failure does not count)
+# is "superseded" and counts as good-unverified, since the engine now shows the
+# later state. A rollback older than --verify-horizon is unverified for the
+# same reason. With --no-docker the rollback stays "good" but is marked
+# unverified, and the verdict line says so. With --container, a "updater: ROLLBACK FAILED" log record with no
 # matching audit event is a bad rollback.
 #
 # "Good" attests CONTAINER rollback only. Data restore from a snapshot is not
-# audited; a line says "data restore: logged" only when the container's logs
-# hold the updater's "filesystem snapshot restored" record near that time,
-# otherwise "data restore: not evidenced". The log text matched here is
-# pinned by internal/updater/errtext_ledger_test.go (ErrRollbackFailed).
+# audited; a line says "data restore: logged" only when a "filesystem snapshot
+# restored" record in the container's logs is paired with that rollback: the
+# restore record (it carries no container name) is followed, in log order, by
+# the next "apply: rolled back" record, which names the container; each
+# restore is used once. Otherwise "data restore: not evidenced". The log text
+# matched here is pinned by internal/updater/errtext_ledger_test.go
+# (ErrRollbackFailed) and the updater/apply log calls.
 #
-# Needs bash, jq and coreutils (GNU date, du). The docker CLI is optional.
+# Needs bash, jq and coreutils (GNU date, du). The docker CLI is needed for the
+# engine checks (use --no-docker to run without).
 # It prints only audit fields and counts. Audit detail text is bulwark's raw
 # error text, so this script scrubs it (URL userinfo and query strings,
 # Authorization headers, bearer tokens, token/password/secret/key values in
-# = , : and JSON forms; control characters become spaces) before printing;
+# = , : and JSON forms; control, bidi and line-separator characters become
+# spaces) before printing;
 # skim the output anyway before sharing it.
 
 set -eEuo pipefail
@@ -87,6 +113,8 @@ since=""
 ledger=""
 format="md"
 no_docker=0
+since_last=0
+horizon="36h"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -94,6 +122,8 @@ while [ $# -gt 0 ]; do
     --container) [ $# -ge 2 ] || die "--container needs a value"; container="$2"; shift 2 ;;
     --since) [ $# -ge 2 ] || die "--since needs a value"; since="$2"; shift 2 ;;
     --ledger) [ $# -ge 2 ] || die "--ledger needs a value"; ledger="$2"; shift 2 ;;
+    --since-last-entry) since_last=1; shift ;;
+    --verify-horizon) [ $# -ge 2 ] || die "--verify-horizon needs a value"; horizon="$2"; shift 2 ;;
     --format) [ $# -ge 2 ] || die "--format needs a value"; format="$2"; shift 2 ;;
     --no-docker) no_docker=1; shift ;;
     -h | --help) usage ;;
@@ -106,11 +136,49 @@ done
 case "$format" in md | json) ;; *) die "--format must be md or json" ;; esac
 command -v jq >/dev/null 2>&1 || die "jq is required"
 
+rfc3339='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+
+# --since-last-entry: the window starts where the last entry in --ledger was
+# generated, so consecutive runs leave no gap. --since is the fallback when
+# the ledger has no entry yet (entry zero).
+if [ "$since_last" = 1 ]; then
+  [ -n "$ledger" ] || die "--since-last-entry needs --ledger FILE"
+  last=""
+  if [ -f "$ledger" ]; then
+    if [ "$format" = "json" ]; then
+      last_line="$(grep -v '^[[:space:]]*$' "$ledger" | tail -n 1 || true)"
+      if [ -n "$last_line" ]; then
+        last="$(printf '%s\n' "$last_line" | jq -r '.generated // empty' 2>/dev/null)" ||
+          die "the last line of $ledger is not a json ledger entry (--format json?)"
+        [ -n "$last" ] || die "the last line of $ledger has no generated time (--format json?)"
+      fi
+    else
+      last="$(grep -E '^## Soak ledger entry [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "$ledger" | tail -n 1 | sed 's/^## Soak ledger entry //' || true)"
+    fi
+  fi
+  if [ -n "$last" ]; then
+    [[ "$last" =~ $rfc3339 ]] || die "cannot read the last entry time from $ledger: $last"
+    since="$last"
+  elif [ -z "$since" ]; then
+    die "--since-last-entry: $ledger has no entry yet; pass --since (for example SOAK_START) for the first run"
+  fi
+fi
+
 since_epoch=0
 if [ -n "$since" ]; then
-  rfc3339='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
   [[ "$since" =~ $rfc3339 ]] || die "--since must be RFC 3339, for example 2026-01-01T00:00:00Z: $since"
   since_epoch="$(date -u -d "$since" +%s 2>/dev/null)" || die "--since is not a valid time: $since"
+fi
+
+# --verify-horizon: seconds, 0 = no limit.
+horizon_secs=0
+if [ "$horizon" != "0" ]; then
+  [[ "$horizon" =~ ^([0-9]+)([mhd])$ ]] || die "--verify-horizon must be 0 or a number with m, h or d (36h, 2d, 90m): $horizon"
+  case "${BASH_REMATCH[2]}" in
+    m) horizon_secs=$((BASH_REMATCH[1] * 60)) ;;
+    h) horizon_secs=$((BASH_REMATCH[1] * 3600)) ;;
+    d) horizon_secs=$((BASH_REMATCH[1] * 86400)) ;;
+  esac
 fi
 
 now_epoch="$(date -u +%s)"
@@ -126,6 +194,93 @@ if [ "$no_docker" = 0 ] && command -v docker >/dev/null 2>&1 && timeout 10 docke
 fi
 
 incomplete=() # reasons the evidence cannot be trusted as complete
+notes=()      # informational, not gaps
+
+# oneline TEXT: control characters and non-ASCII to spaces, at most 200 chars.
+oneline() {
+  printf '%s' "$1" | tr -c '[:print:]' ' ' | tr -s ' ' | cut -c1-200
+}
+
+# Docker unreachable without --no-docker is never silent: the engine checks,
+# the leftover check and the container logs were not done.
+engine_checks="done"
+if [ "$no_docker" = 1 ]; then
+  engine_checks="skipped (--no-docker)"
+  notes+=("engine checks skipped (--no-docker): rollbacks are not verified against the engine, no leftover -bulwark-old check, no log cross-check, no uptime or alert counts")
+elif [ "$have_docker" = 0 ]; then
+  engine_checks="not done (docker unreachable)"
+  skipped="rollback verification against the engine, the leftover -bulwark-old container check"
+  [ -z "$container" ] || skipped="$skipped, the logs of container $(oneline "$container") (log cross-check, alerts)"
+  incomplete+=("docker unreachable (docker CLI missing or docker info failed), so not checked: $skipped; pass --no-docker only if that is intended")
+fi
+
+# --- the container and its logs (with --container) ---------------------------
+verify_cutoff="null"
+[ "$horizon_secs" -eq 0 ] || verify_cutoff=$((now_epoch - horizon_secs))
+
+# inspect_err FILE: true when FILE is docker's "no such container" error.
+no_such() { grep -qiE 'no such (container|object)' "$1" 2>/dev/null; }
+
+uptime_text="n/a"
+restarts="n/a"
+created=""
+started_at=""
+if [ -n "$container" ] && [ "$have_docker" = 1 ]; then
+  if info="$(timeout 10 docker container inspect -f '{{.Name}} {{.State.StartedAt}} {{.RestartCount}} {{.State.Running}} {{.Created}}' "$container" 2>"$work/inspect.err")"; then
+    read -r cname started_at restarts running created <<<"$info"
+    if [ "$cname" != "/$container" ]; then
+      restarts="n/a"
+      started_at=""
+      created=""
+      incomplete+=("docker resolved $(oneline "$container") to a container named $(oneline "$cname"), not the one asked for")
+    elif [ "$running" = "true" ]; then
+      s_epoch="$(date -u -d "$started_at" +%s 2>/dev/null || echo "")"
+      if [ -n "$s_epoch" ]; then
+        secs=$((now_epoch - s_epoch))
+        uptime_text="$((secs / 86400))d $((secs % 86400 / 3600))h $((secs % 3600 / 60))m (since $started_at)"
+      fi
+    else
+      uptime_text="not running"
+    fi
+  elif no_such "$work/inspect.err"; then
+    incomplete+=("container $(oneline "$container") not found")
+  else
+    incomplete+=("could not inspect container $(oneline "$container"): $(oneline "$(head -n 1 "$work/inspect.err")")")
+  fi
+fi
+
+# bulwark's own log records are a second witness for what the audit log says.
+# Read the whole retained log with timestamps: its first line says where the
+# logs begin (a recreated container or rotation leaves them starting after
+# --since), and the lines inside the window are kept for the counts.
+logs_read=0
+log_from=0
+: >"$work/container.log"
+if [ -n "$container" ] && [ "$have_docker" = 1 ]; then
+  if timeout 60 docker logs --timestamps "$container" >"$work/container.raw" 2>&1; then
+    logs_read=1
+    since19=""
+    [ -z "$since" ] || since19="$(date -u -d "@$since_epoch" +%Y-%m-%dT%H:%M:%S)"
+    awk -v s="$since19" '
+      BEGIN { keep = (s == "") }
+      /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:.]+Z / { keep = (s == "" || substr($1, 1, 19) >= s); sub(/^[^ ]+ /, "") }
+      keep { print }
+    ' "$work/container.raw" >"$work/container.log"
+    first_ts="$(sed -n -E '1s/^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z) .*/\1/p' "$work/container.raw")"
+    if [ -n "$first_ts" ] && first_epoch="$(date -u -d "$first_ts" +%s 2>/dev/null)" && [ "$first_epoch" -gt "$since_epoch" ]; then
+      log_from="$first_epoch"
+      about=""
+      [ -z "$created" ] || about=" (container created $created, started $started_at)"
+      if [ -n "$since" ]; then
+        notes+=("logs begin at $first_ts, after --since $since$about; cross-check covers $first_ts onward")
+      else
+        notes+=("logs begin at $first_ts$about; cross-check covers $first_ts onward")
+      fi
+    fi
+  else
+    incomplete+=("could not read the logs of container $(oneline "$container")")
+  fi
+fi
 
 # --- audit log ---------------------------------------------------------------
 audit="$data_dir/audit.jsonl"
@@ -148,7 +303,7 @@ else
   incomplete+=("audit.jsonl is missing from the data dir")
 fi
 
-jq -s --argjson since "$since_epoch" '
+jq -s --argjson since "$since_epoch" --argjson logfrom "$log_from" --argjson cutoff "$verify_cutoff" '
   # Epoch seconds from an RFC 3339 time: UTC (Z) or a numeric offset, with or
   # without fractional seconds (Go writes RFC3339Nano). null when it will not
   # parse.
@@ -174,7 +329,8 @@ jq -s --argjson since "$since_epoch" '
     | gsub("(?<b>bearer)\\s+[A-Za-z0-9._~+/=-]+"; "\(.b) REDACTED"; "i")
     | gsub("(?<k>[\"'"'"']?[A-Za-z0-9_.-]*(token|password|passwd|secret|key)[\"'"'"']?\\s*[:=]\\s*[\"'"'"']?)[^\\s,;&\"'"'"'}\\]]+"; "\(.k)REDACTED"; "i");
   # Control characters (newlines, escapes, NUL, DEL) become spaces.
-  def flat: gsub("[\\x00-\\x1f\\x7f]"; " ");
+  # Also C1 controls, bidi overrides and isolates, and line/paragraph separators.
+  def flat: gsub("[\\x00-\\x1f\\x7f\u0080-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]"; " ");
   def dry: ((.detail // "") | tostring | startswith("dry-run"));
   def detail: ((.detail // "") | tostring);
   def brief: {
@@ -189,26 +345,38 @@ jq -s --argjson since "$since_epoch" '
   | ($all | map(select(._unparseable != true))) as $objs
   | ($objs | to_entries) as $E
   # The first later apply outcome (whole log, not just the window) for the
-  # same container: it supersedes an earlier rollback.
+  # same container that left it in a new state: it supersedes an earlier
+  # rollback. A failure that touched the container ("rollback failed", or the
+  # "stop old:" or "rename old:" cause of stop_failed_restored)
+  # counts; a pull or verify failure does not.
   | def later($i; $c):
       [$E[] | select(.key > $i and .value.container == $c
           and ((.value.action == "apply.success" and (.value | dry | not))
                or (.value.action == "apply.rolled_back" and (.value | dry | not))
-               or .value.action == "apply.failed"))]
+               or (.value.action == "apply.failed"
+                   and (.value | detail | (contains("rollback failed") or test("(^|; )(stop|rename) old:"))))))]
       | .[0] | if . == null then null else (.value.time // "?" | tostring | flat | scrub) end;
   # An event whose time will not parse is inside the window.
   ($objs | map(select(ts == null)) | length) as $badtime
   | ($E | map(select((.value | ts) == null or (.value | ts) >= $since))) as $win
   | ($win | map(.value)) as $ev
+  # Events the container logs can be compared with: from where the logs begin.
+  | ($ev | map(select(ts == null or ts >= $logfrom))) as $lev
   | {
       dropped_lines: $dropped,
       bad_time: $badtime,
       cleared: ($ev | map(select(.action == "audit.cleared")) | map(brief)),
       applied: ($ev | map(select(.action == "apply.success" and (dry | not))) | map(brief)),
       good: ($win | map(select(.value.action == "apply.rolled_back" and (.value | dry | not)))
-              | map((.value | brief) + {superseded: later(.key; .value.container)})),
+              | map((.value | brief) + {superseded: later(.key; .value.container),
+                                         old: ((.value | ts) != null and $cutoff != null and (.value | ts) < $cutoff)})),
       bad: ($ev | map(select(.action == "apply.failed" and (detail | contains("rollback failed")))) | map(brief)),
       other: ($ev | map(select(.action == "apply.failed" and (detail | contains("rollback failed") | not))) | map(brief)),
+      cmp: {
+        rb: ($lev | map(select(.action == "apply.rolled_back" and (dry | not))) | length),
+        rbf: ($lev | map(select(.action == "apply.failed" and (detail | contains("rollback failed")))) | length),
+        fail: ($lev | map(select(.action == "apply.failed")) | length)
+      },
       canary_rolled_back: ($ev | map(select(.action == "canary.rolled_back")) | length),
       blocked: ($ev | map(select(.action == "apply.blocked")) | length)
     }
@@ -221,23 +389,9 @@ cleared_n="$(jq -r '.cleared | length' "$work/audit-summary.json")"
 [ "$bad_time" -eq 0 ] || incomplete+=("$bad_time audit event(s) with an unparseable time (counted as inside the window)")
 [ "$cleared_n" -eq 0 ] || incomplete+=("audit log cleared in the window (audit.cleared)")
 
-# --- docker logs (with --container) -------------------------------------------
-# bulwark's own log records are a second witness for what the audit log says:
-# a rollback that failed outright must be in the audit log, and the number of
-# rolled-back and failed applies must agree.
-logs_read=0
-if [ -n "$container" ] && [ "$have_docker" = 1 ]; then
-  log_args=()
-  [ -n "$since" ] && log_args+=(--since "$since")
-  if timeout 60 docker logs "${log_args[@]}" "$container" >"$work/container.log" 2>&1; then
-    logs_read=1
-  else
-    : >"$work/container.log"
-    incomplete+=("could not read the logs of container $container")
-  fi
-else
-  : >"$work/container.log"
-fi
+# --- cross-check against the container logs ------------------------------------
+# A rollback that failed outright must be in the audit log, and the number of
+# rolled-back and failed applies must agree (from where the logs begin).
 
 # log_count MSG: number of log records whose message is MSG (text or json).
 log_count() {
@@ -247,19 +401,38 @@ log_count() {
   echo $((a + b))
 }
 
-# restored_epochs: epoch seconds of each "filesystem snapshot restored" record.
-restored_epochs() {
-  local m="updater: filesystem snapshot restored" t
-  { grep -F "\"msg\":\"$m\"" "$work/container.log" || true; grep -F "msg=\"$m\"" "$work/container.log" || true; } |
-    sed -nE -e 's/^\{"time":"([^"]*)".*/\1/p;t' -e 's/^time=([^ ]+) .*/\1/p' |
-    while read -r t; do date -u -d "$t" +%s 2>/dev/null || true; done
+# restore_pairs: for each "updater: filesystem snapshot restored" record, the
+# NEXT "apply: rolled back" record in log order, as "time<TAB>container". The
+# restore record carries no container name, so it is the rolled-back record
+# that names it. A restore is paired once: it is consumed by that record.
+restore_pairs() {
+  awk '
+    function rx(m, kind) {
+      if (kind == "text") return "^time=[^ ]+ level=[A-Za-z]+ msg=\"" m "\""
+      return "^[{]\"time\":\"[^\"]*\",\"level\":\"[^\"]*\",\"msg\":\"" m "\""
+    }
+    function is(m) { return ($0 ~ rx(m, "text") || $0 ~ rx(m, "json")) }
+    function field(    t, c) {
+      t = ""; c = ""
+      if (match($0, /^time=[^ ]+/)) t = substr($0, 6, RLENGTH - 5)
+      else if (match($0, /^[{]"time":"[^"]*"/)) t = substr($0, 10, RLENGTH - 10)
+      if (match($0, /msg="apply: rolled back" container=("[^"]*"|[^ ]+)/)) {
+        c = substr($0, RSTART, RLENGTH); sub(/^.*container=/, "", c); gsub(/"/, "", c)
+      } else if (match($0, /"msg":"apply: rolled back","container":"[^"]*"/)) {
+        c = substr($0, RSTART, RLENGTH); sub(/^.*"container":"/, "", c); sub(/"$/, "", c)
+      }
+      return t "\t" c
+    }
+    is("updater: filesystem snapshot restored") { pending = 1; next }
+    is("apply: rolled back") { if (pending) { print field(); pending = 0 } }
+  ' "$work/container.log"
 }
 
 extra_bad_json="[]"
 if [ "$logs_read" = 1 ]; then
-  a_rb="$(jq '.good | length' "$work/audit-summary.json")"
-  a_rbf="$(jq '.bad | length' "$work/audit-summary.json")"
-  a_fail="$(jq '(.bad | length) + (.other | length)' "$work/audit-summary.json")"
+  a_rb="$(jq '.cmp.rb' "$work/audit-summary.json")"
+  a_rbf="$(jq '.cmp.rbf' "$work/audit-summary.json")"
+  a_fail="$(jq '.cmp.fail' "$work/audit-summary.json")"
   l_rb="$(log_count "apply: rolled back")"
   l_fail="$(log_count "apply: failed")"
   l_rbf="$(log_count "updater: ROLLBACK FAILED")"
@@ -270,13 +443,20 @@ if [ "$logs_read" = 1 ]; then
   [ "$l_rb" -eq "$a_rb" ] || incomplete+=("container logs have $l_rb \"apply: rolled back\" record(s), the audit log has $a_rb in the window")
   [ "$l_fail" -eq "$a_fail" ] || incomplete+=("container logs have $l_fail \"apply: failed\" record(s), the audit log has $a_fail in the window")
 fi
-restored_json="$(restored_epochs | jq -Rn '[inputs | tonumber]')"
+: >"$work/restores.tsv"
+restore_pairs >"$work/restore-pairs.tsv"
+while IFS=$'\t' read -r rt rc; do
+  re="$(date -u -d "$rt" +%s 2>/dev/null)" || continue
+  printf '%s\t%s\n' "$re" "$rc" >>"$work/restores.tsv"
+done <"$work/restore-pairs.tsv"
+restored_json="$(jq -Rn '[inputs | split("\t") | select(length == 2) | {epoch: (.[0] | tonumber), container: .[1]}]' "$work/restores.tsv")"
 
 # --- verify good rollbacks against the engine --------------------------------
-# verify_rollback NAME DIGEST SUPERSEDED: prints "state<TAB>reason", state
-# being verified, unverified or failed.
+# verify_rollback NAME DIGEST SUPERSEDED OLD: prints "state<TAB>reason", state
+# being verified, unverified or failed. An engine error that is not "no such
+# container" is an INCOMPLETE gap (the rollback is then unverified).
 verify_rollback() {
-  local name="$1" digest="$2" sup="$3" info running restarting health img digests
+  local name="$1" digest="$2" sup="$3" old="$4" info cname running restarting health img digests
   if [ -n "$sup" ]; then
     printf 'unverified\tsuperseded by later update at %s\n' "$sup"
     return 0
@@ -285,11 +465,30 @@ verify_rollback() {
     printf 'unverified\tdocker not used or not reachable\n'
     return 0
   fi
-  if ! info="$(timeout 10 docker inspect -f '{{.State.Running}} {{.State.Restarting}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.Image}}' "$name" 2>/dev/null)"; then
+  if [ "$old" = "true" ]; then
+    printf 'unverified\tolder than verification horizon\n'
+    return 0
+  fi
+  if [ -z "$name" ]; then
+    printf 'unverified\taudit event has no container\n'
+    return 0
+  fi
+  if ! info="$(timeout 10 docker container inspect -f '{{.Name}} {{.State.Running}} {{.State.Restarting}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.Image}}' "$name" 2>"$work/inspect.err")"; then
+    if no_such "$work/inspect.err"; then
+      printf 'unverified\tcontainer %s not found\n' "$name"
+    else
+      incomplete+=("could not inspect container $(oneline "$name"): $(oneline "$(head -n 1 "$work/inspect.err")")")
+      printf 'unverified\tcontainer %s could not be inspected\n' "$name"
+    fi
+    return 0
+  fi
+  read -r cname running restarting health img <<<"$info"
+  if [ "$cname" != "/$name" ]; then
+    # docker resolved the name to a different container (for example an id
+    # prefix): nothing here describes the container the audit means.
     printf 'unverified\tcontainer %s not found\n' "$name"
     return 0
   fi
-  read -r running restarting health img <<<"$info"
   if [ "$restarting" = "true" ]; then
     printf 'failed\tcontainer %s is restarting (crash-looping)\n' "$name"
     return 0
@@ -310,7 +509,10 @@ verify_rollback() {
     printf 'unverified\taudit event has no digest\n'
     return 0
   fi
-  if ! digests="$(timeout 10 docker image inspect -f '{{range .RepoDigests}}{{.}} {{end}}' "$img" 2>/dev/null)"; then
+  if ! digests="$(timeout 10 docker image inspect -f '{{range .RepoDigests}}{{.}} {{end}}' "$img" 2>"$work/inspect.err")"; then
+    if ! no_such "$work/inspect.err"; then
+      incomplete+=("could not inspect the image of container $(oneline "$name"): $(oneline "$(head -n 1 "$work/inspect.err")")")
+    fi
     printf 'unverified\tcould not inspect the image of %s\n' "$name"
     return 0
   fi
@@ -321,32 +523,40 @@ verify_rollback() {
 }
 
 : >"$work/verify.tsv"
+jq -r '.good[] | [(if .container == "" then "-" else .container end), (if .digest == "" then "-" else .digest end), (.superseded // "-"), (.old | tostring)] | @tsv' "$work/audit-summary.json" >"$work/good.tsv"
 # "-" stands for an empty field: tab is IFS whitespace, so read would collapse
 # adjacent empty fields.
-while IFS=$'\t' read -r name digest sup; do
+while IFS=$'\t' read -r name digest sup old; do
   [ "$name" != "-" ] || name=""
   [ "$digest" != "-" ] || digest=""
   [ "$sup" != "-" ] || sup=""
-  verify_rollback "$name" "$digest" "$sup" >>"$work/verify.tsv"
-done < <(jq -r '.good[] | [(if .container == "" then "-" else .container end), (if .digest == "" then "-" else .digest end), (.superseded // "-")] | @tsv' "$work/audit-summary.json")
+  verify_rollback "$name" "$digest" "$sup" "$old" >>"$work/verify.tsv"
+done <"$work/good.tsv"
 jq -Rn '[inputs | split("\t") | {state: .[0], reason: .[1]}]' "$work/verify.tsv" >"$work/verify.json"
 
+# Data restore: each paired restore (see restore_pairs) is consumed by the
+# first rollback of that container within 5 minutes of it, in audit order.
 jq --slurpfile v "$work/verify.json" --argjson restored "$restored_json" --argjson extra "$extra_bad_json" '
   .good |= (to_entries | map(.value + {state: $v[0][.key].state, reason: $v[0][.key].reason}))
+  | .good |= (reduce .[] as $g ({pool: $restored, out: []};
+      ($g.epoch) as $e
+      | (.pool | map(. as $r | $e != null and $r.container == $g.container and (($r.epoch - $e) | fabs) <= 300) | index(true)) as $i
+      | if $i == null then .out += [$g + {data_restore: "not evidenced"}]
+        else .pool |= (.[:$i] + .[$i + 1:]) | .out += [$g + {data_restore: "logged"}] end)
+    | .out)
   | .bad += (.good | map(select(.state == "failed")
       | {time, container, digest, detail: ("rollback not verified: " + .reason + " (audit: " + .detail + ")")}))
   | .bad += $extra
   | .good |= (map(select(.state != "failed"))
       | map(.verification = (if .state == "verified" then "verified" else "unverified (" + .reason + ")" end)
-            | .epoch as $e
-            | .data_restore = (if $e != null and any($restored[]; . >= $e - 300 and . <= $e + 60) then "logged" else "not evidenced" end)
-            | del(.state, .reason, .superseded)))
+            | del(.state, .reason, .superseded, .old)))
   | .good |= map(del(.epoch)) | .bad |= map(del(.epoch)) | .other |= map(del(.epoch)) | .applied |= map(del(.epoch))
 ' "$work/audit-summary.json" >"$work/audit-final.json"
 mv "$work/audit-final.json" "$work/audit-summary.json"
 
 # --- leftover rollback containers --------------------------------------------
 # Engine-wide on purpose: any *-bulwark-old container, not only bulwark's own.
+# A cron run that overlaps an in-flight update can see one transiently.
 if [ "$have_docker" = 1 ]; then
   if names="$(timeout 20 docker ps -a --format '{{.Names}}' 2>/dev/null)"; then
     leftover="$(printf '%s\n' "$names" | grep -E -- '-bulwark-old$' | paste -sd, - || true)"
@@ -370,27 +580,7 @@ for f in "$data_dir"/history/scan-*.json "$data_dir"/scan-*.json; do
   fi
 done
 
-# --- docker: uptime, restarts, alerts, disk ----------------------------------
-uptime_text="n/a"
-restarts="n/a"
-if [ -n "$container" ] && [ "$have_docker" = 1 ]; then
-  if info="$(timeout 10 docker inspect -f '{{.State.StartedAt}} {{.RestartCount}} {{.State.Running}}' "$container" 2>/dev/null)"; then
-    started="${info%% *}"
-    rest="${info#* }"
-    restarts="${rest%% *}"
-    running="${rest##* }"
-    if [ "$running" = "true" ]; then
-      s_epoch="$(date -u -d "$started" +%s 2>/dev/null || echo "")"
-      if [ -n "$s_epoch" ]; then
-        secs=$((now_epoch - s_epoch))
-        uptime_text="$((secs / 86400))d $((secs % 86400 / 3600))h $((secs % 3600 / 60))m (since $started)"
-      fi
-    else
-      uptime_text="not running"
-    fi
-  fi
-fi
-
+# --- alerts, disk ------------------------------------------------------------
 # channel_counts MARKER: count the log records whose message is MARKER, per
 # the record's own channel attribute (the first attribute after msg), as
 # "name<TAB>count" lines. Handles the text (msg="..." channel=ntfy) and json
@@ -444,6 +634,10 @@ else
   verdict="VERDICT: no rollback exercised yet"
 fi
 
+notes_json="[]"
+if [ "${#notes[@]}" -gt 0 ]; then
+  notes_json="$(printf '%s\n' "${notes[@]}" | jq -R . | jq -s .)"
+fi
 incomplete_json="[]"
 if [ "${#incomplete[@]}" -gt 0 ]; then
   incomplete_json="$(printf '%s\n' "${incomplete[@]}" | jq -R . | jq -s .)"
@@ -463,11 +657,16 @@ jq -n \
   --argjson incomplete "$incomplete_json" \
   --arg data_dir_size "$du_text" \
   --argjson docker_df "$df_json" \
-  --arg verdict "$verdict" '
+  --arg verdict "$verdict" \
+  --arg engine_checks "$engine_checks" \
+  --arg horizon "$horizon" \
+  --argjson notes "$notes_json" '
   {
     generated: $generated,
     window_since: (if $since == "" then "beginning of log" else $since end),
     container: (if $container == "" then "n/a" else $container end),
+    engine_checks: $engine_checks,
+    verify_horizon: (if $horizon == "0" then "none" else $horizon end),
     uptime: $uptime,
     restarts: $restarts,
     cycles: {count: $cycles, source: $cycles_source},
@@ -478,6 +677,7 @@ jq -n \
     attests: "container rollback only (good); data restore only as stated per rollback line",
     blocked_updates: $audit.blocked,
     alerts: $alerts,
+    notes: $notes,
     evidence_gaps: $incomplete,
     disk: {data_dir_size: $data_dir_size, docker_system_df: $docker_df},
     verdict: $verdict
@@ -496,6 +696,7 @@ render_md() {
     "- Attests: \(.attests)",
     "- Window since: \(.window_since)",
     "- Container: \(.container)",
+    "- Engine checks: \(.engine_checks); rollback verification horizon: \(.verify_horizon)",
     "- Uptime: \(.uptime); restart count: \(.restarts)",
     "- Cycles: \(.cycles.count) (source: \(.cycles.source))",
     "- Updates applied: \(.updates_applied.count)",
@@ -509,6 +710,8 @@ render_md() {
     "- Canary rollbacks (informational, not counted above): \(.canary_rollbacks)",
     "- Updates held by the trust gate: \(.blocked_updates)",
     "- Alerts: \(alerts_md)",
+    "- Notes: \(.notes | length)",
+    (if (.notes | length) == 0 then "  - none" else (.notes | map("  - " + .) | join("\n")) end),
     "- Evidence gaps: \(.evidence_gaps | length)",
     (if (.evidence_gaps | length) == 0 then "  - none" else (.evidence_gaps | map("  - " + .) | join("\n")) end),
     "- Disk: data dir \(.disk.data_dir_size)",

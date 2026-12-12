@@ -31,7 +31,8 @@ every item holds; that moment starts the clock.
 
 1. **Engine and compose versions.**
    - `docker version --format '{{.Server.Version}} {{.Server.APIVersion}}'`
-     shows the engine you expect (the soak host runs 29.x, API 1.52).
+     shows the engine you expect (the soak host runs 29.x; Docker 29.x reports
+     API 1.52 or newer, and bulwark negotiates down to its own cap, 1.52).
    - `docker compose version` works.
    - The release candidate you deploy includes the Engine 29 create fix
      (U10a). On a 29.x engine without it, every update fails and rolls back.
@@ -51,8 +52,10 @@ every item holds; that moment starts the clock.
    (see `docs/release/`).
 4. **ZFS snapshots.** The service needs a working snapshot backend because
    `--apply` refuses to start without one.
-   - Pass `/dev/zfs` into the container (see Step 12 of
-     [DEPLOY.md](DEPLOY.md)). Do **not** bind-mount the host's `zfs` and
+   - Pass `/dev/zfs` into the container as a **device** in the compose file:
+     `devices: ["/dev/zfs:/dev/zfs"]` (not a volume mount). Step 12 of
+     [DEPLOY.md](DEPLOY.md) is out of date on this and needs a fix (follow-up
+     for U19); follow this line, not that step. Do **not** bind-mount the host's `zfs` and
      `zpool` binaries: they are linked against the host's glibc and the image
      is Alpine, so they will not run there. The image ships its own `zfs`
      userland. Check that it is compatible with the host's kernel module:
@@ -270,7 +273,7 @@ Then:
    `registry.example.com/drill/app:1` named `drill-app`, with `/data` bind
    mounted from the dataset and the labels `bulwark.enable=true` and
    `bulwark.snapshot.dataset=tank/drill`. Record both with
-   `bulwark labels trust --data-dir /data drill-app bulwark.enable=true bulwark.snapshot.dataset=tank/drill`.
+   `docker exec bulwark bulwark labels trust --data-dir /data drill-app bulwark.enable=true bulwark.snapshot.dataset=tank/drill`.
 3. Wait until healthy. Check the starting state:
    `cat /mnt/tank/drill/marker` prints `original`.
 4. Build v2, push it as `1.0.1`, then move the floating tag: `docker tag
@@ -285,10 +288,15 @@ Then:
 
 Let the next cycle run, or trigger a scan through the running daemon (see
 Step 16 of [DEPLOY.md](DEPLOY.md)):
-`curl -X POST -H "Authorization: Bearer ${BULWARK_API_TOKEN}" https://<bulwark host>/api/v1/scans`
-(202 Accepted; this needs the API enabled with a bearer token as in
-DEPLOY.md, otherwise wait for the next cycle). Do not run a second `bulwark scan --apply` in the container
-while the daemon runs: there is no cross-process apply lock yet, so two
+`curl -X POST -H @/path/to/bulwark-auth-header http://127.0.0.1:8080/api/v1/scans`
+(202 Accepted). Keep the token out of the command line, where `ps` shows it:
+put the single line `Authorization: Bearer <token>` in a file with mode 0600
+and pass it with `-H @file` (curl 7.55 or newer), or put `header = "Authorization: Bearer <token>"`
+in a 0600 config file and pass it with `-K`. The scheme and port match your
+compose file: plain `http` on `${BULWARK_BIND_ADDR}:8080` (loopback) as in `docker-compose.example.yaml`,
+`https` only if a TLS proxy fronts it. This needs the API enabled with a
+bearer token as in DEPLOY.md; otherwise wait for the next cycle. Do not run a
+second `bulwark scan --apply` in the container while the daemon runs: there is no cross-process apply lock yet, so two
 applies could act on the same container.
 A good rollback means all of these:
 
@@ -322,19 +330,26 @@ Clean up afterwards: remove `drill-app`, its dataset and its trust records
 ## The ledger
 
 `scripts/soak-ledger.sh` needs bash, jq and coreutils on the host (check
-`jq --version`); the docker CLI is optional but gives you uptime, restarts,
-alert counts and disk summary.
+`jq --version`); the docker CLI is needed for the engine checks, uptime,
+restarts, alert counts and the disk summary (without it, pass `--no-docker`
+and the entry says the engine checks were skipped).
 
 ```sh
 scripts/soak-ledger.sh --data-dir /mnt/tank/apps/bulwark/data \
   --container bulwark --since 2026-01-01T00:00:00Z \
-  --ledger /mnt/tank/apps/bulwark/soak-ledger.md
+  --ledger /mnt/tank/apps/bulwark/soak-ledger.md --since-last-entry
 ```
 
 Flags: `--data-dir` (required), `--container`, `--since` (strictly RFC 3339,
 for example `2026-01-01T00:00:00Z`; anything else is a usage error),
-`--ledger FILE` (append there instead of printing), `--format md|json`,
-`--no-docker`.
+`--since-last-entry` (needs `--ledger FILE`: the window starts at the
+`generated` time of the last entry in that file, so daily windows are
+contiguous with no gap and no overlap; for `md` that is the last
+`## Soak ledger entry <time>` heading, for `json` the `generated` field of the
+last line; a file with no entry yet needs `--since`, which is then used,
+otherwise exit 1), `--verify-horizon DURATION` (see below), `--ledger FILE`
+(append there instead of printing), `--format md|json`, `--no-docker` (do not
+use docker at all; the entry says "engine checks skipped (--no-docker)").
 
 Each run appends one entry: uptime and restart count, cycles, updates applied,
 rollbacks with time, container and detail (good and bad listed separately),
@@ -362,9 +377,14 @@ purpose, so earlier evidence is gone); a missing `audit.jsonl`; rotated
 `audit.jsonl.*` files next to it (they are not read, so evidence may be in
 them); with `--container`, a mismatch between bulwark's own log records
 ("apply: rolled back", "apply: failed") and the audit log counts in the
-window, or logs that cannot be read; or, with docker reachable, a leftover
-`*-bulwark-old` container anywhere on the engine (an update or rollback did
-not finish; the names are listed). Look at the "Evidence gaps" lines in the entry, fix the
+window, or logs that cannot be read; **docker unreachable without
+`--no-docker`** (the engine checks, the leftover check and the logs of
+`--container` were not done; the gap names what was skipped, and only
+`--no-docker` silences it); a docker inspect error other than "No such
+container"; or, with docker reachable, a leftover `*-bulwark-old` container
+anywhere on the engine (an update or rollback did not finish; the names are
+listed). A cron run that overlaps an in-flight update can see a transient
+`-bulwark-old` and report INCOMPLETE: rerun after the cycle finishes. Look at the "Evidence gaps" lines in the entry, fix the
 cause, and run it again. A bad rollback still outranks `INCOMPLETE`. An
 unexpected script error exits 1, never 2 or 3.
 
@@ -373,24 +393,45 @@ each good rollback against the engine: the container must be running, not
 restarting (crash-looping), not `unhealthy`, and its image must not be the
 audited target digest, and each rollback line says `[verified]`. If that
 check fails the rollback counts as bad; a health check still `starting`
-leaves it unverified. If the same container was updated again later
-(`apply.success`, `apply.rolled_back` or `apply.failed` anywhere later in
-the log, for example the same digest re-applied after you re-approved it),
-the rollback is marked `superseded by later update at <time>` and counts as
-good but unverified, since the engine now shows the later state. With
+leaves it unverified. If the same container was updated again later (a later
+`apply.success` or `apply.rolled_back`, or an `apply.failed` that touched the
+container: its detail has `rollback failed`, or a `stop old:` or `rename old:`
+cause; a pull or verify failure does not count), for example the same digest
+re-applied after you re-approved it, the rollback is marked `superseded by
+later update at <time>` and counts as good but unverified, since the engine
+now shows the later state. **Verification horizon:** a rollback older than
+`--verify-horizon` (default `36h`; `90m`, `2d`; `0` = no limit), measured
+from now, is marked `unverified (older than verification horizon)` and is not
+checked against the engine, so a weekly cumulative run does not re-judge old
+rollbacks on today's state; the daily entry written soon after each rollback
+is their evidence. With
 `--container`, a `ROLLBACK FAILED` record in bulwark's logs that has no
-matching bad audit event also fails the ledger. Without docker
-(for example in cron without access to the socket) the rollback stays good,
-is marked `[unverified (...)]`, and the verdict line says so; verify by hand
-with the drill steps above. `--no-docker` skips docker on purpose. The check
-looks at the container as it is now, so run the ledger daily and soon after a
-rollback, not weeks later.
+matching bad audit event also fails the ledger. With
+`--no-docker` the rollback stays good, is marked `[unverified (...)]`, and
+the verdict line says so; verify by hand with the drill steps above. Docker
+being unreachable without `--no-docker` is INCOMPLETE, not a quiet skip. The
+check looks at the container as it is now, so run the ledger daily and soon
+after a rollback, not weeks later.
+
+Data restore: the updater's `filesystem snapshot restored` record names no
+container, and `apply: rolled back` names it. The ledger pairs each restore
+record with the **next** `apply: rolled back` record in log order, takes the
+container from that record, uses each restore once, and labels a rollback
+`[data restore: logged]` only if it is paired (same container, within five
+minutes of the audit time). Everything else is `not evidenced`.
+
+Log cross-check window: the container's logs are read whole, with
+timestamps. If they begin after `--since` (the bulwark container was
+recreated, or the log driver rotated older lines away), the entry says "logs
+begin at X, after --since; cross-check covers X onward" as a note (not a gap)
+and compares the audit events only from X on. Earlier rollbacks are then
+covered by the audit log alone, so keep the daily entries.
 
 Notes on the numbers:
 
 - **Cycles** come from the scan history files, and bulwark keeps only the
   newest 100, so a window longer than about 25 days at a 6 hour interval
-  undercounts. Run the ledger daily with a 24 hour `--since` and add the daily
+  undercounts. Run the ledger daily with `--since-last-entry` and add the daily
   numbers up. Every scan writes a history file, so a one-shot manual
   `bulwark scan` against the soak data dir counts as a cycle in the ledger.
 - **Alerts** come from the container's logs (the `notifier dispatched` and
@@ -405,20 +446,31 @@ Notes on the numbers:
 
 ### Daily run
 
-Plain cron on the host (the 24 hour window in the example is GNU `date`):
+Plain cron on the host. `--since-last-entry` starts each window where the
+previous entry in the ledger was generated, so windows are contiguous (a
+`--since '24 hours ago'` window leaves gaps whenever a run is late or
+skipped). Pass `--since` with `SOAK_START` as well: it is used only while the
+ledger has no entry yet, so the same line also writes entry zero.
 
 ```cron
-5 6 * * * /opt/bulwark/scripts/soak-ledger.sh --data-dir /mnt/tank/apps/bulwark/data --container bulwark --since "$(date -u -d '24 hours ago' +\%Y-\%m-\%dT\%H:\%M:\%SZ)" --ledger /mnt/tank/apps/bulwark/soak-ledger.md
+5 6 * * * /mnt/<pool>/apps/bulwark/scripts/soak-ledger.sh --data-dir /mnt/tank/apps/bulwark/data --container bulwark --ledger /mnt/tank/apps/bulwark/soak-ledger.md --since-last-entry --since 2026-01-01T00:00:00Z
 ```
 
-On TrueNAS use a Cron Job under System Settings with the same command and run
-it as a user that can read the data dir and talk to docker. The script writes
-the ledger file itself with `--ledger`, so the entry is kept whatever the job
-does with output. Leave "Hide Standard Output" off as well, otherwise you will
-not see the verdict line in the job's mail or log.
+Keep the scripts (and the ledger) under `/mnt/<pool>/...` on TrueNAS: that
+survives system upgrades, which replace the root filesystem. On TrueNAS use a
+Cron Job under System Settings with the same command and run it as a user
+that can read the data dir and talk to docker. The script writes the ledger
+file itself with `--ledger`, so the entry is kept whatever the job does with
+output. Leave "Hide Standard Output" off as well, otherwise you will not see
+the verdict line in the job's mail or log. Do not add `--no-docker` to the
+cron line: without docker the run is INCOMPLETE on purpose.
 
-Once a week, run it without `--ledger` and with `--since` set to `SOAK_START`
-to see the cumulative picture on screen.
+Once a week, and at the end of the soak, run it with `--since` set to
+`SOAK_START` and **without** `--since-last-entry`, either printing to the
+screen or into a separate file (`soak-cumulative.md`, not the daily ledger:
+a cumulative entry in the daily file would move the next daily window). The
+default `--verify-horizon 36h` keeps that run from re-judging old rollbacks
+against today's engine state.
 
 ## What restarts the clock
 
@@ -444,12 +496,17 @@ The soak **passes** when all of these hold:
 2. Real updates were applied (`apply.success` entries for your actual
    services, not only the drill).
 3. At least one rollback was exercised and came out good: a `[verified]`
-   ledger entry for the drill (or a natural one), **plus** a recorded result
+   daily ledger entry for the drill (or a natural one), **plus** a recorded result
    of the drill's marker check (step 3 above: `original`, not
    `overwritten-by-bad-update`). The ledger attests container rollback only;
    the marker check is the evidence for data restore.
 4. No bad rollback at any point (the latest ledger verdict is not FAIL, and no
-   earlier entry in the current clock period is either).
+   earlier entry in the current clock period is either), and a final
+   **cumulative entry from `SOAK_START`**, recorded in `soak-cumulative.md` (run it
+   with `--ledger soak-cumulative.md` and `--since <SOAK_START>`, with the default horizon, so old
+   rollbacks are not re-judged on current state; their daily `[verified]`
+   entries are the evidence), whose verdict is not FAIL or INCOMPLETE. The
+   daily entries must be contiguous (`--since-last-entry`).
 5. Alerts reached you on both channels for the applied updates and for the
    rollback, with no `failed` counts you cannot explain.
 
@@ -478,3 +535,6 @@ sharing.
   updater.
 - The engine check looks at the container as it is when the ledger runs, not
   at the moment of the rollback.
+- The engine check covers the updated container only. It does not check the
+  network dependents (`network_mode: container:X` containers) that bulwark
+  recreates with it (U09); their health is not in the ledger.

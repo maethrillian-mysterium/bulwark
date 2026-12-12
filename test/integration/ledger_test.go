@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +80,8 @@ func TestSoakLedger_Verdicts(t *testing.T) {
 	badTimeBad := `{"time":"2026-13-45T99:00:00Z","action":"apply.failed","container":"j","detail":"rollback failed: x"}`
 	canary := `{"time":"2026-12-10T09:30:00Z","action":"canary.rolled_back","container":"l","detail":"rolled back; compose restored from backup"}`
 	supersedingSuccess := `{"time":"2026-12-10T12:00:00Z","action":"apply.success","container":"b","detail":"img:1 → img:2"}`
+	pullFailedB := `{"time":"2026-12-10T12:00:00Z","action":"apply.failed","container":"b","detail":"pull: connection refused"}`
+	stopFailedB := `{"time":"2026-12-10T12:00:00Z","action":"apply.failed","container":"b","detail":"stop old: timeout"}`
 	cleared := `{"time":"2026-12-10T09:00:00Z","action":"audit.cleared","actor":"op"}`
 
 	cases := []struct {
@@ -91,6 +94,8 @@ func TestSoakLedger_Verdicts(t *testing.T) {
 	}{
 		{"canary rollback is reported on its own", []string{canary}, nil, 0, "VERDICT: no rollback exercised yet", []string{"Canary rollbacks (informational, not counted above): 1", "Rollbacks, good: 0"}},
 		{"later update supersedes a rollback", []string{rolled, supersedingSuccess}, nil, 0, "VERDICT: rollback exercised, good (unverified: superseded by later update at 2026-12-10T12:00:00Z)", []string{"[unverified (superseded by later update at 2026-12-10T12:00:00Z)]"}},
+		{"a pull failure does not supersede a rollback", []string{rolled, pullFailedB}, nil, 0, "VERDICT: rollback exercised, good" + unv, []string{"Other failures (includes stop_failed_restored): 1"}},
+		{"a failure that touched the container supersedes", []string{rolled, stopFailedB}, nil, 0, "VERDICT: rollback exercised, good (unverified: superseded by later update at 2026-12-10T12:00:00Z)", nil},
 		{"none", []string{applied}, nil, 0, "VERDICT: no rollback exercised yet", []string{"Updates applied: 1"}},
 		{"dry run is not an update", []string{dry}, nil, 0, "VERDICT: no rollback exercised yet", []string{"Updates applied: 0"}},
 		{"good rollback is unverified without docker", []string{applied, rolled}, nil, 0, "VERDICT: rollback exercised, good" + unv, []string{"Rollbacks, good: 1", "Rollbacks, bad: 0", "[unverified (docker not used or not reachable)]"}},
@@ -175,6 +180,22 @@ func TestSoakLedger_Verdicts(t *testing.T) {
 		}
 	})
 
+	t.Run("C1, bidi and separator characters become spaces", func(t *testing.T) {
+		odd := `{"time":"2026-12-10T11:00:00Z","action":"apply.rolled_back","container":"k","detail":"c1\u0085x\u009fy bidi\u202ez\u202aw iso\u2066v\u2069u sep\u2028p\u2029q end"}`
+		out, code := runLedger(t, script, "--no-docker", "--data-dir", writeAudit(t, odd))
+		if code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		for _, c := range []string{"\u0085", "\u009f", "\u202e", "\u202a", "\u2066", "\u2069", "\u2028", "\u2029"} {
+			if strings.Contains(out, c) {
+				t.Errorf("character %U survived into the ledger:\n%s", []rune(c)[0], out)
+			}
+		}
+		if !strings.Contains(out, "c1 x y bidi z w iso v u sep p q end") {
+			t.Errorf("characters not replaced by spaces:\n%s", out)
+		}
+	})
+
 	t.Run("unexpected script error exits 1", func(t *testing.T) {
 		blocker := filepath.Join(t.TempDir(), "file")
 		if err := os.WriteFile(blocker, nil, 0o600); err != nil {
@@ -215,26 +236,33 @@ func TestSoakLedger_Verdicts(t *testing.T) {
 }
 
 // fakeDocker writes a docker stand-in on a temp PATH dir. It answers `info`,
-// `inspect` (by file per container name), `image inspect`, `ps`, `logs` and
-// `system df` from the files in its dir, and returns the env to run with.
+// `container inspect` (by file per container name), `image inspect`, `ps`,
+// `logs` and `system df` from the files in its dir, and returns the env to run
+// with. FAKE_DOCKER_INFO_FAIL makes `info` fail (docker unreachable) and
+// FAKE_DOCKER_INSPECT_ERR makes every inspect fail with that text; a file
+// name-<container> overrides the .Name the inspect answers with.
 func fakeDocker(t *testing.T, inspect map[string]string, logs string) []string {
 	t.Helper()
 	dir := t.TempDir()
 	script := `#!/usr/bin/env bash
 d="$FAKE_DOCKER_DIR"
+[ "$1" = container ] && shift
 case "$1" in
-  info) exit 0 ;;
+  info) [ -z "$FAKE_DOCKER_INFO_FAIL" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }; exit 0 ;;
   inspect)
     fmt="$3"
     name="${*: -1}"
-    [ -f "$d/inspect-$name" ] || exit 1
+    [ -z "$FAKE_DOCKER_INSPECT_ERR" ] || { echo "$FAKE_DOCKER_INSPECT_ERR" >&2; exit 1; }
+    [ -f "$d/inspect-$name" ] || { echo "Error: No such container: $name" >&2; exit 1; }
+    cname="/$name"
+    [ ! -f "$d/name-$name" ] || cname="$(cat "$d/name-$name")"
     case "$fmt" in
-      *Restarting*) cat "$d/inspect-$name" ;;
-      *StartedAt*) echo "2026-12-10T00:00:00Z 0 true" ;;
+      *Restarting*) echo "$cname $(cat "$d/inspect-$name")" ;;
+      *StartedAt*) echo "$cname 2026-12-10T00:00:00Z 0 true 2026-12-09T00:00:00Z" ;;
     esac ;;
   image) echo "registry.example/app@sha256:aaaa " ;;
   ps) exit 0 ;;
-  logs) [ -f "$d/logs" ] && cat "$d/logs" ;;
+  logs) [ ! -f "$d/logs" ] || cat "$d/logs" ;;
   system) echo "TYPE TOTAL" ;;
 esac
 `
@@ -254,6 +282,27 @@ esac
 	return []string{"FAKE_DOCKER_DIR=" + dir, "PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")}
 }
 
+var logTimeRE = regexp.MustCompile(`(?:time=|"time":")(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))`)
+
+// dockerLogs renders bulwark log records as `docker logs --timestamps` prints
+// them: each line prefixed with its time in UTC at nanosecond width.
+func dockerLogs(t *testing.T, lines []string) string {
+	t.Helper()
+	var b strings.Builder
+	for _, l := range lines {
+		m := logTimeRE.FindStringSubmatch(l)
+		if m == nil {
+			t.Fatalf("log line without a time: %s", l)
+		}
+		ts, err := time.Parse(time.RFC3339Nano, m[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.WriteString(ts.UTC().Format("2006-01-02T15:04:05.000000000Z") + " " + l + "\n")
+	}
+	return b.String()
+}
+
 // Engine and log cross-checks, against a fake docker on PATH.
 func TestSoakLedger_EngineAndLogs(t *testing.T) {
 	script := filepath.Join(repoRoot(t), "scripts", "soak-ledger.sh")
@@ -265,6 +314,7 @@ func TestSoakLedger_EngineAndLogs(t *testing.T) {
 	logFailed := `time=2026-12-10T12:00:00.100Z level=ERROR msg="apply: failed" container=c err="pull failed"`
 	logRestored := `time=2026-12-10T10:59:50.000Z level=INFO msg="updater: filesystem snapshot restored" id=tank/x@snap`
 	logRestoredJSON := `{"time":"2026-12-10T10:59:50.000Z","level":"INFO","msg":"updater: filesystem snapshot restored","id":"tank/x@snap"}`
+	earlyFailed := `{"time":"2026-12-05T12:00:00Z","action":"apply.failed","container":"c","detail":"pull failed"}`
 	logRBFailed := `time=2026-12-10T13:00:00.100Z level=ERROR msg="updater: ROLLBACK FAILED" old_id=a new_id=b snapshot="" errors=x`
 
 	const healthy = "true false healthy sha256:img"
@@ -305,13 +355,15 @@ func TestSoakLedger_EngineAndLogs(t *testing.T) {
 			`VERDICT: INCOMPLETE - container logs have 0 "apply: rolled back" record(s), the audit log has 1 in the window`, nil},
 		{"failed count mismatch is incomplete", []string{rolled, failed}, healthy, []string{logRolled}, 3,
 			`VERDICT: INCOMPLETE - container logs have 0 "apply: failed" record(s), the audit log has 1 in the window`, nil},
+		{"logs beginning after --since are compared from there on", []string{earlyFailed, rolled}, healthy, []string{logRolled}, 0,
+			"VERDICT: rollback exercised, good", []string{"logs begin at 2026-12-10T11:00:00.100000000Z, after --since 2026-12-01T00:00:00Z", "cross-check covers 2026-12-10T11:00:00.100000000Z onward", "Evidence gaps: 0"}},
 		{"matching counts are good", []string{rolled, failed}, healthy, []string{logRolled, logFailed}, 0,
 			"VERDICT: rollback exercised, good", []string{"Other failures (includes stop_failed_restored): 1"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			env := fakeDocker(t, map[string]string{"b": tc.inspect, "bulwark": tc.inspect}, strings.Join(tc.logs, "\n")+"\n")
-			out, code := runLedgerEnv(t, script, env, "--data-dir", writeAudit(t, tc.audit...), "--container", "bulwark", "--since", "2026-12-01T00:00:00Z")
+			env := fakeDocker(t, map[string]string{"b": tc.inspect, "bulwark": tc.inspect}, dockerLogs(t, tc.logs))
+			out, code := runLedgerEnv(t, script, env, "--verify-horizon", "0", "--data-dir", writeAudit(t, tc.audit...), "--container", "bulwark", "--since", "2026-12-01T00:00:00Z")
 			if code != tc.code {
 				t.Fatalf("exit %d, want %d\n%s", code, tc.code, out)
 			}
@@ -325,6 +377,179 @@ func TestSoakLedger_EngineAndLogs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Docker problems are never silent: unreachable docker without --no-docker is
+// INCOMPLETE; --no-docker alone silences it and says so; inspect errors other
+// than "no such container" are gaps; a name that resolves elsewhere is not the
+// container.
+func TestSoakLedger_DockerGaps(t *testing.T) {
+	script := filepath.Join(repoRoot(t), "scripts", "soak-ledger.sh")
+	rolled := `{"time":"2026-12-10T11:00:00Z","action":"apply.rolled_back","container":"b","digest":"sha256:bbbb","detail":"health check failed"}`
+	const healthy = "true false healthy sha256:img"
+	run := func(env []string, args ...string) (string, int) {
+		return runLedgerEnv(t, script, env, append([]string{"--verify-horizon", "0", "--data-dir", writeAudit(t, rolled)}, args...)...)
+	}
+
+	t.Run("docker unreachable without --no-docker is incomplete", func(t *testing.T) {
+		env := append(fakeDocker(t, map[string]string{"b": healthy}, ""), "FAKE_DOCKER_INFO_FAIL=1")
+		out, code := run(env, "--container", "bulwark")
+		if code != 3 || !strings.Contains(out, "VERDICT: INCOMPLETE - docker unreachable") ||
+			!strings.Contains(out, "the logs of container bulwark") || !strings.Contains(out, "leftover -bulwark-old container check") ||
+			!strings.Contains(out, "Engine checks: not done (docker unreachable)") {
+			t.Errorf("exit %d, want 3 and a docker-unreachable gap naming what was not checked\n%s", code, out)
+		}
+	})
+	t.Run("--no-docker states that the engine checks were skipped", func(t *testing.T) {
+		out, code := run(nil, "--no-docker")
+		if code != 0 || !strings.Contains(out, "engine checks skipped (--no-docker)") || !strings.Contains(out, "Evidence gaps: 0") {
+			t.Errorf("exit %d\n%s", code, out)
+		}
+	})
+	t.Run("inspect error other than no such container is a gap", func(t *testing.T) {
+		env := append(fakeDocker(t, map[string]string{"b": healthy}, ""), "FAKE_DOCKER_INSPECT_ERR=Error response from daemon: permission denied")
+		out, code := run(env)
+		if code != 3 || !strings.Contains(out, "could not inspect container b: Error response from daemon: permission denied") {
+			t.Errorf("exit %d, want 3 and the inspect gap\n%s", code, out)
+		}
+	})
+	t.Run("no such container stays unverified", func(t *testing.T) {
+		out, code := run(fakeDocker(t, nil, ""))
+		if code != 0 || !strings.Contains(out, "[unverified (container b not found)]") {
+			t.Errorf("exit %d\n%s", code, out)
+		}
+	})
+	t.Run("a name that resolves to another container is not found", func(t *testing.T) {
+		env := fakeDocker(t, map[string]string{"b": healthy}, "")
+		dir := strings.TrimPrefix(env[0], "FAKE_DOCKER_DIR=")
+		if err := os.WriteFile(filepath.Join(dir, "name-b"), []byte("/b1c2d3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, code := run(env)
+		if code != 0 || !strings.Contains(out, "[unverified (container b not found)]") {
+			t.Errorf("exit %d, want 0 and not found\n%s", code, out)
+		}
+	})
+}
+
+// Rollbacks older than the verification horizon are not judged on today's
+// engine state.
+func TestSoakLedger_VerifyHorizon(t *testing.T) {
+	script := filepath.Join(repoRoot(t), "scripts", "soak-ledger.sh")
+	at := func(ago time.Duration) string {
+		return `{"time":"` + time.Now().UTC().Add(-ago).Format(time.RFC3339) + `","action":"apply.rolled_back","container":"b","digest":"sha256:bbbb","detail":"health check failed"}`
+	}
+	const unhealthy = "true false unhealthy sha256:img"
+	for _, tc := range []struct {
+		name    string
+		ago     time.Duration
+		args    []string
+		code    int
+		verdict string
+	}{
+		{"older than the default 36h", 72 * time.Hour, nil, 0, "VERDICT: rollback exercised, good (unverified: older than verification horizon)"},
+		{"inside the default 36h is checked", time.Hour, nil, 2, "VERDICT: FAIL - bad rollback"},
+		{"2d horizon covers 40h", 40 * time.Hour, []string{"--verify-horizon", "2d"}, 2, "VERDICT: FAIL - bad rollback"},
+		{"90m horizon excludes 2h", 2 * time.Hour, []string{"--verify-horizon", "90m"}, 0, "VERDICT: rollback exercised, good (unverified: older than verification horizon)"},
+		{"0 means no limit", 72 * time.Hour, []string{"--verify-horizon", "0"}, 2, "VERDICT: FAIL - bad rollback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := fakeDocker(t, map[string]string{"b": unhealthy}, "")
+			out, code := runLedgerEnv(t, script, env, append([]string{"--data-dir", writeAudit(t, at(tc.ago))}, tc.args...)...)
+			if code != tc.code || !strings.Contains(out, "\n"+tc.verdict+"\n") {
+				t.Errorf("exit %d, want %d and %q\n%s", code, tc.code, tc.verdict, out)
+			}
+		})
+	}
+	t.Run("bad duration is a usage error", func(t *testing.T) {
+		for _, v := range []string{"36", "h", "-1h", "1w", "1.5h", ""} {
+			if _, code := runLedger(t, script, "--no-docker", "--data-dir", t.TempDir(), "--verify-horizon", v); code != 1 {
+				t.Errorf("--verify-horizon %q: exit %d, want 1", v, code)
+			}
+		}
+	})
+}
+
+// Each snapshot-restore record is paired with the NEXT "apply: rolled back"
+// record in log order and used once: a rollback with no restore before it is
+// not labelled logged just because another one was close in time.
+func TestSoakLedger_RestorePairing(t *testing.T) {
+	script := filepath.Join(repoRoot(t), "scripts", "soak-ledger.sh")
+	rolledA := `{"time":"2026-12-10T11:00:00Z","action":"apply.rolled_back","container":"a","digest":"sha256:cccc","detail":"health check failed"}`
+	rolledB := `{"time":"2026-12-10T11:00:30Z","action":"apply.rolled_back","container":"b","digest":"sha256:bbbb","detail":"health check failed"}`
+	restore := `time=2026-12-10T10:59:55.000Z level=INFO msg="updater: filesystem snapshot restored" id=tank/x@snap`
+	logA := `time=2026-12-10T11:00:00.100Z level=WARN msg="apply: rolled back" container=a err="health check failed"`
+	logB := `time=2026-12-10T11:00:30.100Z level=WARN msg="apply: rolled back" container=b err="health check failed"`
+	healthy := map[string]string{"a": "true false healthy sha256:img", "b": "true false healthy sha256:img", "bulwark": "true false healthy sha256:img"}
+	run := func(t *testing.T, logs ...string) string {
+		t.Helper()
+		out, code := runLedgerEnv(t, script, fakeDocker(t, healthy, dockerLogs(t, logs)), "--verify-horizon", "0", "--data-dir", writeAudit(t, rolledA, rolledB), "--container", "bulwark", "--since", "2026-12-01T00:00:00Z")
+		if code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		return out
+	}
+	t.Run("only the rollback that follows the restore is logged", func(t *testing.T) {
+		out := run(t, restore, logA, logB)
+		if !strings.Contains(out, "a: health check failed [verified] [data restore: logged]") || !strings.Contains(out, "b: health check failed [verified] [data restore: not evidenced]") {
+			t.Errorf("want a logged and b not evidenced:\n%s", out)
+		}
+	})
+	t.Run("a restore labels the next rollback only", func(t *testing.T) {
+		out := run(t, logA, restore, logB)
+		if !strings.Contains(out, "a: health check failed [verified] [data restore: not evidenced]") || !strings.Contains(out, "b: health check failed [verified] [data restore: logged]") {
+			t.Errorf("want a not evidenced and b logged:\n%s", out)
+		}
+	})
+	t.Run("a restore with no later rollback labels nothing", func(t *testing.T) {
+		out := run(t, logA, logB, restore)
+		if strings.Contains(out, "[data restore: logged]") {
+			t.Errorf("nothing should be logged:\n%s", out)
+		}
+	})
+}
+
+// --since-last-entry makes daily windows contiguous.
+func TestSoakLedger_SinceLastEntry(t *testing.T) {
+	script := filepath.Join(repoRoot(t), "scripts", "soak-ledger.sh")
+	rolled := `{"time":"2026-12-10T11:00:00Z","action":"apply.rolled_back","container":"b","detail":"x"}`
+	dir := writeAudit(t, rolled)
+	for _, format := range []string{"md", "json"} {
+		t.Run(format, func(t *testing.T) {
+			ledger := filepath.Join(t.TempDir(), "ledger."+format)
+			base := []string{"--no-docker", "--data-dir", dir, "--ledger", ledger, "--format", format}
+			if _, code := runLedger(t, script, append(base, "--since-last-entry")...); code != 1 {
+				t.Fatalf("no entry and no --since: exit %d, want 1", code)
+			}
+			if _, code := runLedger(t, script, append(base, "--since-last-entry", "--since", "2026-12-01T00:00:00Z")...); code != 0 {
+				t.Fatalf("first run with --since fallback: exit %d, want 0", code)
+			}
+			data, err := os.ReadFile(ledger) //nolint:gosec // test-owned path
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := regexp.MustCompile(`(?:Soak ledger entry |"generated":")(\d{4}-\d{2}-\d{2}T[0-9:]+Z)`).FindStringSubmatch(string(data))
+			if m == nil {
+				t.Fatalf("no generated time in the first entry:\n%s", data)
+			}
+			if _, code := runLedger(t, script, append(base, "--since-last-entry")...); code != 0 {
+				t.Fatalf("second run: exit %d, want 0", code)
+			}
+			data, _ = os.ReadFile(ledger) //nolint:gosec // test-owned path
+			want := "Window since: " + m[1]
+			if format == "json" {
+				want = `"window_since":"` + m[1] + `"`
+			}
+			if !strings.Contains(string(data), want) {
+				t.Errorf("second entry does not start at the first entry's generated time %s:\n%s", m[1], data)
+			}
+		})
+	}
+	t.Run("needs --ledger", func(t *testing.T) {
+		if _, code := runLedger(t, script, "--no-docker", "--data-dir", dir, "--since-last-entry", "--since", "2026-12-01T00:00:00Z"); code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+	})
 }
 
 // A rollback the audit log calls good, naming a container that the real
@@ -355,7 +580,7 @@ func TestSoakLedger_RealEngineBadRollbacks(t *testing.T) {
 	ledger := func(name string) (string, int) {
 		line := `{"time":"2026-12-10T11:00:00Z","action":"apply.rolled_back","container":"` + name +
 			`","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","detail":"health check failed"}`
-		return runLedger(t, script, "--data-dir", writeAudit(t, line))
+		return runLedger(t, script, "--verify-horizon", "0", "--data-dir", writeAudit(t, line))
 	}
 
 	t.Run("healthy container verifies", func(t *testing.T) {
