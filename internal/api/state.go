@@ -357,7 +357,7 @@ type decisionRequest struct {
 	Container string `json:"container"`
 	Decision  string `json:"decision"` // "approved" | "rejected"
 	// RegistryDigest is the digest the reviewer saw (the queue row's
-	// registry_digest). Required to approve, and it must still be the
+	// registry_digest). Required, and it must still be the
 	// pending digest: an approval binds to the reviewed image, never to
 	// whatever the tag points at by the time the request lands.
 	RegistryDigest string `json:"registry_digest"`
@@ -414,12 +414,14 @@ func (h *StateHandler) postDecision(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, errEnvelope(fmt.Errorf("no pending update for container %q", req.Container)))
 		return
 	}
+	// Both decisions bind to the reviewed digest: a reject also silences
+	// notifications about the digest it names.
 	reviewed := strings.TrimSpace(req.RegistryDigest)
-	if reviewed == "" && dec == store.DecisionApproved {
-		writeJSON(w, http.StatusBadRequest, errEnvelope(errors.New("registry_digest is required to approve: send the digest that was reviewed")))
+	if reviewed == "" {
+		writeJSON(w, http.StatusBadRequest, errEnvelope(errors.New("registry_digest is required: send the digest that was reviewed")))
 		return
 	}
-	if reviewed != "" && reviewed != match.RegistryDigest {
+	if reviewed != match.RegistryDigest {
 		// A newer scan found another image under the same tag since the
 		// reviewer loaded the queue. Refuse rather than approve (or veto)
 		// an image they never saw.

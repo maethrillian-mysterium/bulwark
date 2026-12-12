@@ -320,7 +320,7 @@ your IdP of choice (Google, GitHub, Okta, Keycloak, etc.).
 
 When forward-proxy auth is configured, every approval recorded via
 `POST /api/v1/queue` (or the Approve / Reject buttons in the dashboard)
-is bound to the digest the reviewer saw (an approval must send it as
+is bound to the digest the reviewer saw (a decision must send it as
 `registry_digest`, and is refused with 409 if a newer image appeared under the
 tag since) and captures the user from the proxy's identity header — so a
 `bulwark queue list` query later shows who approved what:

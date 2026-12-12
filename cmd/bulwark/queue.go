@@ -67,7 +67,7 @@ distinct registry digest re-opens the question.
 Subcommands:
   list     Show pending REVIEW updates and recorded decisions
   approve  Approve the pending update you reviewed (--digest required)
-  reject   Reject a container's pending update
+  reject   Reject the pending update you reviewed (--digest required)
   forget   Remove a single decision (re-opens the question)
   clear    Remove all decisions (next scan re-notifies everything)
 
@@ -247,15 +247,15 @@ func buildQueueRows(st *store.Store, showAll bool) ([]queueRow, error) {
 // the tag points at now": approve requires --digest, and it must be the
 // pending digest exactly. If a newer scan found another digest under the same
 // tag after the review, the approval is refused instead of silently covering
-// an image nobody looked at. A reject may omit --digest (a veto of the
-// pending update is the safe direction), but a given one must match too.
+// an image nobody looked at. Reject needs it too: a recorded reject silences
+// notifications about that digest, so it must name one somebody reviewed.
 func cmdQueueDecision(args []string, stdout, stderr io.Writer, deps queueDeps, decision store.ApprovalDecision) error {
 	verb := decision.String()
 	fs := flag.NewFlagSet("queue "+verb, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	note := fs.String("note", "", "optional reason recorded with the decision")
 	by := fs.String("by", os.Getenv("USER"), "name recorded as the decision-maker")
-	digest := fs.String("digest", "", "the full registry digest you reviewed (sha256:...); required to approve")
+	digest := fs.String("digest", "", "the full registry digest you reviewed (sha256:...); required")
 	fs.String("data-dir", os.Getenv("BULWARK_DATA_DIR"), "directory holding persistent state")
 	if err := fs.Parse(args); err != nil {
 		return errUsage
@@ -390,15 +390,12 @@ func cmdQueueClear(args []string, stdout, stderr io.Writer, deps queueDeps) erro
 }
 
 // confirmReviewedDigest checks the digest a reviewer confirmed against the
-// pending one. Approve requires it; reject accepts it empty. A given digest
-// must equal the pending digest exactly (no prefix matching: a short prefix
-// can be collided by whoever controls the registry).
-func confirmReviewedDigest(decision store.ApprovalDecision, reviewed, pending string) error {
+// pending one. Both decisions require it, and it must equal the pending
+// digest exactly (no prefix matching: a short prefix can be collided by
+// whoever controls the registry).
+func confirmReviewedDigest(_ store.ApprovalDecision, reviewed, pending string) error {
 	if reviewed == "" {
-		if decision == store.DecisionApproved {
-			return errors.New("--digest is required: pass the full digest you reviewed, as shown by `bulwark queue list`")
-		}
-		return nil
+		return errors.New("--digest is required: pass the full digest you reviewed, as shown by `bulwark queue list`")
 	}
 	if reviewed != pending {
 		// Never print the new digest here: pasting it from an error would

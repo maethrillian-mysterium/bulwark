@@ -573,7 +573,7 @@ GET    /api/v1/scans               List recent scans (limit query)
 GET    /api/v1/scans/{id}          Full scan record (id="latest" for most recent)
 POST   /api/v1/scans               Trigger an immediate scan (202 Accepted)
 GET    /api/v1/queue               Pending + decided approval rows
-POST   /api/v1/queue               Approve or reject (approve needs the reviewed registry_digest)
+POST   /api/v1/queue               Approve or reject the reviewed registry_digest
 DELETE /api/v1/queue/{container}   Forget all decisions for a container
 GET    /api/v1/notifications       Notification dedup state
 DELETE /api/v1/notifications       Clear dedup state (force re-notify)

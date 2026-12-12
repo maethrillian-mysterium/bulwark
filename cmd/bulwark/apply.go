@@ -339,7 +339,7 @@ func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec
 			return hold(applyOutcome{Blocked: true})
 		case verify.DecisionBreakGlass:
 			// Never an unscanned digest: the gate itself refuses a
-			// break-glass when a block-mode vulnerability scan errored
+			// break-glass when the vulnerability scan errored, in any mode
 			// (Decision C), so this verdict always follows a real scan.
 			reason := ""
 			if verdict.BreakGlass != nil {

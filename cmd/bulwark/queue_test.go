@@ -110,7 +110,7 @@ func TestCmdQueueApprove_RecordsDecisionAndSurfaces(t *testing.T) {
 func TestCmdQueueReject_AlsoWorks(t *testing.T) {
 	st := queueFixture(t)
 	var stdout, stderr bytes.Buffer
-	if err := cmdQueueWith([]string{"reject", "auth"}, &stdout, &stderr,
+	if err := cmdQueueWith([]string{"reject", "--digest", "sha256:authmajor", "auth"}, &stdout, &stderr,
 		queueDeps{Store: st}); err != nil {
 		t.Fatal(err)
 	}
@@ -127,10 +127,11 @@ func TestCmdQueueReject_AlsoWorks(t *testing.T) {
 // appeared under the same tag after the review), nothing is recorded.
 func TestCmdQueueApprove_BindsToReviewedDigest(t *testing.T) {
 	for name, args := range map[string][]string{
-		"no digest":     {"approve", "sonarr"},
-		"stale digest":  {"approve", "--digest", "sha256:sonarrold-reviewed", "sonarr"},
-		"digest prefix": {"approve", "--digest", "sha256:sonarr", "sonarr"},
-		"reject stale":  {"reject", "--digest", "sha256:sonarrold-reviewed", "sonarr"},
+		"no digest":        {"approve", "sonarr"},
+		"stale digest":     {"approve", "--digest", "sha256:sonarrold-reviewed", "sonarr"},
+		"digest prefix":    {"approve", "--digest", "sha256:sonarr", "sonarr"},
+		"reject stale":     {"reject", "--digest", "sha256:sonarrold-reviewed", "sonarr"},
+		"reject no digest": {"reject", "sonarr"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			st := queueFixture(t)
@@ -221,7 +222,7 @@ func TestCmdQueueForget_RemovesDecision(t *testing.T) {
 func TestCmdQueueClear_EmptiesAll(t *testing.T) {
 	st := queueFixture(t)
 	_ = cmdQueueWith([]string{"approve", "--digest", "sha256:sonarrnew", "sonarr"}, &bytes.Buffer{}, &bytes.Buffer{}, queueDeps{Store: st})
-	_ = cmdQueueWith([]string{"reject", "auth"}, &bytes.Buffer{}, &bytes.Buffer{}, queueDeps{Store: st})
+	_ = cmdQueueWith([]string{"reject", "--digest", "sha256:authmajor", "auth"}, &bytes.Buffer{}, &bytes.Buffer{}, queueDeps{Store: st})
 
 	var stdout, stderr bytes.Buffer
 	if err := cmdQueueWith([]string{"clear"}, &stdout, &stderr,

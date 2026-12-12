@@ -81,7 +81,10 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    no packages to match, so those two cannot be told apart from the report.
    The first report in the directory that names the digest is used, so keep
    only vulnerability reports there: a secret-scan report for the same digest
-   that sorts first blocks the update.
+   that sorts first blocks the update. A Trivy report counts as scanned when
+   any package target was analysed, so one with only language packages (Trivy
+   could not detect the OS, or ran with `--pkg-types library`) reads as
+   scanned although the OS packages were not.
    Reports must name the scanned image with its digest: a docker-scout or
    registry-advisory report identified only by its filename never matches a
    digest, so those images stay blocked (and get no security urgency).
@@ -228,10 +231,10 @@ they are ignored and the container is held. See
 
 Upgrading:
 
-- `bulwark queue approve` needs `--digest <the digest you reviewed>`, and
-  `POST /api/v1/queue` needs `registry_digest` to approve (both dashboards send
-  it). Scripts that approved by container name alone now fail instead of
-  approving whatever the tag points at.
+- `bulwark queue approve` and `queue reject` need `--digest <the digest you
+  reviewed>`, and `POST /api/v1/queue` needs `registry_digest` (both
+  dashboards send it). Scripts that decided by container name alone now fail
+  instead of deciding about whatever the tag points at.
 - A break-glass no longer covers a digest whose vulnerability scan errored or
   found no report (in `block` or `warn` mode), at verify-before-pull and in
   `bulwark admit` too.

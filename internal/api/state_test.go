@@ -201,6 +201,7 @@ func TestPostDecision_ApprovalBindsToReviewedDigest(t *testing.T) {
 		{"approve without digest", `{"container":"auth","decision":"approved"}`, http.StatusBadRequest},
 		{"approve a stale digest", `{"container":"auth","decision":"approved","registry_digest":"sha256:authold-reviewed"}`, http.StatusConflict},
 		{"reject a stale digest", `{"container":"auth","decision":"rejected","registry_digest":"sha256:authold-reviewed"}`, http.StatusConflict},
+		{"reject without digest", `{"container":"auth","decision":"rejected"}`, http.StatusBadRequest},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -222,16 +223,16 @@ func TestPostDecision_ApprovalBindsToReviewedDigest(t *testing.T) {
 			}
 		})
 	}
-	// A reject without a digest is still a veto of the pending update.
+	// A reject of the reviewed digest is recorded.
 	st := stateFixture(t)
 	srv := newStateServer(t, &StateHandler{Store: st})
-	resp, err := http.Post(srv.URL+"/api/v1/queue", "application/json", strings.NewReader(`{"container":"auth","decision":"rejected"}`))
+	resp, err := http.Post(srv.URL+"/api/v1/queue", "application/json", strings.NewReader(`{"container":"auth","decision":"rejected","registry_digest":"sha256:authnew"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("reject without digest: status = %d", resp.StatusCode)
+		t.Fatalf("reject: status = %d", resp.StatusCode)
 	}
 	if got, _ := st.LookupDecision(store.ApprovalKey{ContainerID: "auth", RegistryDigest: "sha256:authnew"}); got == nil || got.Decision != store.DecisionRejected {
 		t.Fatalf("reject not recorded: %+v", got)
