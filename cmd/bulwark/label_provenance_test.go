@@ -57,7 +57,8 @@ func TestLabelProvenance_InheritedBreakGlassIgnored(t *testing.T) {
 		verify.LabelBreakGlass:        "publisher says trust me",
 		verify.LabelBreakGlassExpires: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
 	}
-	r, oc, attempted, pulls := labelTrustRunRecorded(t, inherited, v2Image, nil)
+	r, oc, present, pulls := labelTrustRunRecorded(t, inherited, v2Image, nil)
+	attempted := !heldFromApply(present, oc) // U10e: a pinned label hold is a held outcome
 	if attempted || pulls != 0 || oc.Success || oc.BreakGlass {
 		t.Fatalf("an inherited break-glass must not pass the gate (container held); outcome=%+v attempted=%v pulls=%d", oc, attempted, pulls)
 	}
@@ -164,7 +165,8 @@ func TestLabelProvenance_UpgradeDoesNotTrustExistingLabels(t *testing.T) {
 			if lookup.fn != nil {
 				rec = lookup.fn("sonarr")
 			}
-			r, oc, attempted, pulls := labelTrustRunRecorded(t, existing, v2Image, rec)
+			r, oc, present, pulls := labelTrustRunRecorded(t, existing, v2Image, rec)
+			attempted := !heldFromApply(present, oc)
 			if attempted || pulls != 0 || oc.Success {
 				t.Fatalf("existing trust labels must hold the container after an upgrade; outcome=%+v pulls=%d", oc, pulls)
 			}
@@ -179,7 +181,8 @@ func TestLabelProvenance_UpgradeDoesNotTrustExistingLabels(t *testing.T) {
 		})
 	}
 	// An unrecorded opt-out is held, not turned into an update.
-	r, _, attempted, pulls := labelTrustRunRecorded(t, map[string]string{"bulwark.enable": "false"}, v2Image, nil)
+	r, oc, present, pulls := labelTrustRunRecorded(t, map[string]string{"bulwark.enable": "false"}, v2Image, nil)
+	attempted := !heldFromApply(present, oc)
 	if r.Skipped || attempted || pulls != 0 || len(r.LabelProblems) == 0 {
 		t.Fatalf("an unrecorded opt-out must hold (still scanned); skipped=%v attempted=%v problems=%v", r.Skipped, attempted, r.LabelProblems)
 	}
