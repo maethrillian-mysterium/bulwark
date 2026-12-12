@@ -409,3 +409,21 @@ func TestJournal_KeptWhenOldRemoveFails(t *testing.T) {
 		t.Fatalf("journal entry = %+v (kept %v), want phase healthy with the new ID", e, ok)
 	}
 }
+
+// Recovery repeats the shared-dataset check before restoring an
+// auto-inferred target, as an in-process rollback does; a refusal leaves
+// the old container stopped with policy "no".
+func TestRecover_InferredTargetRecheckedBeforeRestore(t *testing.T) {
+	d := crashState(t, boolp(true))
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap // no MountTable: the re-check cannot confirm the target
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStarted, NewID: "new-app", SnapshotID: "tank/app@s", SnapshotTarget: "tank/app", SnapshotInferred: true})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryFailed || len(snap.restored) != 0 {
+		t.Fatalf("action %s restored %v err %v", r.Action, snap.restored, r.Err)
+	}
+	if d.old().Running || d.old().RestartPolicy().Name != "no" {
+		t.Fatalf("old running %v policy %q", d.old().Running, d.old().RestartPolicy().Name)
+	}
+}

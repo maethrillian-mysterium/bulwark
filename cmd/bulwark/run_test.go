@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/registry"
@@ -337,4 +339,123 @@ func TestRun_NoInitialScanFlagDelaysFirstCycle(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// `bulwark run --data-dir X` without --config: the dashboard settings layer
+// onto the built-in defaults, and the first scan cycle completes (it used to
+// panic on a nil config).
+func TestRun_DataDirWithoutConfigScans(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dockerStub := &runTestDocker{
+		containers: []docker.Container{{
+			ID: "c1", Name: "sonarr",
+			Image:   "lscr.io/linuxserver/sonarr:4.0.10-ls45",
+			ImageID: "sha256:local",
+			Labels:  map[string]string{},
+		}},
+		images: map[string]*docker.ImageInspect{
+			"sha256:local": {RepoDigests: []string{"lscr.io/linuxserver/sonarr@sha256:old"}},
+		},
+	}
+	regStub := &runTestRegistry{digestForTag: map[string]string{
+		"lscr.io/linuxserver/sonarr:4.0.10-ls45": "sha256:new",
+	}}
+	// A dashboard classification edit saved earlier must drive the scan.
+	cs, err := configstore.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	breaking := "breaking"
+	all := &configstore.PolicyOverride{Patch: &breaking, Minor: &breaking, Major: &breaking,
+		Digest: &breaking, Latest: &breaking, LSIORebuild: &breaking, Prerelease: &breaking}
+	if err := cs.SetSettings(configstore.SettingsOverride{
+		Classification: &configstore.ClassificationOverride{DefaultRisk: &breaking, Policies: all},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	addr := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	var stdout, stderr bytes.Buffer
+	go func() {
+		done <- cmdRunWith([]string{"--listen", addr, "--data-dir", dataDir, "--scan-interval", "1h", "--no-fetch-notes"},
+			&stdout, &stderr, runDeps{Docker: dockerStub, Registry: regStub, Store: st, Ctx: ctx})
+	}()
+	waitForReady(t, addr)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		scans, err := st.ListScans(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(scans) >= 1 {
+			// ListScans strips results; read the full record.
+			full, err := st.GetScan(scans[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(full.Results) != 1 || full.Results[0].Level != types.RiskBreaking {
+				t.Fatalf("scan results = %+v, want sonarr classified breaking by the dashboard policy", full.Results)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no scan recorded: the first cycle did not complete")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("run returned error: %v", err)
+		}
+		if log := stderr.String(); !strings.Contains(log, "dashboard settings apply over the built-in defaults") ||
+			!strings.Contains(log, "classification") {
+			t.Errorf("startup did not warn that dashboard settings apply without --config:\n%s", log)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not shut down")
+	}
+}
+
+// Without --config, dashboard settings still apply: a dashboard cron drives
+// the startup schedule, and a dashboard snapshot backend is honoured (here
+// a broken one is refused) instead of being silently dropped.
+func TestRun_DashboardSettingsApplyWithoutConfig(t *testing.T) {
+	cs, err := configstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cron := "0 3 * * *"
+	backend := "proxmox" // no URL/token: refused when built
+	if err := cs.SetSettings(configstore.SettingsOverride{
+		Schedule:  &configstore.ScheduleOverride{CheckCron: &cron},
+		Snapshots: &configstore.SnapshotsOverride{Backend: &backend},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := resolveStartupSchedule(nil, cs, scheduleFlags{interval: 6 * time.Hour})
+	if got != cron {
+		t.Fatalf("startup cron = %q, want the dashboard's %q", got, cron)
+	}
+	// An explicit --scan-interval still pins the schedule.
+	if got, _ := resolveStartupSchedule(nil, cs, scheduleFlags{intervalSet: true, interval: time.Hour}); got != "" {
+		t.Fatalf("--scan-interval must win over the dashboard cron, got cron %q", got)
+	}
+	// So does an explicit --cron.
+	if got, _ := resolveStartupSchedule(nil, cs, scheduleFlags{cronSet: true, cron: "*/5 * * * *"}); got != "*/5 * * * *" {
+		t.Fatalf("--cron must win over the dashboard cron, got %q", got)
+	}
+	if _, err := buildSnapshotBackendStrict(nil, cs, slog.Default()); err == nil {
+		t.Fatal("a dashboard snapshot backend must be built (and here refused) without --config, not ignored")
+	}
+	if got := dashboardSections(cs.Settings()); strings.Join(got, ",") != "schedule,snapshots" {
+		t.Fatalf("dashboardSections = %v, want schedule,snapshots (logged at startup)", got)
+	}
 }

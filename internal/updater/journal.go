@@ -43,6 +43,11 @@ type JournalEntry struct {
 	OldImage   string `json:"old_image,omitempty"`
 	NewImage   string `json:"new_image,omitempty"`
 	SnapshotID string `json:"snapshot_id,omitempty"`
+	// SnapshotTarget is what was snapshotted; SnapshotInferred is true when
+	// it was auto-inferred from the binds and must be re-checked for
+	// sharing before a restore.
+	SnapshotTarget   string `json:"snapshot_target,omitempty"`
+	SnapshotInferred bool   `json:"snapshot_inferred,omitempty"`
 	// RestartPolicy is the old container's policy before the update
 	// cleared it; recovery puts it back when it starts the old container.
 	RestartPolicy docker.RestartPolicy `json:"restart_policy"`

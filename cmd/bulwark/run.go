@@ -226,6 +226,14 @@ Flags:`)
 			// only opens now; rebuild the logger from the merged config so it
 			// applies (later changes still need a restart).
 			logger = newLoggerWithOverrides(stderr, loaded, cs, *verbose)
+			if loaded == nil {
+				if sections := dashboardSections(cs.Settings()); len(sections) > 0 {
+					// Before this release these were stored but ignored
+					// without --config; say so now that they take effect.
+					logger.Warn("run: no --config: dashboard settings apply over the built-in defaults",
+						"sections", strings.Join(sections, ","))
+				}
+			}
 		}
 	}
 	// Resolve the startup schedule from the file config merged with the
@@ -353,7 +361,7 @@ Flags:`)
 		effective := loaded
 		effectiveClassifier := cfg
 		if configStore != nil {
-			effective = loaded.WithUISettings(configStore.Settings().ToUISettings())
+			effective = withDashboardSettings(loaded, configStore)
 			effectiveClassifier = effective.ClassifierConfig()
 		}
 		// Health settings: push the merged health.* values onto the
@@ -554,9 +562,7 @@ Flags:`)
 			if schedulerSetCron == nil || configStore == nil {
 				return
 			}
-			reloadSchedule(&schedMu, func() *config.Config {
-				return loaded.WithUISettings(configStore.Settings().ToUISettings())
-			}, schedFlags, &activeSched, schedulerSetCron, logger)
+			reloadDashboardSchedule(&schedMu, loaded, configStore, schedFlags, &activeSched, schedulerSetCron, logger)
 		},
 	}
 	srv := api.NewServer(*listen, diun, state, api.DefaultRateLimiter(), metrics, logger)
@@ -790,13 +796,43 @@ func resolveSchedule(cfg *config.Config, cronFlagSet, intervalFlagSet bool, cron
 // resolveStartupSchedule resolves the schedule the daemon starts with from the
 // raw flag state, the file config and the dashboard (configstore) override.
 func resolveStartupSchedule(loaded *config.Config, cs *configstore.Store, f scheduleFlags) (string, time.Duration) {
-	if loaded == nil {
-		return f.cron, f.interval
+	return resolveSchedule(withDashboardSettings(loaded, cs), f.cronSet, f.intervalSet, f.cron, f.interval)
+}
+
+// withDashboardSettings layers the dashboard (configstore) settings onto the
+// file config. Without --config they layer onto the built-in defaults, the
+// same base the settings API validates them against; a nil base used to
+// drop them silently (schedule) or panic the first scan (classifier).
+// With no configstore it returns loaded unchanged.
+func withDashboardSettings(loaded *config.Config, cs *configstore.Store) *config.Config {
+	if cs == nil {
+		return loaded
 	}
-	if cs != nil {
-		loaded = loaded.WithUISettings(cs.Settings().ToUISettings())
+	base := loaded
+	if base == nil {
+		base = config.Defaults()
 	}
-	return resolveSchedule(loaded, f.cronSet, f.intervalSet, f.cron, f.interval)
+	return base.WithUISettings(cs.Settings().ToUISettings())
+}
+
+// dashboardSections names the settings sections the dashboard overrides
+// that a daemon without --config used to ignore (logging was always
+// applied, by newLoggerWithOverrides).
+func dashboardSections(o configstore.SettingsOverride) []string {
+	var out []string
+	if o.Schedule != nil {
+		out = append(out, "schedule")
+	}
+	if o.Classification != nil {
+		out = append(out, "classification")
+	}
+	if o.Health != nil {
+		out = append(out, "health")
+	}
+	if o.Snapshots != nil {
+		out = append(out, "snapshots")
+	}
+	return out
 }
 
 // scheduleFlags is the command-line schedule state captured at startup, so a
@@ -811,6 +847,13 @@ type scheduleFlags struct {
 type activeSchedule struct {
 	cron     string
 	interval time.Duration
+}
+
+// reloadDashboardSchedule re-resolves the schedule after a dashboard edit,
+// from the config file (or the built-in defaults without one) merged with
+// the configstore.
+func reloadDashboardSchedule(mu *sync.Mutex, loaded *config.Config, cs *configstore.Store, f scheduleFlags, active *activeSchedule, setCron func(*scheduler.CronSchedule), logger *slog.Logger) {
+	reloadSchedule(mu, func() *config.Config { return withDashboardSettings(loaded, cs) }, f, active, setCron, logger)
 }
 
 // reloadSchedule applies a dashboard/config change to the running scheduler.

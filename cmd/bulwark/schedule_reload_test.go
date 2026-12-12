@@ -173,3 +173,24 @@ func TestResolveStartupSchedule_FlagBeatsDashboard(t *testing.T) {
 		t.Errorf("dashboard cron not applied without flags: %q", cron)
 	}
 }
+
+// Without --config a dashboard cron edit hot-reloads a cron scheduler,
+// like it does with a config file.
+func TestReloadDashboardSchedule_WithoutConfig(t *testing.T) {
+	cs, err := configstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cron := "0 5 * * *"
+	if err := cs.SetSettings(configstore.SettingsOverride{Schedule: &configstore.ScheduleOverride{CheckCron: &cron}}); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	act := activeSchedule{cron: "0 3 * * *"}
+	reloadDashboardSchedule(&sync.Mutex{}, nil, cs, scheduleFlags{}, &act,
+		func(c *scheduler.CronSchedule) { got = append(got, c.String()) },
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if len(got) != 1 || act.cron != cron {
+		t.Fatalf("setCron calls = %v, active = %q; want the dashboard cron %q hot-reloaded", got, act.cron, cron)
+	}
+}

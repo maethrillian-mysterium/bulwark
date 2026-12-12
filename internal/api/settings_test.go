@@ -105,6 +105,36 @@ func TestStateAPI_PatchClassification_RejectsBadRisk(t *testing.T) {
 	}
 }
 
+// Without a config file the daemon runs on the built-in defaults plus the
+// dashboard overrides; /effective shows that instead of a 503.
+func TestStateAPI_GetEffectiveConfigWithoutLoadedConfig(t *testing.T) {
+	h, cs := newStateHandlerWithConfigStore(t)
+	h.LoadedConfig = nil
+	srv := newStateServer(t, h)
+	if _, err := cs.PatchSection("classification", []byte(`{"policies":{"major":"safe"}}`), json.Unmarshal); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := srv.Client().Get(srv.URL + "/api/v1/config/effective")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var body struct {
+		Config map[string]any `json:"config"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	cls, _ := body.Config["classification"].(map[string]any)
+	policies, _ := cls["policies"].(map[string]any)
+	if policies["major"] != "safe" || policies["patch"] == nil {
+		t.Fatalf("policies = %v, want defaults with major overridden to safe", policies)
+	}
+}
+
 func TestStateAPI_GetEffectiveConfigAppliesOverride(t *testing.T) {
 	h, cs := newStateHandlerWithConfigStore(t)
 	srv := newStateServer(t, h)

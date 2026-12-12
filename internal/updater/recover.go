@@ -214,8 +214,20 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		return needsHuman("the old container %s is running again although the update had stopped it; nothing was changed", old.Name)
 	}
 
+	// The same guard an in-process rollback uses: an auto-inferred target
+	// may be shared by a container started since the snapshot.
+	var restoreGuard func(context.Context) error
+	if e.SnapshotInferred && e.SnapshotTarget != "" {
+		restoreGuard = func(ctx context.Context) error {
+			insp, err := u.Docker.InspectContainer(ctx, e.OldID)
+			if err != nil || insp == nil {
+				return fmt.Errorf("snapshot auto-infer: cannot re-check %s for sharing: inspect old container: %v", e.SnapshotTarget, err)
+			}
+			return u.recheckInferredTarget(ctx, insp, e.SnapshotTarget)
+		}
+	}
 	rollback := func(newID string, newRan bool) Recovery {
-		err := u.rollbackPreserved(e.OldID, e.Container, preserved, newID, newRan, e.SnapshotID, hctx, "", nil, e.RestartPolicy, logger)
+		err := u.rollbackPreserved(e.OldID, e.Container, preserved, newID, newRan, e.SnapshotID, restoreGuard, hctx, "", nil, e.RestartPolicy, logger)
 		if err != nil {
 			r.Action = RecoveryFailed
 			r.Err = fmt.Errorf("%w: %w", ErrRollbackFailed, err)

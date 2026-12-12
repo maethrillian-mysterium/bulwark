@@ -338,11 +338,9 @@ const implementedSnapshotBackends = "zfs, btrfs, restic, proxmox"
 // base. This is how the UI-editable Proxmox token reaches the
 // backend without ever appearing in bulwark.yaml.
 func buildSnapshotBackendStrict(loaded *config.Config, cs *configstore.Store, logger *slog.Logger) (snapshot.Backend, error) {
+	loaded = withDashboardSettings(loaded, cs)
 	if loaded == nil {
 		return nil, nil
-	}
-	if cs != nil {
-		loaded = loaded.WithUISettings(cs.Settings().ToUISettings())
 	}
 	name := strings.ToLower(strings.TrimSpace(loaded.Snapshots.Backend))
 	var b snapshot.Backend
