@@ -131,17 +131,26 @@ remembered.
 
 A check that cannot run never releases a hold. Every `--apply` cycle (not a
 dry-run) records in `<data-dir>/stack-holds.json` which containers it held
-(trust-gate block, snapshot hold, unusable labels, a failed update,
-crash-looping) and why. In a later cycle where such a container's own scan
-errors, it keeps holding its compose project and its `bulwark.depends-on`
-dependents, whatever changed since (a new approval, a fixed label): only a
-cycle where its scan succeeds and nothing holds it clears the record.
-Recreating or renaming it releases nothing (a record matches by container ID
-or name). An unreadable or damaged file holds every container whose scan
-errors and is never overwritten; restore or delete it after review. A record
-that cannot be written is held in memory until restart. A container that was
-held once and whose registry lookup now always fails therefore keeps its stack
-held until the lookup works again or it leaves the project.
+and why: a trust-gate block, a snapshot hold, unusable labels, a failed
+update, or an update the updater refused without touching anything
+(verify-before-pull, shared-network dependents). In a later cycle where such a
+container's own scan errors, it keeps holding its compose project and its
+`bulwark.depends-on` dependents, whatever changed since (a new approval, a
+fixed label). Only a cycle where its scan succeeds and nothing holds it clears
+the record; so does marking it `bulwark.monitor-only`, which never holds
+anything. A crash-looping container holds its stack live for as long as it
+crash-loops and is not recorded, and a crash-loop cycle keeps an earlier
+record as it is. A record matches the container's ID, or its name in the same
+compose project, so recreating it releases nothing. Writers in different
+processes serialise on `stack-holds.lock`, and a clear never drops a hold
+recorded after its own evaluation started. An unreadable or damaged file holds
+every container whose scan errors and is never overwritten; restore or delete
+it after review (deleting it releases every remembered hold). A record that
+cannot be written is held in memory until the process exits, which for a
+one-shot `scan --apply` is the end of that run. A container that was held and
+whose registry lookup now always fails (a locally built image) therefore keeps
+its stack and its dependents held until the lookup works again, until it is
+recreated in another compose project, or until the file is cleared.
 
 ## 4. Configuration reference
 

@@ -30,24 +30,34 @@ import (
 // StackHoldRecord is the persisted form of one held container.
 type StackHoldRecord struct {
 	// ContainerID and ContainerName identify the container; at least one is
-	// required. A record matches a container with the same ID OR the same
-	// name, so a recreated container (new ID, same name) keeps its hold.
-	ContainerID    string    `json:"container_id,omitempty"`
-	ContainerName  string    `json:"container_name"`
-	ComposeProject string    `json:"compose_project,omitempty"`
-	RegistryDigest string    `json:"registry_digest,omitempty"`
-	Reason         string    `json:"reason"`
-	HeldAt         time.Time `json:"held_at"`
+	// required. A record matches a container with the same ID, or the same
+	// name in the same compose project, so a recreated container (new ID,
+	// same name) keeps its hold.
+	ContainerID    string `json:"container_id,omitempty"`
+	ContainerName  string `json:"container_name"`
+	ComposeProject string `json:"compose_project,omitempty"`
+	RegistryDigest string `json:"registry_digest,omitempty"`
+	// Kind names the hold's source (the apply phase's own vocabulary), so a
+	// reader can tell a hold that depends on the registry scan from one the
+	// current cycle re-checked without it.
+	Kind   string    `json:"kind,omitempty"`
+	Reason string    `json:"reason"`
+	HeldAt time.Time `json:"held_at"`
 }
 
 // StackHoldRef names a container whose hold is cleared.
 type StackHoldRef struct {
-	ContainerID   string
-	ContainerName string
+	ContainerID    string
+	ContainerName  string
+	ComposeProject string
 }
 
-func (r StackHoldRecord) matches(id, name string) bool {
-	return (id != "" && r.ContainerID == id) || (name != "" && r.ContainerName == name)
+// Matches reports whether r is the hold of the container with the given ID,
+// or with the given name in the same compose project ("" for none). A
+// container recreated under its name keeps its hold; an unrelated container
+// that reuses the name in another project does not inherit it.
+func (r StackHoldRecord) Matches(id, name, project string) bool {
+	return (id != "" && r.ContainerID == id) || (name != "" && r.ContainerName == name && r.ComposeProject == project)
 }
 
 const stackHoldsSchemaVersion = 1
@@ -88,13 +98,15 @@ func (s *Store) loadHolds() ([]StackHoldRecord, error) {
 }
 
 // UpdateStackHolds applies one apply phase's evaluation in a single
-// load-modify-write: every record matching a cleared container is removed,
-// then every held container's record replaces any record matching it. A
-// container not named in either keeps its record. A nil receiver is a no-op.
+// load-modify-write: every record matching a cleared container and held
+// before clearBefore (when the evaluation started) is removed, so a newer
+// hold written by another process meanwhile survives; then every held
+// container's record replaces any record matching it. A container not named
+// in either keeps its record. A nil receiver is a no-op.
 //
 // The read is fail closed: an unreadable or damaged file is an error and is
 // NOT overwritten (overwriting would silently drop the holds it holds).
-func (s *Store) UpdateStackHolds(held []StackHoldRecord, cleared []StackHoldRef) error {
+func (s *Store) UpdateStackHolds(held []StackHoldRecord, cleared []StackHoldRef, clearBefore time.Time) error {
 	if s == nil {
 		return nil
 	}
@@ -114,28 +126,7 @@ func (s *Store) UpdateStackHolds(held []StackHoldRecord, cleared []StackHoldRef)
 	if err != nil {
 		return err
 	}
-	drop := func(id, name string) {
-		kept := entries[:0]
-		for _, e := range entries {
-			if !e.matches(id, name) {
-				kept = append(kept, e)
-			}
-		}
-		entries = kept
-	}
-	for _, c := range cleared {
-		if c.ContainerID == "" && c.ContainerName == "" {
-			continue
-		}
-		drop(c.ContainerID, c.ContainerName)
-	}
-	for _, h := range held {
-		drop(h.ContainerID, h.ContainerName)
-		if h.HeldAt.IsZero() {
-			h.HeldAt = time.Now().UTC()
-		}
-		entries = append(entries, h)
-	}
+	entries = ApplyStackHolds(entries, held, cleared, clearBefore)
 	sort.SliceStable(entries, func(i, j int) bool { return entries[i].HeldAt.After(entries[j].HeldAt) })
 	data, err := json.MarshalIndent(stackHoldsFile{Version: stackHoldsSchemaVersion, Entries: entries}, "", "  ")
 	if err != nil {
@@ -144,11 +135,44 @@ func (s *Store) UpdateStackHolds(held []StackHoldRecord, cleared []StackHoldRef)
 	return writeAtomic(s.holdsPath(), data, 0o600)
 }
 
+// ApplyStackHolds is UpdateStackHolds' merge on an in-memory list (also used
+// by the apply phase's in-process backstop). It returns the new list.
+func ApplyStackHolds(entries, held []StackHoldRecord, cleared []StackHoldRef, clearBefore time.Time) []StackHoldRecord {
+	out := append([]StackHoldRecord(nil), entries...)
+	drop := func(id, name, project string, onlyBefore time.Time) {
+		kept := out[:0]
+		for _, e := range out {
+			if e.Matches(id, name, project) && (onlyBefore.IsZero() || e.HeldAt.Before(onlyBefore)) {
+				continue
+			}
+			kept = append(kept, e)
+		}
+		out = kept
+	}
+	for _, c := range cleared {
+		if c.ContainerID == "" && c.ContainerName == "" {
+			continue
+		}
+		if clearBefore.IsZero() {
+			continue // no evaluation time: nothing can be shown older, keep it
+		}
+		drop(c.ContainerID, c.ContainerName, c.ComposeProject, clearBefore)
+	}
+	for _, h := range held {
+		drop(h.ContainerID, h.ContainerName, h.ComposeProject, time.Time{})
+		if h.HeldAt.IsZero() {
+			h.HeldAt = time.Now().UTC()
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
 // StackHoldsForContainer returns every hold recorded for the container with
-// the given ID or name (either matching is enough), newest first. A non-nil
+// the given ID, or name in the given compose project, newest first. A non-nil
 // error means the state is UNKNOWN; callers must hold. A nil receiver
 // returns (nil, nil).
-func (s *Store) StackHoldsForContainer(id, name string) ([]StackHoldRecord, error) {
+func (s *Store) StackHoldsForContainer(id, name, project string) ([]StackHoldRecord, error) {
 	if s == nil || (id == "" && name == "") {
 		return nil, nil
 	}
@@ -158,7 +182,7 @@ func (s *Store) StackHoldsForContainer(id, name string) ([]StackHoldRecord, erro
 	}
 	var out []StackHoldRecord
 	for _, e := range entries {
-		if e.matches(id, name) {
+		if e.Matches(id, name, project) {
 			out = append(out, e)
 		}
 	}

@@ -7,8 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ranklancer/bulwark/internal/api"
+	"github.com/ranklancer/bulwark/internal/classifier"
+	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/updater"
@@ -44,6 +48,8 @@ func holdThenError(t *testing.T, st *store.Store, appLabels map[string]string, f
 	if oc := out["db"]; !oc.StackSkipped {
 		t.Fatalf("cycle 1: db must be stack-skipped, got %+v", out)
 	}
+	// A restart between the cycles: only the file can carry the hold.
+	unrecordedHolds.reset()
 	results2, stub2 := stackFixture(appLabels)
 	results2 = erroredApp(results2)
 	upd2 := &updater.Updater{Docker: stub2, Logger: quietLogger()}
@@ -70,11 +76,15 @@ func TestU10o_ErroredScanKeepsNonFailureHold(t *testing.T) {
 			if len(pulls) != 0 {
 				t.Fatalf("nothing in a held stack may be pulled, pulled %v", pulls)
 			}
-			// The urgent-only subset outside the window carries app along.
+			// The urgent-only subset outside the window and a per-image
+			// trigger for db both carry app along.
 			results, _ := stackFixture(tc.labels)
 			results = erroredApp(results)
 			if sub := withFailedHolds(results[1:], results, st, scanGate()); len(sub) != 2 {
 				t.Fatalf("the urgent subset must carry the held app along, got %d", len(sub))
+			}
+			if sub := withPeerHolds(results[1:], results, st, scanGate()); len(sub) != 2 {
+				t.Fatalf("a per-image trigger for db must carry the held app along, got %d", len(sub))
 			}
 		})
 	}
@@ -97,6 +107,7 @@ func TestU10o_ErroredScanHoldKeepsDependsOnDependent(t *testing.T) {
 	if !out["app"].Blocked {
 		t.Fatalf("cycle 1: app must be held, got %+v", out)
 	}
+	unrecordedHolds.reset()
 	results2, stub2 := stackFixture(nil)
 	strip(results2)
 	results2 = erroredApp(results2)
@@ -120,7 +131,7 @@ func TestU10o_CleanEvaluationClearsHold(t *testing.T) {
 	if !out2["app"].Success {
 		t.Fatalf("cycle 2: app must apply, got %+v", out2)
 	}
-	holds, err := st.StackHoldsForContainer("app-id", "app")
+	holds, err := st.StackHoldsForContainer("app-id", "app", "media")
 	if err != nil || len(holds) != 0 {
 		t.Fatalf("a clean evaluation must clear app's hold, got %v %v", holds, err)
 	}
@@ -136,6 +147,7 @@ func TestU10o_CleanEvaluationClearsHold(t *testing.T) {
 func TestU10o_HoldSurvivesRepeatedErroredScans(t *testing.T) {
 	st := openStore(t)
 	holdThenError(t, st, nil, vulnGate("app"))
+	unrecordedHolds.reset()
 	results, stub := stackFixture(nil)
 	results = erroredApp(results)
 	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
@@ -151,7 +163,7 @@ func TestU10o_DryRunDoesNotTouchMemory(t *testing.T) {
 	pinResults(t, st, results)
 	upd := &updater.Updater{Docker: stub, Logger: quietLogger()}
 	applyEligibleDryRun(context.Background(), results, upd, st, quietLogger(), vulnGate("app"), nil)
-	if holds, err := st.StackHoldsForContainer("app-id", "app"); err != nil || len(holds) != 0 {
+	if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 0 {
 		t.Fatalf("dry-run must not record a hold, got %v %v", holds, err)
 	}
 	if _, err := os.Stat(filepath.Join(st.DataDir, "stack-holds.json")); !os.IsNotExist(err) {
@@ -161,7 +173,7 @@ func TestU10o_DryRunDoesNotTouchMemory(t *testing.T) {
 	applyEligibleUpdates(context.Background(), results, upd, st, nil, quietLogger(), vulnGate("app"), api.NewMetrics(), nil)
 	results2, stub2 := stackFixture(nil)
 	applyEligibleDryRun(context.Background(), results2, &updater.Updater{Docker: stub2, Logger: quietLogger()}, st, quietLogger(), scanGate(), nil)
-	if holds, err := st.StackHoldsForContainer("app-id", "app"); err != nil || len(holds) != 1 {
+	if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 1 {
 		t.Fatalf("dry-run must not clear a hold, got %v %v", holds, err)
 	}
 }
@@ -199,7 +211,13 @@ func TestU10o_UnwritableMemoryHoldsInProcess(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(st.DataDir, "stack-holds.lock"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	out, pulls := holdThenError(t, st, nil, vulnGate("app"))
+	results, stub := stackFixture(nil)
+	pinResults(t, st, results)
+	applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), vulnGate("app"), api.NewMetrics(), nil)
+	results2, stub2 := stackFixture(nil)
+	results2 = erroredApp(results2)
+	out := applyEligibleUpdates(context.Background(), results2, &updater.Updater{Docker: stub2, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	pulls := stub2.pullOrder
 	if _, err := os.Stat(filepath.Join(st.DataDir, "stack-holds.json")); !os.IsNotExist(err) {
 		t.Fatalf("test setup: the write was supposed to fail: %v", err)
 	}
@@ -214,11 +232,135 @@ func TestU10o_HoldFollowsName(t *testing.T) {
 	results, stub := stackFixture(nil)
 	pinResults(t, st, results)
 	applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), vulnGate("app"), api.NewMetrics(), nil)
+	unrecordedHolds.reset() // restart: only the file can carry the hold
 	results2, _ := stackFixture(nil)
 	results2 = erroredApp(results2)
 	results2[0].Container.ID = "app-id-recreated"
 	why := erroredScanHold(results2[0], st, scanGate(), newScanHistory(st))
 	if !strings.Contains(why, "held when last evaluated") {
 		t.Fatalf("recreated app must stay held, got %q", why)
+	}
+}
+
+// Unusable labels are a hold that carries across an errored scan too.
+func TestU10o_LabelHoldCarries(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	results[0].LabelProblems = []string{"bulwark.risk: unknown value"}
+	pinResults(t, st, results)
+	applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	unrecordedHolds.reset()
+	results2, stub2 := stackFixture(nil)
+	results2 = erroredApp(results2)
+	out := applyEligibleUpdates(context.Background(), results2, &updater.Updater{Docker: stub2, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if oc := out["db"]; !oc.StackSkipped || oc.StackPeer != "app" {
+		t.Fatalf("db must stay behind app's label hold, got %+v", out)
+	}
+}
+
+// Review round 1, major 1: a phase-2 hold (the updater's verify-before-pull
+// refused the image, nothing touched) is remembered too, not cleared. db
+// applies first (dependency order); its refusal stack-skips app.
+func TestU10o_VerifyBeforePullHoldCarries(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	pinResults(t, st, results)
+	// The fixture's digests are short, so verify-before-pull refuses them as
+	// not digest-pinned: a refusal that touched nothing.
+	upd := &updater.Updater{Docker: stub, Logger: quietLogger(), Verify: scanGate()}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if oc := out["db"]; !oc.Blocked || !strings.HasPrefix(oc.HoldReason, "verify-before-pull") {
+		t.Fatalf("cycle 1: db must be held by verify-before-pull, got %+v", out)
+	}
+	unrecordedHolds.reset()
+	results2, stub2 := stackFixture(nil)
+	results2[1].Err = errors.New("registry resolve: 503")
+	results2[1].RegistryDigest, results2[1].Assessment = "", nil
+	out2 := applyEligibleUpdates(context.Background(), results2, &updater.Updater{Docker: stub2, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if oc := out2["app"]; !oc.StackSkipped || oc.StackPeer != "db" || len(stub2.pullOrder) != 0 {
+		t.Fatalf("app must stay behind db's verify-before-pull hold, got %+v pulls %v", out2, stub2.pullOrder)
+	}
+}
+
+// A hold-only peer of a per-image trigger was not evaluated: its record is
+// neither written nor cleared.
+func TestU10o_HoldOnlyPeerKeepsRecord(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	pinResults(t, st, results)
+	applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), vulnGate("app"), api.NewMetrics(), nil)
+	results2, stub2 := stackFixture(nil)
+	results2[0].HoldOnly = true
+	applyEligibleUpdates(context.Background(), results2, &updater.Updater{Docker: stub2, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 1 {
+		t.Fatalf("a hold-only peer's record must be kept, got %v %v", holds, err)
+	}
+}
+
+// scanRestarting scans app of stackFixture's project as a crash-looping
+// container (docker.include_restarting false), with an update.
+func scanRestarting(t *testing.T) scanner.Result {
+	t.Helper()
+	img := "example.com/app:1"
+	labels := map[string]string{"com.docker.compose.project": "media", "com.docker.compose.service": "app"}
+	fd := &fakeDocker{
+		containers: []docker.Container{{ID: "app-id", Name: "app", Image: img, ImageID: "sha256:lapp", State: scanner.StateRestarting, Labels: labels}},
+		images:     map[string]*docker.ImageInspect{"sha256:lapp": {RepoDigests: []string{"example.com/app@sha256:old"}}},
+	}
+	fr := &fakeRegistry{digests: map[string]string{img: "sha256:new"}}
+	sc := &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: config.Defaults()}
+	res, err := sc.Scan(context.Background(), false)
+	if err != nil || len(res) != 1 || !res[0].SkippedRestarting() {
+		t.Fatalf("want one restarting result, got %+v %v", res, err)
+	}
+	return res[0]
+}
+
+// Review round 1, major 2: a crash loop is held live while it lasts and is
+// not remembered, so a container whose lookup always fails is not frozen by
+// one crash loop; nor does a crash-loop cycle clear an earlier hold.
+func TestU10o_CrashLoopIsNotRememberedAndClearsNothing(t *testing.T) {
+	t.Run("no record", func(t *testing.T) {
+		st := openStore(t)
+		results, stub := stackFixture(nil)
+		results[0] = scanRestarting(t)
+		pinResults(t, st, results)
+		out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+		if oc := out["db"]; !oc.StackSkipped {
+			t.Fatalf("a crash-looping app holds db live, got %+v", out)
+		}
+		unrecordedHolds.reset()
+		results2, _ := stackFixture(nil)
+		results2 = erroredApp(results2)
+		if why := erroredScanHold(results2[0], st, scanGate(), newScanHistory(st)); why != "" {
+			t.Fatalf("a past crash loop must not hold an errored scan: %s", why)
+		}
+	})
+	t.Run("keeps an earlier hold", func(t *testing.T) {
+		st := openStore(t)
+		results, stub := stackFixture(nil)
+		pinResults(t, st, results)
+		applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), vulnGate("app"), api.NewMetrics(), nil)
+		results2, stub2 := stackFixture(nil)
+		results2[0] = scanRestarting(t)
+		applyEligibleUpdates(context.Background(), results2, &updater.Updater{Docker: stub2, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+		if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 1 {
+			t.Fatalf("a crash-loop cycle must keep the earlier hold, got %v %v", holds, err)
+		}
+	})
+}
+
+// Review round 1, minor 5: a clear computed before another process recorded
+// a newer hold does not drop that hold.
+func TestU10o_ClearDoesNotDropNewerHold(t *testing.T) {
+	st := openStore(t)
+	evalStart := time.Now().UTC()
+	if err := st.UpdateStackHolds([]store.StackHoldRecord{{ContainerID: "app-id", ContainerName: "app", ComposeProject: "media", Reason: "gate", HeldAt: evalStart.Add(time.Second)}}, nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	results, _ := stackFixture(nil)
+	rememberHolds(st, results, nil, evalStart, quietLogger())
+	if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 1 {
+		t.Fatalf("a hold newer than the evaluation must survive its clear, got %v %v", holds, err)
 	}
 }
