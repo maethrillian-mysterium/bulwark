@@ -87,8 +87,9 @@ func TestShoutrrrUrgentBypassesThreads(t *testing.T) {
 		t.Errorf("routine slack message must stay in the thread: %s", rev.Body)
 	}
 	dc := "discord://" + tokDiscord + "@" + idDiscord + "?thread_id=555"
-	if f := run(dc, testEvent(types.ActionFailed, types.RiskReview)); strings.Contains(f.URI, "thread_id") {
-		t.Errorf("discord failure must post to the channel root: %s", f.URI)
+	// Kept for failures: forum-channel webhooks reject posts without it.
+	if f := run(dc, testEvent(types.ActionFailed, types.RiskReview)); !strings.Contains(f.URI, "thread_id=555") {
+		t.Errorf("discord failure must keep the thread: %s", f.URI)
 	}
 	if r := run(dc, testEvent(types.ActionNeedsReview, types.RiskReview)); !strings.Contains(r.URI, "thread_id=555") {
 		t.Errorf("routine discord message keeps the thread: %s", r.URI)

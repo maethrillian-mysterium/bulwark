@@ -82,9 +82,10 @@ func parseDiscord(u *url.URL) (*ShoutrrrChannel, error) {
 			return c.fail("marshal: %v", err)
 		}
 		target := "https://discord.com/api/webhooks/" + url.PathEscape(id) + "/" + url.PathEscape(token)
-		// Urgent events go to the channel root: a thread post only notifies
-		// thread members, which could bury a failure alarm.
-		if thread != "" && !m.Urgent {
+		// thread_id is kept for every event, failures included: a webhook on a
+		// forum or media channel rejects a post without it (HTTP 400, code
+		// 220001), which would drop exactly the alarms that matter most.
+		if thread != "" {
 			target += "?thread_id=" + url.QueryEscape(thread)
 		}
 		req, err := c.newReq(ctx, "POST", target, "application/json", body)

@@ -195,8 +195,10 @@ func (c *ShoutrrrChannel) fail(format string, a ...any) error {
 const maxScrubbedBody = 64 * 1024
 
 // readScrubbed reads up to limit bytes of resp plus the longest secret form,
-// then scrubs the whole buffer: a secret straddling the end of the buffer can
-// only leave a partial beyond the first limit bytes, which callers never use.
+// scrubs the whole buffer, cuts it to limit, then masks any trailing text that
+// is the start of a secret form. Replacements shorten the buffer, so the start
+// of a secret straddling the read end can be pulled inside limit; the final
+// trailing-prefix pass removes it.
 func (c *ShoutrrrChannel) readScrubbed(resp *http.Response, limit int) string {
 	longest := 0
 	for _, v := range c.scrubVariants() {
@@ -207,7 +209,25 @@ func (c *ShoutrrrChannel) readScrubbed(resp *http.Response, limit int) string {
 	if len(s) > limit {
 		s = s[:limit]
 	}
-	return s
+	return maskSecretPrefixTail(s, c.scrubVariants())
+}
+
+// maskSecretPrefixTail replaces a suffix of s that is a proper prefix of any
+// variant (at least 3 bytes) with "***".
+func maskSecretPrefixTail(s string, variants []string) string {
+	cut := len(s)
+	for _, v := range variants {
+		for k := min(len(v)-1, len(s)); k >= 3; k-- {
+			if strings.HasSuffix(s, v[:k]) {
+				cut = min(cut, len(s)-k)
+				break
+			}
+		}
+	}
+	if cut == len(s) {
+		return s
+	}
+	return s[:cut] + "***"
 }
 
 // do performs req and returns the (bounded) response snippet and status.

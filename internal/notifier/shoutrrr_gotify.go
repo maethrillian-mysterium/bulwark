@@ -26,8 +26,13 @@ func parseGotify(u *url.URL) (*ShoutrrrChannel, error) {
 	if err := checkParams(q, "priority", "disabletls"); err != nil {
 		return nil, err
 	}
-	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
-	token := segs[len(segs)-1]
+	// Split the escaped path so an encoded "?" or "/" in the prefix stays
+	// encoded in the request URL; only the token is decoded.
+	segs := strings.Split(strings.Trim(u.EscapedPath(), "/"), "/")
+	token, err := url.PathUnescape(segs[len(segs)-1])
+	if err != nil {
+		return nil, fmt.Errorf("the application token is not valid path text")
+	}
 	if token == "" {
 		return nil, fmt.Errorf("the application token is the last path segment")
 	}

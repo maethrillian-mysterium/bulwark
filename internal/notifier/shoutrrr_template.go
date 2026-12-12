@@ -68,10 +68,41 @@ func newShoutrrrView(e Event) ShoutrrrView {
 }
 
 // errTemplateFuncOut is returned by any func whose result would exceed
-// maxTemplateOut. Every func checks its result size before (replace) or right
-// after (others) producing it, and its inputs are already bounded, so chained
-// calls cannot amplify memory.
+// maxTemplateOut. Variadic funcs check the summed size of their string
+// arguments BEFORE formatting (argsTooLong), and every func checks its result
+// after, so a call with thousands of large arguments fails fast instead of
+// allocating the whole string first.
 var errTemplateFuncOut = errors.New("template function result too long")
+
+// argsTooLong reports whether the string-like arguments of a variadic func sum
+// past maxTemplateOut. Non-string values in the view (bools, ints) are small.
+func argsTooLong(a []any) bool {
+	n := 0
+	for _, v := range a {
+		switch x := v.(type) {
+		case string:
+			n += len(x)
+		case fmt.Stringer:
+			n += len(x.String())
+		default:
+			n += 32
+		}
+		if n > maxTemplateOut {
+			return true
+		}
+	}
+	return false
+}
+
+// variadic wraps a variadic formatter with the argument and output caps.
+func variadic(f func(...any) string) func(...any) (string, error) {
+	return func(a ...any) (string, error) {
+		if argsTooLong(a) {
+			return "", errTemplateFuncOut
+		}
+		return capOut(f(a...))
+	}
+}
 
 func capOut(s string) (string, error) {
 	if len(s) > maxTemplateOut {
@@ -148,13 +179,16 @@ var shoutrrrFuncs = template.FuncMap{
 		if err := checkFormat(format); err != nil {
 			return "", err
 		}
+		if len(format) > maxTemplateOut || argsTooLong(a) {
+			return "", errTemplateFuncOut
+		}
 		return capOut(fmt.Sprintf(format, a...))
 	},
-	"print":    func(a ...any) (string, error) { return capOut(fmt.Sprint(a...)) },
-	"println":  func(a ...any) (string, error) { return capOut(fmt.Sprintln(a...)) },
-	"html":     func(a ...any) (string, error) { return capOut(template.HTMLEscaper(a...)) },
-	"js":       func(a ...any) (string, error) { return capOut(template.JSEscaper(a...)) },
-	"urlquery": func(a ...any) (string, error) { return capOut(template.URLQueryEscaper(a...)) },
+	"print":    variadic(fmt.Sprint),
+	"println":  variadic(fmt.Sprintln),
+	"html":     variadic(template.HTMLEscaper),
+	"js":       variadic(template.JSEscaper),
+	"urlquery": variadic(template.URLQueryEscaper),
 }
 
 type shoutrrrTemplates struct {

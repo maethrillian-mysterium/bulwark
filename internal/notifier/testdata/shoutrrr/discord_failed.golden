@@ -1,4 +1,4 @@
-POST /api/webhooks/<discord_id>/<discord_token>
+POST /api/webhooks/<discord_id>/<discord_token>?thread_id=555
 TARGET https://discord.com/api/webhooks/<discord_id>/<discord_token>
 Content-Type: application/json
 

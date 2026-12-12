@@ -533,8 +533,8 @@ CRAMMD5 all refuse a clear channel). Redirects are never followed. Titles come f
 Notes: Telegram `chat_id:thread_id` (topic) targets are not supported and are a
 startup error (`chats` takes plain ids or `@channel`). A generic URL without
 `template=json` sends plain text as `title\n\nbody`. For failures, a Slack
-`thread_ts` reply is also broadcast to the channel (`reply_broadcast`) and a
-Discord `thread_id` is ignored so the alarm lands in the channel root.
+`thread_ts` reply is also broadcast to the channel (`reply_broadcast`). A Discord `thread_id` is kept for failures too, because a
+forum-channel webhook refuses posts without one.
 
 **Failures always alarm.** Rolled-back, failed and trust-gate-blocked events
 bypass `min_level` and are sent at the service's highest urgency whatever the
