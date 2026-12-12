@@ -68,41 +68,10 @@ func newShoutrrrView(e Event) ShoutrrrView {
 }
 
 // errTemplateFuncOut is returned by any func whose result would exceed
-// maxTemplateOut. Variadic funcs check the summed size of their string
-// arguments BEFORE formatting (argsTooLong), and every func checks its result
-// after, so a call with thousands of large arguments fails fast instead of
-// allocating the whole string first.
+// maxTemplateOut. Each helper takes at most a few bounded strings (fields are
+// capped at maxViewText runes, results at maxTemplateOut), so no single call
+// can allocate much before the check; replace checks before allocating.
 var errTemplateFuncOut = errors.New("template function result too long")
-
-// argsTooLong reports whether the string-like arguments of a variadic func sum
-// past maxTemplateOut. Non-string values in the view (bools, ints) are small.
-func argsTooLong(a []any) bool {
-	n := 0
-	for _, v := range a {
-		switch x := v.(type) {
-		case string:
-			n += len(x)
-		case fmt.Stringer:
-			n += len(x.String())
-		default:
-			n += 32
-		}
-		if n > maxTemplateOut {
-			return true
-		}
-	}
-	return false
-}
-
-// variadic wraps a variadic formatter with the argument and output caps.
-func variadic(f func(...any) string) func(...any) (string, error) {
-	return func(a ...any) (string, error) {
-		if argsTooLong(a) {
-			return "", errTemplateFuncOut
-		}
-		return capOut(f(a...))
-	}
-}
 
 func capOut(s string) (string, error) {
 	if len(s) > maxTemplateOut {
@@ -116,30 +85,9 @@ func capped(f func(string) string) func(string) (string, error) {
 	return func(s string) (string, error) { return capOut(f(s)) }
 }
 
-// checkFormat refuses printf verbs with a '*' or a width/precision above 1000:
-// "%2000000000s" would otherwise allocate gigabytes before any cap applies.
-func checkFormat(format string) error {
-	n := 0
-	for i := 0; i < len(format); i++ {
-		c := format[i]
-		switch {
-		case c == '*':
-			return errors.New("printf: '*' width is not supported")
-		case c >= '0' && c <= '9':
-			n = n*10 + int(c-'0')
-			if n > 1000 {
-				return errors.New("printf: width or precision too large")
-			}
-			continue
-		}
-		n = 0
-	}
-	return nil
-}
-
 // shoutrrrFuncs are pure string helpers: no env, file, network or time access.
-// printf/print/println/html/js/urlquery override the builtins of the same name
-// so their output is capped too.
+// The formatting built-ins (printf, print, html...) are rejected at parse
+// time; see formattingFuncs.
 var shoutrrrFuncs = template.FuncMap{
 	"upper":      capped(strings.ToUpper),
 	"lower":      capped(strings.ToLower),
@@ -175,20 +123,6 @@ var shoutrrrFuncs = template.FuncMap{
 		return capOut(s)
 	},
 	"quote": func(s string) (string, error) { return capOut(fmt.Sprintf("%q", s)) },
-	"printf": func(format string, a ...any) (string, error) {
-		if err := checkFormat(format); err != nil {
-			return "", err
-		}
-		if len(format) > maxTemplateOut || argsTooLong(a) {
-			return "", errTemplateFuncOut
-		}
-		return capOut(fmt.Sprintf(format, a...))
-	},
-	"print":    variadic(fmt.Sprint),
-	"println":  variadic(fmt.Sprintln),
-	"html":     variadic(template.HTMLEscaper),
-	"js":       variadic(template.JSEscaper),
-	"urlquery": variadic(template.URLQueryEscaper),
 }
 
 type shoutrrrTemplates struct {
@@ -283,11 +217,35 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 // execution unbounded: {{range}} (an integer range is a CPU hazard) and
 // {{template}}/{{block}}/{{define}} (recursion, e.g. a self-calling define,
 // can run far past any output cap without writing a byte).
+// formattingFuncs are the Go template built-ins that format arbitrary values
+// (whole structs, indexed arguments, runtime-built formats). Their memory cost
+// cannot be bounded before they allocate, so templates may not use them;
+// fields print directly through the capped output writer instead.
+var formattingFuncs = map[string]bool{
+	"printf": true, "print": true, "println": true,
+	"html": true, "js": true, "urlquery": true, "call": true,
+}
+
 func rejectUnsupported(tm *template.Template) error {
 	ts := tm.Templates()
 	for _, t := range ts {
 		if t.Tree != nil && hasNode(t.Tree.Root, func(n parse.Node) bool { _, ok := n.(*parse.RangeNode); return ok }) {
 			return errors.New("{{ range }} is not supported in notification templates")
+		}
+	}
+	for _, t := range ts {
+		if t.Tree == nil {
+			continue
+		}
+		var bad string
+		if hasNode(t.Tree.Root, func(n parse.Node) bool {
+			id, ok := n.(*parse.IdentifierNode)
+			if ok && formattingFuncs[id.Ident] {
+				bad = id.Ident
+			}
+			return ok && formattingFuncs[id.Ident]
+		}) {
+			return fmt.Errorf("%s is not supported in notification templates (print fields directly, e.g. {{ .Container }})", bad)
 		}
 	}
 	for _, t := range ts {
@@ -316,11 +274,27 @@ func hasNode(n parse.Node, match func(parse.Node) bool) bool {
 			}
 		}
 	case *parse.IfNode:
-		return hasNode(n.List, match) || hasNode(n.ElseList, match)
+		return hasNode(n.Pipe, match) || hasNode(n.List, match) || hasNode(n.ElseList, match)
 	case *parse.WithNode:
-		return hasNode(n.List, match) || hasNode(n.ElseList, match)
+		return hasNode(n.Pipe, match) || hasNode(n.List, match) || hasNode(n.ElseList, match)
 	case *parse.RangeNode:
-		return hasNode(n.List, match) || hasNode(n.ElseList, match)
+		return hasNode(n.Pipe, match) || hasNode(n.List, match) || hasNode(n.ElseList, match)
+	case *parse.ActionNode:
+		return hasNode(n.Pipe, match)
+	case *parse.TemplateNode:
+		return hasNode(n.Pipe, match)
+	case *parse.PipeNode:
+		for _, c := range n.Cmds {
+			if hasNode(c, match) {
+				return true
+			}
+		}
+	case *parse.CommandNode:
+		for _, a := range n.Args {
+			if hasNode(a, match) {
+				return true
+			}
+		}
 	}
 	return false
 }

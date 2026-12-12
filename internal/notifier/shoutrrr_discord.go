@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/ranklancer/bulwark/pkg/types"
 )
@@ -40,6 +42,11 @@ func parseDiscord(u *url.URL) (*ShoutrrrChannel, error) {
 	if avatar == "" {
 		avatar = q.Get("avatarurl")
 	}
+	// Discord refuses webhook usernames containing "discord" or "clyde", or
+	// longer than 80 characters, with HTTP 400 on every post.
+	if lu := strings.ToLower(username); strings.Contains(lu, "discord") || strings.Contains(lu, "clyde") || utf8.RuneCountInString(username) > 80 {
+		return nil, fmt.Errorf("parameter \"username\" is refused by Discord (must not contain \"discord\" or \"clyde\", at most 80 characters)")
+	}
 	if thread != "" {
 		if _, err := strconv.ParseUint(thread, 10, 64); err != nil {
 			return nil, fmt.Errorf("parameter \"thread_id\" must be numeric")
@@ -70,29 +77,48 @@ func parseDiscord(u *url.URL) (*ShoutrrrChannel, error) {
 				col = 0x2488ff
 			}
 		}
-		payload := map[string]any{"embeds": []map[string]any{{"title": m.Title, "description": m.Body, "color": col}}}
-		if username != "" {
-			payload["username"] = username
+		post := func(thread, username, avatar string) (int, string, error) {
+			payload := map[string]any{"embeds": []map[string]any{{"title": m.Title, "description": m.Body, "color": col}}}
+			if username != "" {
+				payload["username"] = username
+			}
+			if avatar != "" {
+				payload["avatar_url"] = avatar
+			}
+			body, err := json.Marshal(payload)
+			if err != nil {
+				return 0, "", c.fail("marshal: %v", err)
+			}
+			target := "https://discord.com/api/webhooks/" + url.PathEscape(id) + "/" + url.PathEscape(token)
+			// thread_id is kept for every event, failures included: a webhook
+			// on a forum or media channel rejects a post without it (HTTP 400,
+			// code 220001).
+			if thread != "" {
+				target += "?thread_id=" + url.QueryEscape(thread)
+			}
+			req, err := c.newReq(ctx, "POST", target, "application/json", body)
+			if err != nil {
+				return 0, "", err
+			}
+			return c.do(req)
 		}
-		if avatar != "" {
-			payload["avatar_url"] = avatar
-		}
-		body, err := json.Marshal(payload)
-		if err != nil {
-			return c.fail("marshal: %v", err)
-		}
-		target := "https://discord.com/api/webhooks/" + url.PathEscape(id) + "/" + url.PathEscape(token)
-		// thread_id is kept for every event, failures included: a webhook on a
-		// forum or media channel rejects a post without it (HTTP 400, code
-		// 220001), which would drop exactly the alarms that matter most.
-		if thread != "" {
-			target += "?thread_id=" + url.QueryEscape(thread)
-		}
-		req, err := c.newReq(ctx, "POST", target, "application/json", body)
+		code, snippet, err := post(thread, username, avatar)
 		if err != nil {
 			return err
 		}
-		return c.expect2xx(req)
+		// An alarm refused with a 4xx (locked or deleted thread, refused
+		// username or avatar) is retried once as a plain post to the channel
+		// root, so a URL option cannot drop it.
+		if m.Urgent && code/100 == 4 && (thread != "" || username != "" || avatar != "") {
+			code, snippet, err = post("", "", "")
+			if err != nil {
+				return err
+			}
+		}
+		if code/100 != 2 {
+			return c.fail("server returned HTTP %d: %s", code, snippet)
+		}
+		return nil
 	}
 	return ch, nil
 }

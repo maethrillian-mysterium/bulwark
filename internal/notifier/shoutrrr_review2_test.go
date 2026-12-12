@@ -136,9 +136,6 @@ func TestShoutrrrTemplateFuncsBoundOutput(t *testing.T) {
 	if out, err := callFunc(t, "replace", "a", "b", big); err != nil || len(out) != len(big) {
 		t.Errorf("shrinking/neutral replace must work: %v", err)
 	}
-	if _, err := callFunc(t, "printf", "%100000000s", "x"); err == nil {
-		t.Error("printf with a huge width must fail")
-	}
 	if out, err := callFunc(t, "truncate", 1<<30, big); err != nil || len(out) > maxTemplateOut {
 		t.Errorf("truncate: %v", err)
 	}

@@ -534,7 +534,12 @@ Notes: Telegram `chat_id:thread_id` (topic) targets are not supported and are a
 startup error (`chats` takes plain ids or `@channel`). A generic URL without
 `template=json` sends plain text as `title\n\nbody`. For failures, a Slack
 `thread_ts` reply is also broadcast to the channel (`reply_broadcast`). A Discord `thread_id` is kept for failures too, because a
-forum-channel webhook refuses posts without one.
+forum-channel webhook refuses posts without one; a thread post only notifies
+the thread's members. If Discord refuses an alarm with a 4xx (locked or deleted
+thread, refused username or avatar), it is retried once as a plain post to the
+channel root. Usernames containing "discord" or "clyde", or longer than 80
+characters, are a startup error. A credential that decodes to a control
+character (for example `%0A`) is a startup error.
 
 **Failures always alarm.** Rolled-back, failed and trust-gate-blocked events
 bypass `min_level` and are sent at the service's highest urgency whatever the
@@ -552,8 +557,11 @@ failure alert is never dropped.
 From To Kind Confidence Rationale ReleaseURL Changelog NotesSource Timestamp
 Security Synthetic Failure MonitorOnly LocalDigest RegistryDigest DefaultTitle
 DefaultBody`. Functions: `upper lower trim trimPrefix trimSuffix contains
-hasPrefix hasSuffix replace truncate default quote` plus the Go built-ins
-(`printf`, `if`, `eq`...). `range` is rejected (there are no list fields) and
+hasPrefix hasSuffix replace truncate default quote` plus the Go control
+built-ins (`if`, `with`, `eq`, `and`, `len`...). The formatting built-ins
+(`printf`, `print`, `println`, `html`, `js`, `urlquery`, `call`) are rejected
+at startup because their memory use cannot be bounded; print fields directly
+(`{{ .Container }}`). `range` is rejected (there are no list fields) and
 each execution has a 1 second budget; on timeout the built-in text is sent. No
 environment or file access. Output is capped per service (Discord 2000,
 Telegram 4096 UTF-16 units, Pushover 1024 characters).

@@ -192,7 +192,7 @@ func (c *ShoutrrrChannel) fail(format string, a ...any) error {
 
 // maxScrubbedBody bounds the full response body read for APIs whose success
 // is in the body (Slack chat.postMessage).
-const maxScrubbedBody = 64 * 1024
+const maxScrubbedBody = 1 << 20
 
 // readScrubbed reads up to limit bytes of resp plus the longest secret form,
 // scrubs the whole buffer, cuts it to limit, then masks any trailing text that
@@ -335,6 +335,13 @@ func parseShoutrrr(index int, raw string, min types.RiskLevel, tmpl *shoutrrrTem
 	}
 	if perr != nil {
 		return nil, fmt.Errorf("%s: %w", base, perr)
+	}
+	// A decoded credential with a control byte (e.g. %0A) can never be sent:
+	// it breaks the header or request line on every post, alarms included.
+	for _, sec := range append(append([]string{}, ch.secrets...), ch.basicAuth...) {
+		if strings.IndexFunc(sec, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+			return nil, fmt.Errorf("%s: a credential contains a control character (check its percent-encoding)", base)
+		}
 	}
 	ch.name = fmt.Sprintf("shoutrrr[%d]:%s", index, base)
 	ch.service = base
