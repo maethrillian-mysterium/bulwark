@@ -150,7 +150,7 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 			r.Err = fmt.Errorf("%w; the old container's restart policy before the update was %q", r.Err, e.RestartPolicy.Name)
 		}
 		if len(e.Dependents) > 0 {
-			r.Err = fmt.Errorf("%w; containers sharing its network (%s) may be stopped or attached to either container", r.Err, dependentNames(e.Dependents))
+			r.Err = fmt.Errorf("%w; %s", r.Err, dependentsAdvice(e.Dependents))
 		}
 		return r
 	}
@@ -241,6 +241,9 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		if err != nil {
 			r.Action = RecoveryFailed
 			r.Err = fmt.Errorf("%w: %w", ErrRollbackFailed, err)
+			if len(e.Dependents) > 0 {
+				r.Err = fmt.Errorf("%w; %s", r.Err, dependentsAdvice(e.Dependents))
+			}
 			return r
 		}
 		return u.restartJournaledDependents(r, e, byID)
@@ -270,6 +273,9 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		if res.Outcome != OutcomeStopFailedRestored {
 			r.Action = RecoveryFailed
 			r.Err = res.Err
+			if len(e.Dependents) > 0 {
+				r.Err = fmt.Errorf("%w; %s", r.Err, dependentsAdvice(e.Dependents))
+			}
 			return r
 		}
 		return u.restartJournaledDependents(r, e, byID)
@@ -379,7 +385,7 @@ func (u *Updater) restartJournaledDependents(r Recovery, e JournalEntry, byID ma
 			}
 			continue
 		}
-		d := &netDependent{name: jd.Name, oldID: jd.ID, wasRunning: jd.WasRunning}
+		d := &netDependent{name: jd.Name, oldID: jd.ID, wasRunning: jd.WasRunning, healthTimeout: jd.HealthTimeout}
 		ictx, icancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
 		insp, err := u.Docker.InspectContainer(ictx, jd.ID)
 		icancel()
@@ -388,8 +394,7 @@ func (u *Updater) restartJournaledDependents(r Recovery, e JournalEntry, byID ma
 			continue
 		}
 		d.insp = insp
-		grace, _ := insp.HealthcheckStartPeriod()
-		ctx, cancel := context.WithTimeout(context.Background(), u.stopSettleWindow(insp)+2*u.recoveryTimeout()+u.healthBudget(grace, 0))
+		ctx, cancel := context.WithTimeout(context.Background(), u.dependentRestartBudget(d))
 		err = u.restartDependent(ctx, d)
 		cancel()
 		if err != nil {
@@ -401,6 +406,13 @@ func (u *Updater) restartJournaledDependents(r Recovery, e JournalEntry, byID ma
 		r.Err = fmt.Errorf("the old %s is back, but these containers sharing its network could not be restarted: %s", e.Container, strings.Join(failed, ", "))
 	}
 	return r
+}
+
+// dependentsAdvice tells the operator what the dependents need: they keep
+// running with no network once their parent stops, and only a restart after
+// the parent runs again reattaches them.
+func dependentsAdvice(deps []JournalDependent) string {
+	return fmt.Sprintf("the containers sharing its network (%s) have no network until they are restarted once it runs again", dependentNames(deps))
 }
 
 func dependentNames(deps []JournalDependent) string {

@@ -71,6 +71,9 @@ type JournalDependent struct {
 	Name       string `json:"name"`
 	ID         string `json:"id"`
 	WasRunning bool   `json:"was_running,omitempty"`
+	// HealthTimeout is its own bulwark.health.timeout (0 = the default),
+	// for the health check after recovery restarts it.
+	HealthTimeout time.Duration `json:"health_timeout,omitempty"`
 }
 
 // Journal stores the in-flight update records that startup recovery

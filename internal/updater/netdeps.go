@@ -565,7 +565,7 @@ func (u *Updater) restartDependents(deps []*netDependent, logger *slog.Logger) e
 			errs = append(errs, fmt.Errorf("dependent %s: not restarted: its undo failed", d.name))
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+		ctx, cancel := context.WithTimeout(context.Background(), u.dependentRestartBudget(d))
 		err := u.restartDependent(ctx, d)
 		cancel()
 		if err != nil {
@@ -577,6 +577,18 @@ func (u *Updater) restartDependents(deps []*netDependent, logger *slog.Logger) e
 		return nil
 	}
 	return rollbackErrors(errs)
+}
+
+// dependentRestartBudget bounds one restartDependent: the stop with its
+// settle window, the start and its confirmation, and the health wait
+// (which includes the stability window for a container with no
+// HEALTHCHECK).
+func (u *Updater) dependentRestartBudget(d *netDependent) time.Duration {
+	var grace time.Duration
+	if d.insp != nil {
+		grace, _ = d.insp.HealthcheckStartPeriod()
+	}
+	return u.stopSettleWindow(d.insp) + 2*u.recoveryTimeout() + u.healthBudget(grace, d.healthTimeout)
 }
 
 func (u *Updater) restartDependent(ctx context.Context, d *netDependent) error {

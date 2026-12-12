@@ -812,3 +812,21 @@ func TestApply_ClearSnapshotWriteFails_SnapshotLeftToEntry(t *testing.T) {
 		t.Fatalf("entry %+v destroyed %v retained %v", e, snap.destroyed, res.SnapshotRetained)
 	}
 }
+
+// A rollback that fails still tells the operator the dependents need a
+// restart once the old container runs.
+func TestRecover_FailedRollbackNamesDependents(t *testing.T) {
+	d := crashStateWithDependent(t, boolp(true))
+	d.containers["dep-id"].Running = true
+	u := fastUpdater(d)
+	u.Snapshots = &fakeSnapshotBackend{failOnRestore: true}
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStarted, NewID: "new-app", SnapshotID: "tank/app@s",
+		Dependents: []JournalDependent{{Name: "sidecar", ID: "dep-id", WasRunning: true}}})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryFailed || !strings.Contains(r.Err.Error(), "sidecar") || !strings.Contains(r.Err.Error(), "restarted") {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	if containsOp(d.ops, "start:dep-id") {
+		t.Fatalf("dependent restarted while the old container is down: %v", d.ops)
+	}
+}

@@ -521,7 +521,9 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// Right before the parent stops: a container that joined it during the
 	// hook or pull would lose its network. Nothing is touched yet.
 	if err := u.checkDependentSet(ctx, insp, deps); err != nil {
-		u.tryDestroySnapshot(context.WithoutCancel(ctx), &res, logger)
+		dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), u.recoveryTimeout())
+		u.tryDestroySnapshot(dctx, &res, logger)
+		dcancel()
 		res.Err = err
 		res.DependentsBlocked = !isCtxErr(err)
 		return res
@@ -558,7 +560,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		Started:          u.now(),
 	}
 	for _, d := range deps {
-		entry.Dependents = append(entry.Dependents, JournalDependent{Name: d.name, ID: d.oldID, WasRunning: d.wasRunning})
+		entry.Dependents = append(entry.Dependents, JournalDependent{Name: d.name, ID: d.oldID, WasRunning: d.wasRunning, HealthTimeout: d.healthTimeout})
 	}
 	if u.Journal != nil {
 		if err := u.Journal.Put(entry); err != nil {
