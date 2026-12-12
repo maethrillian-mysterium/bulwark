@@ -1,7 +1,10 @@
 package snapshot
 
 import (
+	"errors"
+	"fmt"
 	"net/url"
+	"os/exec"
 	"regexp"
 	"sort"
 	"strconv"
@@ -198,4 +201,35 @@ func scrub(s string, secrets []string) string {
 		s = strings.ReplaceAll(s, v, redacted)
 	}
 	return s
+}
+
+// redactedRunError builds the error for a failed command. The command line
+// can carry credentials (a restic repository URL with user:password, a
+// --password value) and these errors are logged, so it redacts them
+// (redactArgs), and scrubs the same secrets from stderr in case the child
+// process echoed them back.
+//
+// It is the one place a command line reaches an error, and returns a single
+// value on purpose: CodeQL's go/clear-text-logging treats a call whose name
+// contains "redact" as a barrier (HeuristicNames.notSensitive), which only
+// stops flow when the call's result is the value used. That query has no
+// models-as-data barrier hook, so this is how the redaction is made visible
+// to it.
+func redactedRunError(name string, args []string, err error) error {
+	shownArgs, secrets := redactArgs(args)
+	// A secret can also appear inside another argument (an inline
+	// script, a second URL); scrub the joined line with all of them.
+	shown := scrub(strings.Join(shownArgs, " "), secrets)
+	var stderr string
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		stderr = scrub(strings.TrimSpace(string(ee.Stderr)), secrets)
+		// The wrapped ExitError would still hold the raw stderr for
+		// anyone who unwraps it; drop that copy.
+		ee.Stderr = nil
+	}
+	if stderr != "" {
+		return fmt.Errorf("%s %s: %w — %s", name, shown, err, stderr)
+	}
+	return fmt.Errorf("%s %s: %w", name, shown, err)
 }

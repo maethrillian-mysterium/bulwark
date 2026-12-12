@@ -6,9 +6,7 @@ import (
 	"strings"
 
 	"github.com/ranklancer/bulwark/internal/configstore"
-	"github.com/ranklancer/bulwark/internal/snapshot/detect"
 	"github.com/ranklancer/bulwark/internal/updater"
-	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 // snapshotAdvice is appended to every hold reason so the operator knows how
@@ -27,13 +25,6 @@ func snapshotAdvice(reason string) string {
 	return "set bulwark.snapshot.dataset to an explicit target or disable the snapshot request (bulwark.snapshot.auto=false)"
 }
 
-// inferSnapshotTargetFromBinds is a test seam over detect.InferTargetFromBinds
-// (a MountTable cannot be populated outside package detect).
-//
-// This is a package-level test seam: tests that swap it must not use
-// t.Parallel.
-var inferSnapshotTargetFromBinds = detect.InferTargetFromBinds
-
 // resolveSnapshotTarget turns the effective snapshot plan for one container
 // into either an explicit snapshot target or a hold reason. A container that
 // asks for a snapshot must never be applied without one: when the request
@@ -42,9 +33,9 @@ var inferSnapshotTargetFromBinds = detect.InferTargetFromBinds
 //   - plan none            -> no snapshot, proceed (target "", hold "")
 //   - snapshot wanted, no backend active -> hold
 //   - plan dataset         -> target = dataset
-//   - plan auto            -> infer from the container's bind mounts here, in
-//     exactly one place; no mount table, an inspect or parse failure, or no
-//     matching bind is a hold.
+//   - plan auto            -> updater.InferSnapshotTarget; any refusal (no
+//     mount table, no or more than one matching bind, a dataset shared
+//     with another running container, an inspect failure) is a hold.
 //
 // requestedBy describes what asked for the snapshot (the plan reason, e.g.
 // "label-auto" or "override-dataset").
@@ -63,32 +54,16 @@ func resolveSnapshotTarget(ctx context.Context, plan configstore.EffectiveSnapsh
 	if plan.Dataset != "" {
 		return plan.Dataset, ""
 	}
-	// Auto-infer.
+	// Auto-infer, in exactly one place: the updater's inference, which
+	// also refuses a target another running container shares and a
+	// backend that cannot take an inferred target. The apply re-runs it
+	// before the snapshot (ApplyOptions.SnapshotInferred).
 	if u.MountTable == nil {
 		return "", fmt.Sprintf("snapshot auto-infer requested by %s but the host mount table is unavailable; %s", requestedBy, advice)
 	}
-	if u.Docker == nil {
-		return "", fmt.Sprintf("snapshot auto-infer requested by %s but no docker client is available to inspect the container; %s", requestedBy, advice)
-	}
-	insp, err := u.Docker.InspectContainer(ctx, containerID)
-	if err != nil || insp == nil {
-		if err == nil {
-			err = fmt.Errorf("container not found")
-		}
-		return "", fmt.Sprintf("snapshot auto-infer requested by %s but inspecting the container failed: %v; %s", requestedBy, err, advice)
-	}
-	binds, err := detect.ParseHostConfigBinds(insp.HostConfig)
+	t, err := u.InferSnapshotTarget(ctx, containerID)
 	if err != nil {
-		return "", fmt.Sprintf("snapshot auto-infer requested by %s but the container's bind mounts could not be parsed: %v; %s", requestedBy, err, advice)
-	}
-	t, ok := inferSnapshotTargetFromBinds(binds, u.MountTable)
-	if !ok {
-		return "", fmt.Sprintf("snapshot auto-infer requested by %s but no bind mount lives on a snapshot-capable filesystem (zfs/btrfs); %s", requestedBy, advice)
-	}
-	// The inferred target reaches zfs/btrfs as an argument, so it gets the
-	// same check as an operator-set dataset (no argument injection).
-	if err := types.ValidateSnapshotTarget(t); err != nil {
-		return "", fmt.Sprintf("snapshot auto-infer requested by %s inferred an unusable target: %v; %s", requestedBy, err, advice)
+		return "", fmt.Sprintf("snapshot auto-infer requested by %s was refused: %v; %s", requestedBy, err, advice)
 	}
 	return t, ""
 }

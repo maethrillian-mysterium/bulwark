@@ -64,13 +64,9 @@ type Updater struct {
 	// SnapshotTarget on an Apply call is a no-op for that call.
 	Snapshots snapshot.Backend
 
-	// MountTable, when non-nil, drives auto-inference of SnapshotTarget
-	// when ApplyOptions.SnapshotAutoInfer is true and SnapshotTarget is
-	// empty. The updater walks the container's HostConfig.Binds and
-	// asks the table for the deepest snapshot-capable mount containing
-	// each bind source; the first match becomes the snapshot target.
-	// nil disables auto-inference even when the per-container label is
-	// set (the operator gets a log warning).
+	// MountTable drives auto-inference of a snapshot target
+	// (InferSnapshotTarget) and its re-checks for an apply with
+	// ApplyOptions.SnapshotInferred. nil makes every inference refuse.
 	MountTable *detect.MountTable
 
 	// Hooks runs lifecycle hook scripts. nil means use the default
@@ -228,12 +224,12 @@ type ApplyOptions struct {
 	PostUpdateHook string
 	RollbackHook   string
 
-	// SnapshotAutoInfer asks the updater to fill SnapshotTarget by
-	// walking the container's HostConfig.Binds against u.MountTable
-	// when SnapshotTarget is empty at call time. Set true by callers
-	// observing the "bulwark.snapshot.auto" label; explicit
-	// SnapshotTarget always wins.
-	SnapshotAutoInfer bool
+	// SnapshotInferred marks SnapshotTarget as auto-inferred (by
+	// InferSnapshotTarget, for a bulwark.snapshot.auto container) rather
+	// than set by the operator. The updater then re-runs the inference,
+	// including the shared-dataset check, right before the snapshot is
+	// taken; a different or refused result aborts the update.
+	SnapshotInferred bool
 
 	// Labels are the target container's labels, forwarded to the
 	// verify-before-pull trust gate so a label-driven break-glass override is
@@ -340,31 +336,14 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}
 	}
 
-	autoInferred := false
-	// --- 1.45. Auto-infer SnapshotTarget when the operator opted in via
-	// the bulwark.snapshot.auto label and didn't supply an explicit
-	// dataset. A miss or a refusal (shared dataset, no mount table)
-	// aborts here, before any container change: the operator asked for
-	// a data snapshot, so proceeding without one would be a silent
-	// downgrade. It runs before the pre-update hook and the pull so a
-	// refusal leaves no side effects. With no snapshot backend at all
-	// (an explicit operator opt-out at startup) it only warns.
-	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots == nil {
-		logger.Warn("updater: snapshot auto-infer requested but no snapshot backend is active; updating without a snapshot",
-			"container", originalName)
-	}
-	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots != nil {
-		target, err := u.inferSnapshotTarget(ctx, insp)
-		if err != nil {
-			res.Err = fmt.Errorf("snapshot auto-infer: %w", err)
-			logger.Warn("updater: snapshot auto-infer refused; update not applied",
-				"container", originalName, "err", err)
-			return res
-		}
-		opts.SnapshotTarget = target
-		autoInferred = true
-		logger.Info("updater: snapshot auto-infer matched",
-			"container", originalName, "target", target)
+	// --- 1.45. An auto-inferred snapshot target (ApplyOptions.
+	// SnapshotInferred) is only trusted while no other running container
+	// shares it; the caller resolved it with InferSnapshotTarget, and the
+	// check runs again right before the snapshot. A missing target is
+	// refused here, before any side effect.
+	if opts.SnapshotInferred && opts.SnapshotTarget == "" {
+		res.Err = errors.New("snapshot auto-infer: no inferred target supplied")
+		return res
 	}
 
 	// --- 1.5. Pre-update hook ----------------------------------------------
@@ -397,13 +376,9 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// stopping the container; this is a best-effort point-in-time copy.)
 	// An auto-inferred target is checked again here: a container that
 	// started during the pull may now share the dataset.
-	if autoInferred {
-		again, err := u.inferSnapshotTarget(ctx, insp)
-		if err != nil || again != opts.SnapshotTarget {
-			if err == nil {
-				err = fmt.Errorf("target changed from %s to %s", opts.SnapshotTarget, again)
-			}
-			res.Err = fmt.Errorf("snapshot auto-infer: %w", err)
+	if opts.SnapshotInferred {
+		if err := u.recheckInferredTarget(ctx, insp, opts.SnapshotTarget); err != nil {
+			res.Err = err
 			logger.Warn("updater: snapshot auto-infer refused on re-check; update not applied",
 				"container", originalName, "err", err)
 			return res
