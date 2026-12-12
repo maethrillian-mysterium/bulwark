@@ -19,6 +19,12 @@ containers labelled `bulwark.enable: "true"`; every other container is ignored
 inspected never opts a container in. An unparseable or unverifiable label is
 held: the container is scanned and reported but never applied. If an image bakes
 in `bulwark.enable: "true"`, opt in with a different spelling such as `"yes"`.
+`bulwark.enable` is a trust label: it counts only once you record it with
+`bulwark labels trust` ([label-provenance.md](label-provenance.md)), so an
+opt-in copied onto a container from an earlier image does not manage it. An
+unrecorded `bulwark.enable` that is not an opt-in (`"false"`, a typo) holds the
+container, and like any hold it also holds the rest of its compose project
+until you record or remove the label.
 `bulwark scan --apply` without `--config` runs in opt-out mode. Any other `label_mode` value is a startup error.
 
 ## Monitor-only

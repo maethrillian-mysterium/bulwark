@@ -37,7 +37,10 @@ import (
 // path, a snapshot target or an opt-in. The scanner therefore runs
 // OperatorLabels before ParseLabels or any other consumer sees a container's
 // labels. The only image-baked label honoured is bulwark.risk, which can only
-// ratchet risk up.
+// ratchet risk up. A trust label (IsTrustLabel) must then also match the
+// operator's record in the config store (RecordedLabels), because a label an
+// older tool copied from an earlier image no longer matches the current image
+// and would otherwise pass as operator-set.
 const labelPrefix = "bulwark."
 
 // imageMayAsk reports whether an image is allowed to set bulwark.* label k for
@@ -117,6 +120,95 @@ func OperatorLabels(containerLabels, imageLabels map[string]string) LabelSource 
 			out.Problems = append(out.Problems, fmt.Sprintf(
 				"%s is baked into the image and ignored (only the operator may set it); set it on the container to a different value, or \"\" for none (a matching overrides.containers hook still applies)",
 				k))
+		}
+	}
+	return out
+}
+
+// IsTrustLabel reports whether k is a trust label: one that grants something
+// (a break-glass past the verify gate, a hook that runs as bulwark, a snapshot
+// target, an opt-in or opt-out) and is therefore honoured only when the
+// operator recorded it through bulwark's own channel (see RecordedLabels).
+// bulwark.risk (it can only raise risk) and bulwark.health.timeout (a wait
+// bound, not a grant) are not trust labels.
+func IsTrustLabel(k string) bool {
+	switch {
+	case k == labelPrefix+"enable",
+		k == labelPrefix+"verify.break-glass",
+		k == labelPrefix+"verify.break-glass-expires",
+		strings.HasPrefix(k, labelPrefix+"hook."),
+		strings.HasPrefix(k, labelPrefix+"snapshot."):
+		return true
+	}
+	return false
+}
+
+// knownTrustLabel reports whether k is one of the trust labels bulwark
+// consumes (as opposed to an unknown key under a trust prefix).
+func knownTrustLabel(k string) bool {
+	switch strings.TrimPrefix(k, labelPrefix) {
+	case "enable", "verify.break-glass", "verify.break-glass-expires",
+		"hook.pre-update", "hook.post-update", "hook.rollback",
+		"snapshot.dataset", "snapshot.auto":
+		return true
+	}
+	return false
+}
+
+// RecordedLabels drops every non-empty trust label (IsTrustLabel) whose value
+// the operator has not recorded for this container, and reports the ones
+// whose absence must hold the container.
+//
+// Why a record and not just OperatorLabels: OperatorLabels can only compare a
+// container label with the image the container runs NOW. A label copied from
+// an EARLIER image (by an older bulwark, Watchtower or a Portainer recreate)
+// differs from the current image and so looks operator-set. Nothing on the
+// container can prove who set it, so the proof lives outside it: the operator
+// records each trust label in bulwark's config store ("bulwark labels trust"),
+// and a label is honoured only while its value matches that record exactly.
+// An image cannot write the record.
+//
+// recorded is the record for this container (key to value). nil or empty
+// means nothing is recorded, so every non-empty trust label is dropped: an
+// upgrade from a release without records never silently trusts what is
+// already on the container. An empty label value grants nothing (it is how
+// an operator blanks a value) and passes without a record.
+//
+// Every dropped label holds the container except bulwark.enable=true, which
+// grants nothing in opt-out mode: a dropped hook or snapshot would skip a
+// step, a dropped opt-out would update a container the operator may have
+// excluded, and a dropped break-glass would leave the operator wondering why
+// the gate still blocks.
+func RecordedLabels(labels, recorded map[string]string) LabelSource {
+	out := LabelSource{Labels: make(map[string]string, len(labels))}
+	for k, v := range labels {
+		if IsTrustLabel(k) && v != "" {
+			if rv, ok := recorded[k]; !ok || rv != v {
+				out.Removed = append(out.Removed, k)
+				continue
+			}
+		}
+		out.Labels[k] = v
+	}
+	sort.Strings(out.Removed)
+	for _, k := range out.Removed {
+		if k == labelPrefix+"enable" {
+			if b, ok := parseBoolStrict(labels[k]); ok && b {
+				continue
+			}
+		}
+		// The value is deliberately left out: it may come from an image
+		// and must not be echoed into a notification or a command line.
+		// An unknown key under a trust prefix may come from an image too, so
+		// it gets no suggested command and is only shown %q-quoted (escaped,
+		// never pasted into a command line) so the operator can find it.
+		if knownTrustLabel(k) {
+			out.Problems = append(out.Problems, fmt.Sprintf(
+				"%s is not recorded as operator-set and is ignored; check its value (docker inspect) and record it with \"bulwark labels trust --data-dir <dir> <container> %s=<value>\", or remove it",
+				k, k))
+		} else {
+			out.Problems = append(out.Problems, fmt.Sprintf(
+				"%q is not a recognized bulwark label and is not recorded as operator-set; remove it", k))
 		}
 	}
 	return out
@@ -345,6 +437,13 @@ func validDependsOnName(n string) bool {
 		}
 	}
 	return true
+}
+
+// EnablesTrue reports whether v is one of the strict truthy spellings that
+// bulwark.enable accepts ("1", "true", "yes", "on", any case).
+func EnablesTrue(v string) bool {
+	b, ok := parseBoolStrict(v)
+	return ok && b
 }
 
 // parseBoolStrict parses the truthy/falsy spellings accepted for boolean

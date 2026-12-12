@@ -59,6 +59,8 @@ const (
 	ActionNotifierDeleted   = "notifier.deleted"
 	ActionConfigUpdated     = "config.updated"
 	ActionContainerSettings = "container.settings"
+	ActionLabelsTrusted     = "labels.trusted" // operator recorded trust labels (bulwark labels trust)
+	ActionLabelsRevoked     = "labels.revoked" // operator revoked trust-label records
 )
 
 // auditPath is where the JSONL log lives.
