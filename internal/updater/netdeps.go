@@ -442,20 +442,15 @@ func (u *Updater) restartDependents(deps []*netDependent, logger *slog.Logger) e
 // settleDependents runs after the parent was stopped (or a stop attempted)
 // and the update did not end Applied: it restarts the running dependents and
 // downgrades the outcome when any could not be restored, so a result never
-// reads as a clean rollback with a dependent down. When the parent's stop
-// failed and it is confirmed still running under its original ID, its
-// network namespace never died and the dependents are left alone.
-func (u *Updater) settleDependents(res *Result, deps []*netDependent, parentID string, stopFailed bool, logger *slog.Logger) {
+// reads as a clean rollback with a dependent down. This includes a failed
+// stop: the stop may have reached the daemon, and recoverBeforeCreate then
+// starts the parent again under the same ID but in a NEW network namespace,
+// so "parent running with its original ID" does not prove the dependents
+// still have a network. Restarting them is a short blip; skipping it could
+// leave them without one.
+func (u *Updater) settleDependents(res *Result, deps []*netDependent, logger *slog.Logger) {
 	if len(deps) == 0 || res.Outcome == OutcomeApplied {
 		return
-	}
-	if stopFailed {
-		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
-		insp, err := u.Docker.InspectContainer(ctx, parentID)
-		cancel()
-		if err == nil && insp != nil && insp.ID == parentID && insp.Running {
-			return
-		}
 	}
 	err := u.restartDependents(deps, logger)
 	if err == nil {

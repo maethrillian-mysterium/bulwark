@@ -187,7 +187,10 @@ func TestNetDeps_StopFailedRestoredDependentRestartFailure(t *testing.T) {
 	}
 }
 
-func TestNetDeps_StopFailedParentStillRunningLeavesDependents(t *testing.T) {
+// A failed stop may still have taken the parent down; recoverBeforeCreate
+// restarts it under the same ID but in a new network namespace, so the
+// dependents must be restarted even though the parent "still runs".
+func TestNetDeps_StopFailedRestartsDependents(t *testing.T) {
 	u, fd := ndFixture(true)
 	fd.failurePoints = map[string]error{"stop:p-id": errors.New("stop boom")}
 	u.stopSettle = time.Millisecond
@@ -195,8 +198,8 @@ func TestNetDeps_StopFailedParentStillRunningLeavesDependents(t *testing.T) {
 	if res.Outcome != OutcomeStopFailedRestored {
 		t.Fatalf("outcome %s err %v", res.Outcome, res.Err)
 	}
-	if opIndex(fd.ops, "stop:d-id") >= 0 || opIndex(fd.ops, "start:d-id") >= 0 {
-		t.Errorf("dependent restarted though the parent never went down: %v", fd.ops)
+	if lastOpIndex(fd.ops, "start:d-id") < 0 {
+		t.Errorf("dependent not restarted after a failed parent stop: %v", fd.ops)
 	}
 }
 

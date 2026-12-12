@@ -455,8 +455,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// Once the parent may go down, its dependents lose their network: unless
 	// the update ends Applied they are restarted, and a failure to do so
 	// downgrades the outcome.
-	stopFailed := false
-	defer func() { u.settleDependents(&res, deps, insp.ID, stopFailed, logger) }()
+	defer func() { u.settleDependents(&res, deps, logger) }()
 
 	// --- 3. Stop the old container -----------------------------------------
 	logger.Info("updater: stopping old container", "container", originalName, "id", insp.ID)
@@ -465,7 +464,6 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		// context, a daemon error): the old container can be down. Restart
 		// it and confirm it runs. The data was not touched by the new image,
 		// so the snapshot is not needed; destroy it so it doesn't leak.
-		stopFailed = true
 		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("stop old: %w", err), true, logger)
 		return res
 	}
