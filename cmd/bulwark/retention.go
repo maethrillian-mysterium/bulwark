@@ -47,6 +47,9 @@ func pruneRetainedSnapshots(ctx context.Context, cfg scanCycleConfig, res scanCy
 	if res.ApplyGated || res.OutsideWindow {
 		return // outside the maintenance window (even an urgent-only apply) never prunes
 	}
+	if cfg.ApplyOnly != nil {
+		return // a per-image trigger applies only part of the fleet: keep snapshots until a full cycle
+	}
 	skip := map[string]bool{}
 	for name, o := range res.Applies {
 		if !o.Success && !o.StackSkipped && !o.Blocked {

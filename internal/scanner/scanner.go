@@ -121,6 +121,10 @@ type Result struct {
 	// no bulwark.hook.* label for that hook. A label and an override that set
 	// the same hook to different paths hold the container instead.
 	Override config.ContainerOverride
+	// HoldOnly marks a peer carried into the apply phase only so that it can
+	// hold its compose project and bulwark.depends-on neighbours (a per-image
+	// trigger's unselected peers). It is never applied or evaluated.
+	HoldOnly bool
 	// CooldownUntil is when a cooldown-deferred update becomes eligible; zero
 	// when the age could not be measured. CooldownReason is non-empty when
 	// the image cooldown defers this update (see Deferred).
@@ -187,6 +191,18 @@ func (s *Scanner) logger() *slog.Logger {
 		return s.Logger
 	}
 	return slog.Default()
+}
+
+// StateRestarting is the Docker container state of a crash-looping container.
+const StateRestarting = "restarting"
+
+const restartingSkipReason = "container is restarting (crash loop); skipped because docker.include_restarting is false " +
+	"(set it to true to scan and manage restarting containers)"
+
+// SkippedRestarting reports whether r was skipped because it is restarting
+// (and for no other reason): the only skip reason that holds its stack.
+func (r Result) SkippedRestarting() bool {
+	return r.Skipped && r.SkipReason == restartingSkipReason
 }
 
 // scanOne is the per-container pipeline. Pre-network filtering happens first
@@ -321,6 +337,17 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		// Excluded containers never warn: nothing will be applied to them.
 		r.Skipped = true
 		r.SkipReason = reason
+		return r
+	}
+	// Crash-looping containers: Docker's default list (all=false) includes
+	// them because the daemon counts a restarting container as running. Skip
+	// them unless docker.include_restarting is set, before any registry call.
+	// This comes AFTER the opt-out, opt-in and exclusion checks so a container
+	// that is excluded, opted out or not opted in is skipped for THAT reason
+	// and never holds its stack; only this skip reason is a restarting hold.
+	if c.State == StateRestarting && (s.Config == nil || !s.Config.Docker.IncludeRestarting) {
+		r.Skipped = true
+		r.SkipReason = restartingSkipReason
 		return r
 	}
 	if len(overrides.Problems) > 0 {

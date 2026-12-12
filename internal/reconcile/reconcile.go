@@ -9,6 +9,7 @@ package reconcile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -25,6 +26,19 @@ type Update struct {
 	Service     string // service name
 	ComposePath string // host compose file, when known (for later rollback)
 	Source      string // adapter/source label for the pin record
+
+	// ReleaseURL and Changelog pre-fill the candidate's review (changelog
+	// link and a short excerpt) when the caller knows them. Both optional;
+	// the URL is kept only when it is http(s).
+	ReleaseURL string
+	Changelog  string
+
+	// NewTag is true when the update was reached through the repository-level
+	// fallback: the announced tag differs from the tag the container runs
+	// (running app:1.2.3, announced app:1.2.4). Such an update must not
+	// overwrite a pin that governs what is running now: see the existing-pin
+	// guard in Reconcile.
+	NewTag bool
 }
 
 func (u Update) key() string { return u.Stack + "/" + u.Service }
@@ -40,9 +54,14 @@ type Verdicter interface {
 	Evaluate(ctx context.Context, in verify.Input) verify.Verdict
 }
 
-// Recorder queues a candidate pin (satisfied by *store.PinStore).
+// Recorder queues a candidate pin (satisfied by *store.PinStore). Get lets
+// the reconcile see the record it would replace.
 type Recorder interface {
 	Set(key string, rec store.PinRecord) error
+	// SetIf writes rec only when ok approves the record that exists at write
+	// time (re-read under a cross-process lock); ok's error aborts the write.
+	SetIf(key string, rec store.PinRecord, ok func(existing *store.PinRecord) error) error
+	Get(key string) (store.PinRecord, bool, error)
 }
 
 // Auditor appends an audit event (satisfied by *store.Store).
@@ -117,6 +136,29 @@ func (r *Reconciler) Reconcile(ctx context.Context, u Update) (Outcome, error) {
 	}
 	out.PinnedRef = u.Ref + "@" + rec.IndexDigest
 
+	// Never overwrite a pin that governs what is running or carries rollback
+	// data. Unreadable pin state fails closed (nothing is queued).
+	if r.Pins != nil {
+		existing, found, gerr := r.Pins.Get(u.key())
+		if gerr != nil {
+			return out, fmt.Errorf("reconcile: read existing pin: %w", gerr)
+		}
+		if found {
+			if why := overwriteHold(existing, u); why != "" {
+				out.Held = true
+				out.Reasons = []string{why}
+				r.audit(store.ActionReconcileHeld, u.key(), rec, "existing pin kept; update held — "+why)
+				return out, nil
+			}
+			// A replaced record keeps the compose location it had. The
+			// BackupPath is NOT inherited: a proposal's digest was never
+			// written to compose, so a rollback must not restore a stale file.
+			if rec.ComposePath == "" {
+				rec.ComposePath = existing.ComposePath
+			}
+		}
+	}
+
 	v := r.Gate.Evaluate(ctx, verify.Input{PinnedRef: out.PinnedRef})
 	out.Decision = v.Decision
 	out.Reasons = v.Reasons
@@ -131,8 +173,30 @@ func (r *Reconciler) Reconcile(ctx context.Context, u Update) (Outcome, error) {
 	// promotion. The gate has already confirmed a verified, digest-pinned ref.
 	rec.CanaryState = store.CanaryCandidate
 	rec.CapturedAt = r.now().UTC().Format(time.RFC3339)
+	rec.Review = BuildReview(v, u, r.now())
+	rec.Proposed = true
 	if r.Pins != nil {
-		if err := r.Pins.Set(u.key(), rec); err != nil {
+		// Re-check the hold against the record present at WRITE time, under
+		// the store's cross-process lock: the gate is slow, and the canary CLI
+		// may have changed the record since the early check above.
+		var heldWhy string
+		err := r.Pins.SetIf(u.key(), rec, func(existing *store.PinRecord) error {
+			if existing == nil {
+				return nil
+			}
+			if why := overwriteHold(*existing, u); why != "" {
+				heldWhy = why
+				return errOverwriteHeld
+			}
+			return nil
+		})
+		if errors.Is(err, errOverwriteHeld) {
+			out.Held = true
+			out.Reasons = []string{heldWhy}
+			r.audit(store.ActionReconcileHeld, u.key(), rec, "existing pin kept; update held — "+heldWhy)
+			return out, nil
+		}
+		if err != nil {
 			return out, fmt.Errorf("reconcile: record candidate pin: %w", err)
 		}
 	}
@@ -144,6 +208,35 @@ func (r *Reconciler) Reconcile(ctx context.Context, u Update) (Outcome, error) {
 	r.audit(store.ActionReconcileQueued, u.key(), rec, note+" — "+v.Summary())
 	// AutoStartCanary is intentionally deferred (an internal note default: manual).
 	return out, nil
+}
+
+// errOverwriteHeld is the sentinel a SetIf predicate returns to refuse a write.
+var errOverwriteHeld = errors.New("reconcile: existing pin held")
+
+// overwriteHold says why a reconcile must not replace existing ("" when it
+// may). An active canary is always held (any update): it carries rollback
+// data. An update reached through the new-tag fallback replaces an existing
+// record only when that record is itself a reconcile proposal still in the
+// candidate state; a captured pin, a promoted pin or a legacy record describes
+// what is running now and is kept. A captured (non-proposal) candidate that
+// carries rollback data (BackupPath) is kept for any update. A same-tag update
+// otherwise replaces as it always did, including a promoted pin; that drops
+// the promoted pin's BackupPath, as before U17 (known follow-up: keep
+// proposals apart from the running pin instead of in the same record).
+func overwriteHold(existing store.PinRecord, u Update) string {
+	if existing.CanaryState == store.CanaryActive {
+		return "an active canary exists for this key; promote or roll it back first"
+	}
+	// A captured pin (written into the compose file by capture, not a
+	// reconcile proposal) still carries its rollback data; a proposal must not
+	// replace it and silently drop that data.
+	if !existing.Proposed && existing.CanaryState == store.CanaryCandidate && existing.BackupPath != "" {
+		return "a captured pin with rollback data exists for this key; resolve it (canary start and promote, or roll back) first"
+	}
+	if u.NewTag && !(existing.Proposed && existing.CanaryState == store.CanaryCandidate) {
+		return "the current pin must be promoted or cleared first: a new tag does not replace it"
+	}
+	return ""
 }
 
 func (r *Reconciler) audit(action, key string, rec store.PinRecord, detail string) {
@@ -158,4 +251,55 @@ func (r *Reconciler) audit(action, key string, rec store.PinRecord, detail strin
 		Digest:    rec.IndexDigest,
 		Detail:    detail,
 	})
+}
+
+// maxChangelogText bounds the changelog excerpt kept on a pin record.
+const maxChangelogText = 500
+
+// BuildReview turns a trust-gate verdict (plus the caller's changelog data)
+// into the review pre-filled on a candidate pin. Anything the verdict did not
+// establish is recorded as "unknown" / "not checked" / "not scanned", never as
+// clean. Error text is deliberately not copied (it can carry paths/hosts).
+func BuildReview(v verify.Verdict, u Update, at time.Time) *store.PinReview {
+	rv := &store.PinReview{
+		Decision: string(v.Decision),
+		GatedAt:  at.UTC().Format(time.RFC3339),
+	}
+	switch {
+	case !v.Signature.Evaluated:
+		rv.Signature = store.ReviewSignatureNotChecked
+	case v.Signature.Err != nil:
+		rv.Signature = store.ReviewSignatureUnknown
+		rv.SignatureDetail = "verification could not be completed"
+	case v.Signature.Verified:
+		rv.Signature = store.ReviewSignatureVerified
+		rv.SignatureDetail = v.Signature.Identity
+	default:
+		rv.Signature = store.ReviewSignatureUnverified
+		rv.SignatureDetail = v.Signature.Detail
+	}
+	switch {
+	case !v.Vuln.Evaluated:
+		rv.Scan = store.ReviewScanNotScanned
+	case v.Vuln.Err != nil:
+		rv.Scan = store.ReviewScanUnknown
+	case len(v.Vuln.Blocking) > 0:
+		rv.Scan = store.ReviewScanVulnerable
+		rv.BlockingVulns = len(v.Vuln.Blocking)
+		rv.HighestSeverity = v.Vuln.Highest.String()
+	default:
+		rv.Scan = store.ReviewScanClean
+		rv.BlockThreshold = v.Vuln.Threshold.String()
+		rv.BelowThreshold = v.Vuln.BelowThreshold
+	}
+	if url := strings.TrimSpace(u.ReleaseURL); strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") {
+		rv.Changelog = url
+	}
+	if txt := strings.TrimSpace(u.Changelog); txt != "" {
+		if r := []rune(txt); len(r) > maxChangelogText {
+			txt = string(r[:maxChangelogText]) + "..."
+		}
+		rv.ChangelogText = txt
+	}
+	return rv
 }

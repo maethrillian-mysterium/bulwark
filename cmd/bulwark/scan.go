@@ -132,7 +132,9 @@ Flags:`)
 	regClient := deps.Registry
 	if regClient == nil {
 		c := registry.New()
-		c.Auth = buildRegistryAuth(loaded, logger)
+		if err := configureRegistryClient(c, loaded, logger); err != nil {
+			return fmt.Errorf("%s: %w", "registries", err)
+		}
 		regClient = c
 	}
 

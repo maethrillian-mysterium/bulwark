@@ -32,8 +32,12 @@ type applyOutcome struct {
 	BreakGlass   bool   // trust gate failed but an audited break-glass override applied
 	HoldReason   string // when Blocked by something other than the trust gate (e.g. a snapshot hold): why, and how to unblock
 	Err          error
-	NewImage     string
-	OldImage     string
+	// Outcome is the updater's classified outcome (empty when no apply was
+	// attempted). The dead-man ping reads rollback_failed and
+	// stop_failed_restored from it.
+	Outcome  updater.Outcome
+	NewImage string
+	OldImage string
 }
 
 // snapshotOverrideLookup yields the per-container override for the
@@ -141,20 +145,52 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 	out := make(map[string]applyOutcome)
 	heldStacks := make(map[string]string)   // project → first held peer
 	failedStacks := make(map[string]string) // project → first peer that failed in phase 2
-	heldNames := make(map[string]bool)      // held containers that get no outcome (failed holds)
+	// heldNames are containers that hold their compose project AND the
+	// containers that name them in bulwark.depends-on. Some have an outcome
+	// of their own (gate holds); others do not (failed holds, errored-scan
+	// holds, restarting containers skipped by the scanner, and hold-only
+	// peers of a per-image trigger). heldDependents is the reverse
+	// direction, used only for hold-only peers: a selected container that a
+	// hold-only peer depends on is skipped too (fail closed).
+	heldNames := make(map[string]bool)
+	heldDependents := make(map[string]string) // dependency name -> hold-only peer depending on it
 	markHeld := func(project, name string) {
 		heldNames[name] = true
 		if _, seen := heldStacks[project]; project != "" && !seen {
 			heldStacks[project] = name
 		}
 	}
+	holdPeer := func(r scanner.Result, project string) { markHeld(project, r.Container.Name) }
 
 	var candidates []applyCandidate
 	hist := newScanHistory(rec.st)
 	for _, r := range ordered {
 		project := r.Container.ComposeProject()
+		if r.SkippedRestarting() {
+			// Skipped because it is crash-looping (docker.include_restarting
+			// is false): its state is unknown, so like a held update it
+			// holds its compose project and its depends-on dependents.
+			logger.Info("apply: restarting container holds its stack", "container", r.Container.Name, "project", project, "dry_run", rec.dryRun)
+			holdPeer(r, project)
+			continue
+		}
 		if r.MonitorOnly {
 			continue // bulwark.monitor-only: scanned and notified, never applied, not a hold
+		}
+		if r.HoldOnly {
+			// A peer carried by a per-image trigger: it is never applied
+			// and its trust gate, labels and snapshot target are not
+			// evaluated (no audit entries, no gate network calls, no side
+			// effects for a container the operator did not select). Whether
+			// it would have held is unknown, so fail closed: it holds.
+			logger.Info("apply: unselected peer with an apply-eligible update holds the selected container's stack", "container", r.Container.Name, "project", project, "dry_run", rec.dryRun)
+			holdPeer(r, project)
+			for _, dep := range r.Dependencies {
+				if _, ok := heldDependents[dep]; !ok {
+					heldDependents[dep] = r.Container.Name
+				}
+			}
+			continue
 		}
 		if r.Err != nil && !r.Skipped {
 			// The scan errored, so there is no candidate to apply. If the
@@ -183,7 +219,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			// dependents must not move onto a new image while this one stays
 			// on the old one.
 			logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "reason", why, "dry_run", rec.dryRun)
-			markHeld(project, r.Container.Name)
+			holdPeer(r, project)
 			continue
 		}
 		// Image cooldown, applied before verify: a digest bulwark has not
@@ -240,10 +276,18 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		// bulwark.depends-on: never apply on top of a dependency that did not
 		// apply cleanly this cycle (failed, rolled back, held or skipped).
 		depSkipped := false
-		for _, dep := range r.Dependencies {
-			if doc, ok := out[dep]; (ok && !doc.Success) || (!ok && heldNames[dep]) {
+		depPeers := append([]string(nil), r.Dependencies...)
+		if peer, ok := heldDependents[r.Container.Name]; ok {
+			depPeers = append(depPeers, peer)
+		}
+		for _, dep := range depPeers {
+			doc, ok := out[dep]
+			if (ok && !doc.Success) || (!ok && heldNames[dep]) {
 				out[r.Container.Name] = applyOutcome{StackSkipped: true, StackPeer: dep, OldImage: r.Container.Image, NewImage: r.Reference.String()}
 				detail := fmt.Sprintf("bulwark.depends-on: dependency %q did not apply cleanly earlier in this cycle", dep)
+				if !ok && heldNames[dep] {
+					detail = fmt.Sprintf("bulwark.depends-on: %q is held or not selected and may not apply cleanly", dep)
+				}
 				logger.Warn("apply: stack-skipped", "container", r.Container.Name, "peer", dep, "reason", detail, "dry_run", rec.dryRun)
 				rec.record(r, store.ActionStackSkipped, api.EventApplyStackSkipped, detail)
 				depSkipped = true
@@ -438,6 +482,7 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		Success:    res.Err == nil && !res.RolledBack,
 		RolledBack: res.RolledBack,
 		Err:        res.Err,
+		Outcome:    res.Outcome,
 	}
 	if res.VerifyBlocked {
 		// The updater's own verify-before-pull refused the image: nothing
@@ -650,6 +695,23 @@ func (b *failureBackstop) forContainer(id, name string) []store.FailedApplyRecor
 // phase lets it stack-skip their compose dependents when only a subset (the
 // urgent updates outside the maintenance window) is being applied.
 func withFailedHolds(subset, all []scanner.Result, st *store.Store, gate *verify.Gate) []scanner.Result {
+	return carryPeers(subset, all, st, gate, false)
+}
+
+// withPeerHolds is withFailedHolds for a per-image trigger (ApplyOnly): the
+// unselected containers are not evaluated by phase 1 (that would write audit
+// entries and call the trust gate for containers nobody selected), so every
+// unselected peer with an update that a full cycle might apply rides along
+// as HoldOnly. The apply phase never applies it and treats it as a hold for
+// its compose project and its bulwark.depends-on neighbours, in either
+// direction: the selected container applies only when no such peer could
+// hold it. Peers a full cycle never holds on (BREAKING or REVIEW awaiting
+// approval, monitor-only, no update) are not carried.
+func withPeerHolds(subset, all []scanner.Result, st *store.Store, gate *verify.Gate) []scanner.Result {
+	return carryPeers(subset, all, st, gate, true)
+}
+
+func carryPeers(subset, all []scanner.Result, st *store.Store, gate *verify.Gate, holdOnly bool) []scanner.Result {
 	in := make(map[string]bool, len(subset))
 	for _, r := range subset {
 		in[r.Container.Name] = true
@@ -657,7 +719,14 @@ func withFailedHolds(subset, all []scanner.Result, st *store.Store, gate *verify
 	out := append([]scanner.Result(nil), subset...)
 	hist := newScanHistory(st)
 	for _, r := range all {
-		if in[r.Container.Name] || r.Skipped {
+		if in[r.Container.Name] {
+			continue
+		}
+		if r.SkippedRestarting() {
+			out = append(out, r) // a restarting container holds its stack
+			continue
+		}
+		if r.Skipped {
 			continue
 		}
 		if r.Err != nil {
@@ -666,10 +735,17 @@ func withFailedHolds(subset, all []scanner.Result, st *store.Store, gate *verify
 			}
 			continue
 		}
-		if !r.HasUpdate() || r.Assessment == nil {
+		if !r.HasUpdate() || r.Assessment == nil || r.MonitorOnly {
 			continue
 		}
-		if tier, _ := applyEligibility(r, st, gate); tier == tierFailedHold {
+		tier, _ := applyEligibility(r, st, gate)
+		switch {
+		case tier == tierFailedHold:
+			out = append(out, r)
+		case holdOnly && tier != tierHold && !(r.Deferred() && tier != tierPinned):
+			// A cooldown-deferred peer is not a hold in a full cycle
+			// either (it waits; it holds nothing), so it is not carried.
+			r.HoldOnly = true
 			out = append(out, r)
 		}
 	}

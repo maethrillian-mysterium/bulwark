@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,13 @@ type Client struct {
 	// appears in image references. Anonymous lookups continue to work
 	// when Auth is nil or returns ok=false.
 	Auth Authenticator
+
+	// plainHTTP / insecureTLS are the exact host[:port] registries (lower-case)
+	// reached over http:// / without TLS verification. Both are empty unless
+	// SetInsecure is called; see insecure.go.
+	plainHTTP      map[string]bool
+	insecureTLS    map[string]bool
+	insecureClient *http.Client // lazily built by httpFor; guarded by tokensMu
 
 	tokensMu sync.Mutex
 	tokens   map[string]string // key: host|scope
@@ -98,7 +106,7 @@ func (c *Client) Ping(ctx context.Context, registry string) error {
 		return err
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.httpFor(registry).Do(req)
 	if err != nil {
 		return fmt.Errorf("registry: ping %s: %w", endpoint, err)
 	}
@@ -115,10 +123,22 @@ func (c *Client) endpoint(registry, path string) string {
 	if c.BaseURL != "" {
 		return strings.TrimRight(c.BaseURL, "/") + path
 	}
+	if c.isPlainHTTP(registry) {
+		return "http://" + registry + path
+	}
 	return "https://" + registry + path
 }
 
+// repositoryName is the distribution spec's repository-name grammar
+// (lower-case path components separated by "/"; components joined by ".",
+// "_", "__" or runs of "-"). The repository becomes part of the token scope
+// sent to the realm, so anything else is refused before any request.
+var repositoryName = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*$`)
+
 func (c *Client) doManifest(ctx context.Context, method, endpoint, registry, repository string) (*http.Response, error) {
+	if !repositoryName.MatchString(repository) {
+		return nil, fmt.Errorf("registry: invalid repository name %q", repository)
+	}
 	scope := "repository:" + repository + ":pull"
 
 	build := func() (*http.Request, error) {
@@ -138,7 +158,7 @@ func (c *Client) doManifest(ctx context.Context, method, endpoint, registry, rep
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.httpFor(registry).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +192,7 @@ func (c *Client) doManifest(ctx context.Context, method, endpoint, registry, rep
 			return nil, err
 		}
 		req2.Header.Set("Authorization", "Bearer "+tok)
-		return c.HTTPClient.Do(req2)
+		return c.httpFor(registry).Do(req2)
 
 	case "basic":
 		// Private registries protected by htpasswd / mod_auth_basic
@@ -190,7 +210,7 @@ func (c *Client) doManifest(ctx context.Context, method, endpoint, registry, rep
 			return nil, err
 		}
 		req2.SetBasicAuth(creds.Username, creds.Password)
-		return c.HTTPClient.Do(req2)
+		return c.httpFor(registry).Do(req2)
 
 	default:
 		return nil, fmt.Errorf("registry: 401 with unsupported challenge %q", challenge)
@@ -228,6 +248,17 @@ func (c *Client) fetchBearerToken(ctx context.Context, host string, params map[s
 	if err != nil {
 		return "", fmt.Errorf("registry: parse realm: %w", err)
 	}
+	// Fail closed: credentials go only to an https realm, or to a plain_http
+	// host the operator listed. Any other scheme is refused outright.
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+	case "http":
+		if !c.isPlainHTTP(u.Host) {
+			return "", fmt.Errorf("registry: refusing cleartext token realm host %q: not in plain_http", u.Host)
+		}
+	default:
+		return "", fmt.Errorf("registry: refusing token realm with scheme %q", u.Scheme)
+	}
 	q := u.Query()
 	if s := params["service"]; s != "" {
 		q.Set("service", s)
@@ -253,7 +284,7 @@ func (c *Client) fetchBearerToken(ctx context.Context, host string, params map[s
 			req.SetBasicAuth(creds.Username, creds.Password)
 		}
 	}
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.httpFor(u.Host).Do(req)
 	if err != nil {
 		return "", fmt.Errorf("registry: token request: %w", err)
 	}

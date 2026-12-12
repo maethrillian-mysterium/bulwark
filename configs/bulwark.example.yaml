@@ -19,6 +19,11 @@ docker:
   host: tcp://socket-proxy:2375
   # Host-local install without a proxy? Use the raw socket instead:
   # host: unix:///var/run/docker.sock
+  # Containers in a crash loop (Docker state "restarting") are listed by Docker
+  # as running. Default false: they are skipped with a clear reason, since a
+  # crash-looping container cannot pass the post-update health verify. Set true
+  # to scan and manage them like any other container.
+  # include_restarting: false
   # Leave host empty to find the daemon the way the docker CLI does:
   # DOCKER_HOST, then the current docker context, then the default socket.
   #
@@ -37,6 +42,14 @@ docker:
 schedule:
   scan_interval: "6h"           # simple duration form, used by `bulwark run`
   # check: "0 */6 * * *"        # alternative: 5-field cron expression
+  # jitter: "5m"                # random 0..5m delay before each SCHEDULED scan so a
+  #                             # fleet does not hit registries in lockstep. Max 1h; must
+  #                             # be shorter than scan_interval and than every maintenance
+  #                             # window (the window is checked after the delay). Never delays API/manual
+  #                             # triggers or the startup scan. Default: off.
+  #                             # With `check:` fire the cron at the window START: a cycle whose
+  #                             # jittered start falls outside the window does not apply (a
+  #                             # startup WARN flags a cron fire + jitter that can pass the end).
   maintenance_windows:
     - start: "02:00"
       end:   "06:00"
@@ -216,6 +229,17 @@ registries:
   # Per-host static credentials. Either username + password (Basic
   # auth, htpasswd-style registries) OR identity_token (OAuth2
   # refresh token, GHCR / Docker Hub PATs).
+  # INSECURE registry access: OFF by default. Name each registry explicitly
+  # (bare host[:port]; no wildcards, scheme, path or userinfo; Docker Hub is
+  # refused; a host may appear in only one list). Matching is exact: host is
+  # case-insensitive, the port is significant, subdomains are not covered.
+  # Every listed host is logged at WARN on startup. Bulwark's own registry
+  # checks honour these; the Docker daemon needs its own insecure-registries
+  # setting to pull from them.
+  # (the reconcile / capture / check CLI commands do not honour plain_http or
+  # insecure_tls yet; they fail closed against such registries)
+  # plain_http: ["registry.lan.example.com:5000"]   # speak http:// to these
+  # insecure_tls: ["192.0.2.10:5443"]               # https, certificate NOT verified
   hosts:
     # registry.example.com:
     #   username: my-user
@@ -324,6 +348,24 @@ notifications:
   digest:
     enabled:  false
     schedule: "0 8 * * *"
+
+  # Dead-man ping (healthchecks.io / Uptime Kuma push style). After every scan
+  # cycle (scheduled or API-triggered) Bulwark GETs url when the cycle is
+  # healthy, and fail_url (else nothing: the missing success ping raises the
+  # alarm) when it is not. A cycle is NOT healthy when: listing the containers
+  # failed; every scanned (non-skipped) container errored; an apply ended
+  # rollback_failed or stop_failed_restored; the scan could not be recorded
+  # to the store; or notifications were dispatched but EVERY channel that was
+  # handed them failed (so a rollback/failure alert reached nobody). No
+  # configured notifier, or channels that merely filtered events out by
+  # min_level, is healthy. Some containers erroring (one flaky registry) and a good
+  # rollback are healthy (the latter is notified separately).
+  # http/https only (use https: the token travels in the URL), 10s timeout.
+  # Both URLs embed a secret token: keep them in ${VAR} / VAR_FILE, they are
+  # never logged (only the host is) and the dashboard shows them as ***.
+  # deadman:
+  #   url:      "${BULWARK_DEADMAN_URL}"
+  #   fail_url: "${BULWARK_DEADMAN_FAIL_URL}"
 
 # Per-stack policy overrides. Only risk_override is implemented for stacks;
 # the other per-stack fields (schedule, hooks, health_timeout,

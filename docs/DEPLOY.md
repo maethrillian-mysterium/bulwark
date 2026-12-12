@@ -228,6 +228,28 @@ curl -sH "Authorization: Bearer $TOKEN" "https://$HOST/api/v1/scans?limit=5" | j
 curl -sH "Authorization: Bearer $TOKEN" "https://$HOST/api/v1/queue" | jq
 ```
 
+To scan now but apply only to some images, name them (`repository` or
+`repository:tag`, comma-separated or repeated, at most 32; anything that is
+not a valid reference is a 400):
+
+```sh
+curl -sX POST -H "Authorization: Bearer $TOKEN" \
+  "https://$HOST/api/v1/scans?image=ghcr.io/example/app,registry.example.com/team/db:16"
+# 202 {"scheduled":true,"images":["ghcr.io/example/app","registry.example.com/team/db:16"]}
+```
+
+The cycle still scans every container (history stays correct); only the apply
+step is limited to containers whose image repository matches, and whose tag
+matches when you gave one. Failing closed, a selected container is
+stack-skipped (and notified as such) whenever an unselected peer in its compose
+project or `bulwark.depends-on` set (either direction) is failed-held,
+restarting, or has an update a full cycle might apply: the trust gate, labels
+and snapshot target of an unselected container are not evaluated, so Bulwark
+cannot know that it would not hold. Select the whole stack, or let the next
+full cycle handle it. A POST with no query is unchanged. Any query parameter
+other than `image` (a typo such as `?images=` or `?Image=`) is a 400: it never
+silently runs a full cycle. Same auth and CSRF rules as a plain trigger.
+
 Then walk the [UAT smoke-test playbook](UAT.md) — sections 1 through 9 are
 read-only; sections 10–12 are destructive (`--apply`) and should be run
 against a throwaway test container first.
@@ -355,6 +377,30 @@ notif:
 
 Bulwark logs every received webhook and runs the same dedup +
 classification + notification pipeline as the periodic scan.
+
+A **new tag** of an image a container runs (running `app:1.2.3`, DIUN reports
+`app:1.2.4`) is matched to that container by repository, but only when exactly
+one container runs that repository; with several, nothing is reconciled and a
+warning is logged. With reconcile enabled it is queued as a **candidate** that
+stays in review until you promote it. `GET /api/v1/candidates` and
+`bulwark canary status` show each candidate pre-filled with its `review`:
+signature status, vulnerability scan result and changelog link, so approving
+is one action. Anything never recorded reads `unknown`, `not scanned` or
+`none recorded`; a passing scan reads `passed (none at or above <threshold>)`,
+never plain "clean". A new tag is assessed at most REVIEW ("new tag: review
+until pinned"), never SAFE. It never overwrites an existing pin for that
+stack/service whose state is captured (`capture --apply`), `promoted` or an
+active `canary`: it is held (audit `reconcile.held`) until you promote or clear
+the current pin; it only creates a record or replaces another reconcile
+proposal. An active canary is held for every update, new tag or not. The hold
+is re-checked under a cross-process lock (`pins.json.lock`) right before the
+write, so a canary started meanwhile by the CLI is never overwritten. A
+reconcile record carries `"proposed": true` and is a proposal, not a pin:
+`bulwark admit` reports that image as unpinned. A captured pin (also recorded as
+`candidate`, but written into the compose file) and a legacy `pins.json`
+without the field both count as pinned. A proposal does not inherit the backup
+path of the record it replaces (its digest was never written to compose), so
+`canary rollback` cannot restore a stale file.
 
 > The DIUN webhook uses its own `api.diun.token` (machine-to-machine
 > bearer), not `api.auth`. Server-to-server callers don't have a human
@@ -926,6 +972,54 @@ don't explode.
 | Dashboard loads but every API call returns 401 | Token in `.env` doesn't match the one in `bulwark.yaml` (or vice versa) | One token, one source — env-var substitution is your friend |
 | "no scan history yet" on `bulwark queue approve` | scans haven't been recorded — `--data-dir` not set or scheduler hasn't fired yet | Wait for the first scan, or trigger one with `docker exec bulwark bulwark scan --data-dir /data --notify` |
 | ZFS snapshots don't fire | `zfs` binary isn't visible inside the container | Bind-mount the host's `/usr/sbin/zfs` and `/dev/zfs`, or run with `--privileged` (less secure) |
+
+---
+
+## Small options
+
+All are off by default; see `configs/bulwark.example.yaml` for the keys.
+
+- **`schedule.jitter`**: a random delay in `[0, jitter]` before each scheduled
+  scan (max 1h, shorter than `scan_interval`). API triggers and the startup
+  scan are never delayed. The delay comes first and a maintenance window is
+  checked after it, so `jitter` must be shorter than every
+  `schedule.maintenance_windows` entry (a longer one is rejected at startup).
+  Fire the cron (`schedule.check`) at the window start: a cycle whose jittered
+  start lands outside the window does not apply. At startup a WARN is logged
+  when, over the next week, a cron fire inside a window plus `jitter` can pass
+  that window's end (a warning only, never an error).
+- **`notifications.deadman.url` / `fail_url`**: healthchecks.io / Uptime Kuma
+  push style. After each scan cycle Bulwark GETs `url` when the cycle is
+  healthy and `fail_url` when it is not (nothing if unset, so the missing ping
+  is the alarm). A cycle is unhealthy when: listing the containers failed;
+  every scanned (non-skipped) container errored; an apply ended
+  `rollback_failed` or `stop_failed_restored`; the scan could not be
+  recorded to the store; or notifications were dispatched but every channel
+  that was handed them failed, so no channel delivered anything (a
+  rollback/failure alert, which bypasses `min_level`, is attempted on every
+  channel and counts the same way). No configured notifier, or channels that
+  only filtered events out, is not a failure. Some containers erroring (one flaky private registry)
+  and a good rollback are healthy; they are logged and notified separately.
+  Use `https://` URLs (the token travels in the URL). 10s timeout, http/https only,
+  redirects not followed. A WARN at startup flags an `http://` URL (host only).
+  The URL is a secret: keep it in `${VAR}` / `VAR_FILE`; it is never logged
+  (only the host) and the dashboard shows it as `***`.
+- **`docker.include_restarting`**: containers Docker reports as `restarting`
+  are skipped (reason shown in the scan) unless this is `true`. A skipped
+  restarting container still holds its compose project and the containers that
+  name it in `bulwark.depends-on`: they are stack-skipped, not applied around it.
+  Only the restarting skip holds: a restarting container that is excluded,
+  opted out (`bulwark.enable=false`) or not opted in (opt-in mode) is skipped
+  for that reason and holds nothing.
+- **`registries.plain_http` / `registries.insecure_tls`**: name each registry
+  explicitly (`host[:port]`, exact match, no wildcards, never Docker Hub).
+  Each is logged at WARN on startup. The Docker daemon needs its own
+  `insecure-registries` entry to actually pull from such a registry. The
+  `reconcile`, `capture` and `check` CLI commands do not honour these two
+  lists yet: against such a registry they fail closed (`bulwark run`, `serve`
+  and `scan` do honour them). A registry's bearer-token realm must be `https://`
+  (credentials are sent to it); an `http://` realm is refused unless its
+  `host[:port]` is itself listed in `plain_http`, and any other scheme is refused.
 
 ---
 
