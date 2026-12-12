@@ -35,6 +35,20 @@ func ndFixture(depRunning bool) (*Updater, *fakeDocker) {
 		},
 		imageIDs: map[string]string{ndDepImg: dep.Image},
 	}
+	// the list reports each container's live state, as the engine does
+	fd.listFn = func(int) []docker.Container {
+		out := append([]docker.Container(nil), fd.listed...)
+		for i := range out {
+			if c, ok := fd.containers[out[i].ID]; ok && out[i].State == "" {
+				out[i].State = "exited"
+				if c.Running {
+					out[i].State = "running"
+				}
+			}
+		}
+		return out
+	}
+	fd.stopClears = true
 	u := &Updater{Docker: fd, StartupGrace: time.Millisecond, HealthInterval: time.Millisecond, HealthTimeout: 100 * time.Millisecond}
 	return u, fd
 }
@@ -652,21 +666,83 @@ func TestNetDeps_StartedDuringPullRestartedOnEarlyRollback(t *testing.T) {
 	}
 }
 
-// The reverse: a dependent the operator stopped meanwhile stays stopped.
-func TestNetDeps_StoppedDuringPullNotStartedOnEarlyRollback(t *testing.T) {
-	u, fd := ndFixture(true)
+// A dependent that was already stopped before the parent stop stays stopped
+// through an early rollback.
+func TestNetDeps_StoppedBeforeParentStopNotStartedOnEarlyRollback(t *testing.T) {
+	u, fd := ndFixture(false)
 	fd.healthByID = map[string]docker.HealthStatus{"new-app": docker.HealthUnhealthy}
-	fd.hook = func(op string) {
-		if op == "list" && fd.listCalls == 2 {
-			fd.containers["d-id"].Running = false
-		}
-	}
 	res := ndApply(u)
 	if res.Outcome != OutcomeRolledBack || !res.RolledBack {
 		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
 	}
 	if opIndex(fd.ops, "start:d-id") >= 0 || opIndex(fd.ops, "stop:d-id") >= 0 {
-		t.Errorf("a dependent the operator stopped was touched: %v", fd.ops)
+		t.Errorf("a dependent that was stopped was touched: %v", fd.ops)
+	}
+}
+
+// A dependent whose process exits when its network dies is observed stopped
+// after the parent stop; it was running before, so it is started again.
+func ndDiesWithNetwork(fd *fakeDocker) {
+	fd.hook = func(op string) {
+		if op == "stop:p-id" {
+			fd.containers["d-id"].Running = false
+		}
+	}
+}
+
+func TestNetDeps_ExitedOnNetworkLossStartedOnApplied(t *testing.T) {
+	u, fd := ndFixture(true)
+	ndDiesWithNetwork(fd)
+	res := ndApply(u)
+	if res.Outcome != OutcomeApplied || len(res.Dependents) != 1 || !res.Dependents[0].Restarted {
+		t.Fatalf("outcome %s deps %+v err %v\nops %v", res.Outcome, res.Dependents, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "start:new-sidecar") < 0 {
+		t.Errorf("dependent not started on the new parent: %v", fd.ops)
+	}
+}
+
+func TestNetDeps_ExitedOnNetworkLossStartedOnEarlyRollback(t *testing.T) {
+	u, fd := ndFixture(true)
+	ndDiesWithNetwork(fd)
+	fd.healthByID = map[string]docker.HealthStatus{"new-app": docker.HealthUnhealthy}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if lastOpIndex(fd.ops, "start:d-id") < lastOpIndex(fd.ops, "start:p-id") {
+		t.Errorf("dependent left stopped after the rollback: %v", fd.ops)
+	}
+}
+
+func TestNetDeps_ExitedOnNetworkLossStartedOnRepointRollback(t *testing.T) {
+	u, fd := ndFixture(true)
+	ndDiesWithNetwork(fd)
+	fd.healthByID = map[string]docker.HealthStatus{"new-sidecar": docker.HealthUnhealthy}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack || !res.RolledBack {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if lastOpIndex(fd.ops, "start:d-id") < lastOpIndex(fd.ops, "start:p-id") {
+		t.Errorf("dependent left stopped after the rollback: %v", fd.ops)
+	}
+}
+
+// A container that joined the NEW parent during its health wait is orphaned
+// when the rollback removes it: rollback_failed, naming it, never touched.
+func TestNetDeps_JoinerOfNewParentFailsRollback(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.healthByID = map[string]docker.HealthStatus{"new-app": docker.HealthUnhealthy}
+	base := append([]docker.Container(nil), fd.listed...)
+	fd.listFn = func(int) []docker.Container {
+		return append(append([]docker.Container(nil), base...), docker.Container{ID: "j-id", Name: "joiner", NetworkMode: "container:new-app", State: "running"})
+	}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRollbackFailed || res.RolledBack || !errors.Is(res.Err, ErrRollbackFailed) || !strings.Contains(res.Err.Error(), "joiner") {
+		t.Fatalf("outcome %s rolledBack %v err %v", res.Outcome, res.RolledBack, res.Err)
+	}
+	if opIndex(fd.ops, "stop:j-id") >= 0 || opIndex(fd.ops, "remove:j-id") >= 0 {
+		t.Errorf("stray joiner was touched: %v", fd.ops)
 	}
 }
 

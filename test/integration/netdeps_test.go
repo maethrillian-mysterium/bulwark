@@ -207,3 +207,33 @@ func TestNetDeps_SharedMovingTagNeverMovesTheDependent(t *testing.T) {
 	}
 	netState(t, dep, pid, "")
 }
+
+// A dependent whose process exits when its network disappears (the parent's
+// stop removes eth0) is stopped by the time the parent is back; with
+// restart: unless-stopped the engine's own restart of it fails against the
+// dead network namespace. It was running before the update, so the updater
+// must leave it running on the new parent.
+func TestNetDeps_DependentExitingOnNetworkLossIsRunningAfterUpdate(t *testing.T) {
+	const parent, dep = "bulwark-it-ndx-parent", "bulwark-it-ndx-dep"
+	reg := localRegistry(t)
+	p1, p2 := reg+"/bulwark-it/ndxp:v1", reg+"/bulwark-it/ndxp:v2"
+	depImg := "bulwark-it/ndx-dep:v1"
+	buildAndPush(t, p1, netParent("v1", true))
+	buildAndPush(t, p2, netParent("v2", true))
+	buildImage(t, depImg, "FROM busybox:1.36\n"+
+		"HEALTHCHECK --interval=1s --timeout=2s --retries=1 CMD wget -q -T 2 -O /dev/null http://127.0.0.1:8080/\n"+
+		"CMD [\"sh\",\"-c\",\"while [ -e /sys/class/net/eth0 ]; do sleep 0.2; done; exit 1\"]\n")
+	rmAll(t, dep, parent)
+
+	pid := dockerCLI(t, "run", "-d", "--name", parent, p1)
+	dockerCLI(t, "run", "-d", "--name", dep, "--restart", "unless-stopped", "--network", "container:"+parent, depImg)
+	time.Sleep(2 * time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
+	if res.Err != nil || res.Outcome != updater.OutcomeApplied {
+		t.Fatalf("apply: outcome=%s err=%v", res.Outcome, res.Err)
+	}
+	netState(t, dep, res.NewContainerID, "v2")
+}

@@ -89,8 +89,9 @@ type fakeDocker struct {
 	// and still return an error, like a response lost in transit.
 	lostAck map[string]bool
 	// listFn, when set, replaces the listed result (call is 1-based).
-	listFn    func(call int) []docker.Container
-	listCalls int
+	listFn     func(call int) []docker.Container
+	listCalls  int
+	stopClears bool // a stop marks the container not running
 	// hook runs on every ListContainers and StartContainer call (op "list" /
 	// "start:<id>"), after it is recorded.
 	hook func(op string)
@@ -198,7 +199,16 @@ func (f *fakeDocker) InspectImage(_ context.Context, id string) (*docker.ImageIn
 
 func (f *fakeDocker) StopContainer(_ context.Context, id string, _ int) error {
 	f.ops = append(f.ops, "stop:"+id)
-	return f.fail("stop", id)
+	if f.hook != nil {
+		f.hook("stop:" + id)
+	}
+	if err := f.fail("stop", id); err != nil {
+		return err
+	}
+	if c, ok := f.containers[id]; ok && f.stopClears {
+		c.Running = false
+	}
+	return nil
 }
 func (f *fakeDocker) StartContainer(_ context.Context, id string) error {
 	f.ops = append(f.ops, "start:"+id)

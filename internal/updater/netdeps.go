@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/hooks"
 )
 
 // ErrDependentsUnverifiable is wrapped into Result.Err (with
@@ -50,8 +51,13 @@ type netDependent struct {
 	name    string
 	oldID   string
 	running bool
-	insp    *docker.ContainerInspect
-	cfg     docker.CreateContainerConfig
+	// wasRunning is the dependent's state BEFORE the parent stop (pre-flight
+	// or the pre-stop re-list, whichever saw it running). A dependent whose
+	// process exits when its network dies is observed stopped afterwards; the
+	// intent to run does not come from that observation, which may only raise it.
+	wasRunning bool
+	insp       *docker.ContainerInspect
+	cfg        docker.CreateContainerConfig
 
 	healthTimeout time.Duration // the dependent's own bulwark.health.timeout; 0 = default
 
@@ -250,7 +256,7 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	}
 	_ = json.Unmarshal(insp.Config, &cc)
 	ht := docker.ParseLabels(docker.OperatorLabels(cc.Labels, img.Labels).Labels).HealthTimeout
-	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht}, nil
+	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, wasRunning: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht}, nil
 }
 
 // checkDependentImage fails when the reference the dependent was created
@@ -322,6 +328,40 @@ func (u *Updater) joinersOf(ctx context.Context, parent *docker.ContainerInspect
 	return out, nil
 }
 
+// strayJoinersOfNew reports containers joined to the NEW parent (by ID or by
+// the name it now holds) that are not dependents bulwark handles, for example
+// one that resolved container:<name> to it during the health wait. Removing
+// the new parent in a rollback orphans them, so the rollback is failed and
+// they are named; they are not touched. Call it before the rollback.
+func (u *Updater) strayJoinersOfNew(newID, name string, deps []*netDependent) error {
+	ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+	defer cancel()
+	all, err := u.Docker.ListContainers(ctx, true)
+	if err != nil {
+		return fmt.Errorf("list joiners of the new parent before rolling back: %w", err)
+	}
+	var names []string
+	for _, c := range all {
+		if c.ID == newID || !joinsNetworkOf(c.NetworkMode, newID, name) {
+			continue
+		}
+		if d := knownDependent(deps, c.ID); d != nil {
+			continue
+		}
+		recreated := false
+		for _, d := range deps {
+			recreated = recreated || (d.newID != "" && d.newID == c.ID)
+		}
+		if !recreated {
+			names = append(names, c.Name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s joined the new parent during the update and lose their network when it is removed; not repaired", strings.Join(names, ", "))
+}
+
 func knownDependent(deps []*netDependent, id string) *netDependent {
 	for _, d := range deps {
 		if d.oldID == id {
@@ -341,7 +381,9 @@ func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.Containe
 		return fmt.Errorf("%w: re-list containers before stopping: %w", ErrDependentsUnverifiable, err)
 	}
 	for _, c := range joiners {
-		if knownDependent(deps, c.ID) == nil {
+		if d := knownDependent(deps, c.ID); d != nil {
+			d.wasRunning = d.wasRunning || c.State == "running"
+		} else {
 			return fmt.Errorf("%w: %s joined the network of %s since the pre-flight", ErrDependentsUnverifiable, c.Name, parent.NameWithoutSlash())
 		}
 	}
@@ -361,7 +403,7 @@ func (u *Updater) recheckDependents(ctx context.Context, parent *docker.Containe
 	for _, c := range joiners {
 		d := knownDependent(deps, c.ID)
 		if d == nil {
-			late = append(late, &netDependent{name: c.Name, oldID: c.ID, running: c.State == "running"})
+			late = append(late, &netDependent{name: c.Name, oldID: c.ID, running: c.State == "running", wasRunning: c.State == "running"})
 			if bad == nil {
 				bad = fmt.Errorf("%s joined the network of %s during the update", c.Name, parent.NameWithoutSlash())
 			}
@@ -383,7 +425,7 @@ func (u *Updater) repointOne(ctx context.Context, d *netDependent, newParentID s
 	if live == nil {
 		return errors.New("re-inspect: container is gone")
 	}
-	d.running = live.Running
+	d.running = d.wasRunning || live.Running
 	if err := u.checkDependentImage(ctx, d); err != nil {
 		return err
 	}
@@ -519,7 +561,7 @@ func (u *Updater) restartDependent(ctx context.Context, d *netDependent) error {
 		if live == nil {
 			return errors.New("inspect: container is gone")
 		}
-		d.running = live.Running
+		d.running = d.wasRunning || live.Running
 	}
 	if !d.running {
 		return nil
@@ -598,4 +640,15 @@ func joinRollbackErrs(errs ...error) error {
 // isCtxErr reports whether err is a cancelled or expired context.
 func isCtxErr(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// rollbackWithStrays is rollbackPreserved preceded, once the new parent exists,
+// by the check for containers that joined it; the rollback always runs, and
+// any such joiner makes the outcome rollback_failed.
+func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*netDependent, originalName, preservedName, newID, snapshotID string, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
+	var strayErr error
+	if newID != "" {
+		strayErr = u.strayJoinersOfNew(newID, originalName, deps)
+	}
+	return joinRollbackErrs(strayErr, u.rollbackPreserved(parent.ID, originalName, preservedName, newID, snapshotID, restoreGuard, hctx, rollbackHook, hookRunner, logger))
 }

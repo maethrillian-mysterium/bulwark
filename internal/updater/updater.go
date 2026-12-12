@@ -501,7 +501,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 
 	// --- 6. Start the new container ----------------------------------------
 	if err := u.Docker.StartContainer(ctx, newID); err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, fmt.Errorf("start new: %w", err), rbErr)
 		return res
 	}
@@ -520,7 +520,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		if healthErr != nil {
 			cause = fmt.Errorf("health: %w", healthErr)
 		}
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, cause, rbErr)
 		return res
 	}
@@ -530,7 +530,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	results, late, cause, undoErr := u.repointDependents(ctx, insp, deps, newID, logger)
 	if cause != nil {
 		deps = append(deps, late...) // restarted after the rollback if running
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, cause, joinRollbackErrs(undoErr, rbErr))
 		return res
 	}
