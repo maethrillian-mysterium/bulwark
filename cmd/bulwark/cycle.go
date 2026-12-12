@@ -209,6 +209,8 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		Detail: scanCompletionDetail(res),
 	})
 
+	pruneRetainedSnapshots(ctx, cfg, res, logger)
+
 	return res, nil
 }
 

@@ -25,7 +25,7 @@ func TestHealthTimeoutBounds(t *testing.T) {
 	}{
 		{"1s", true}, {"1h", true}, {"500ms", false}, {"61m", false}, {"500h", false},
 	} {
-		_, err := Load(writeTemp(t, "health:\n  timeout: "+c.val+"\n  interval: 500ms\n  grace_period: 500ms\n"))
+		_, err := Load(writeTemp(t, "health:\n  timeout: "+c.val+"\n  interval: 500ms\n  grace_period: 100ms\n  stability_window: 100ms\n"))
 		if (err == nil) != c.ok {
 			t.Errorf("health.timeout %s: err = %v, want ok=%v", c.val, err, c.ok)
 		}
@@ -38,9 +38,9 @@ func TestHealthThresholdMustFitTimeout(t *testing.T) {
 		yaml string
 		ok   bool
 	}{
-		{"health:\n  timeout: 60s\n  interval: 2s\n  threshold: 29\n", true},
-		{"health:\n  timeout: 60s\n  interval: 2s\n  threshold: 30\n", false},
-		{"health:\n  threshold: 100\n", false}, // against the built-in 60s/2s
+		{"health:\n  timeout: 60s\n  interval: 2s\n  threshold: 29\n  stability_window: 5s\n", true},
+		{"health:\n  timeout: 60s\n  interval: 2s\n  threshold: 30\n  stability_window: 5s\n", false},
+		{"health:\n  threshold: 100\n", false}, // against the built-in 120s/2s
 		{"health:\n  timeout: 10s\n  interval: 10s\n", false},
 	}
 	for _, c := range cases {
@@ -66,6 +66,9 @@ health:
   interval: 3s
   threshold: 4
   grace_period: 12s
+  stability_window: 20s
+snapshots:
+  retention: 36h
 classification:
   default_risk: breaking
   changelog_max_chars: 123
@@ -79,8 +82,11 @@ classification:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hs.Timeout.String() != "1m30s" || hs.Interval.String() != "3s" || hs.Threshold != 4 || hs.GracePeriod.String() != "12s" {
+	if hs.Timeout.String() != "1m30s" || hs.Interval.String() != "3s" || hs.Threshold != 4 || hs.GracePeriod.String() != "12s" || hs.StabilityWindow.String() != "20s" {
 		t.Errorf("health block did not round-trip: %+v", hs)
+	}
+	if ret, err := c.SnapshotRetention(); err != nil || ret.String() != "36h0m0s" {
+		t.Errorf("snapshots.retention = %v, %v", ret, err)
 	}
 	cc := c.ClassifierConfig()
 	if cc.Policy.Default.String() != "breaking" || cc.Policy.Patch.String() != "review" || cc.ChangelogMaxChars != 123 {
@@ -106,5 +112,70 @@ func TestCheckHealthCombination_Grace(t *testing.T) {
 	}
 	if err := CheckHealthCombination(HealthSettings{}); err != nil {
 		t.Errorf("defaults: %v", err)
+	}
+}
+
+func TestHealthStabilityWindowDefaultAndTimeoutCheck(t *testing.T) {
+	c, err := Load(writeTemp(t, "docker:\n  host: unix:///x.sock\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs, err := c.HealthSettings()
+	if err != nil || hs.StabilityWindow != DefaultStabilityWindow || hs.Timeout != 120*time.Second {
+		t.Fatalf("defaults: %+v, %v", hs, err)
+	}
+	for _, y := range []string{
+		"health:\n  timeout: 60s\n", // default window 60s: timeout not longer
+		"health:\n  timeout: 30s\n  stability_window: 30s\n",
+		"health:\n  timeout: 30s\n  stability_window: 29s\n  interval: 2s\n",
+		"health:\n  stability_window: -5s\n",
+		"health:\n  stability_window: soon\n",
+	} {
+		_, err := Load(writeTemp(t, y))
+		if err == nil || !strings.Contains(err.Error(), "health.") {
+			t.Errorf("%q: err = %v, want a health refusal", y, err)
+		}
+	}
+	if _, err := Load(writeTemp(t, "health:\n  timeout: 30s\n  stability_window: 10s\n")); err != nil {
+		t.Errorf("window shorter than timeout refused: %v", err)
+	}
+	if err := CheckHealthCombination(HealthSettings{Timeout: 60 * time.Second}); err == nil {
+		t.Error("resolved 60s timeout with the default 60s window must be refused")
+	}
+}
+
+func TestSnapshotRetentionConfig(t *testing.T) {
+	d := Defaults()
+	if r, err := d.SnapshotRetention(); err != nil || r != 24*time.Hour {
+		t.Errorf("default = %v, %v", r, err)
+	}
+	for _, c := range []struct {
+		yaml string
+		want time.Duration
+	}{
+		{"snapshots:\n  retention: 0s\n", 0},
+		{"snapshots:\n  retention: 72h\n", 72 * time.Hour},
+		{"snapshots:\n  retention: \"\"\n", 24 * time.Hour},
+	} {
+		cfg, err := Load(writeTemp(t, c.yaml))
+		if err != nil {
+			t.Fatalf("%q: %v", c.yaml, err)
+		}
+		if r, _ := cfg.SnapshotRetention(); r != c.want {
+			t.Errorf("%q: retention = %v, want %v", c.yaml, r, c.want)
+		}
+	}
+	for _, y := range []string{
+		"snapshots:\n  retention: -1h\n",
+		"snapshots:\n  retention: forever\n",
+		"snapshots:\n  retention: 5\n", // unitless
+	} {
+		if _, err := Load(writeTemp(t, y)); err == nil || !strings.Contains(err.Error(), "snapshots.retention") {
+			t.Errorf("%q: err = %v", y, err)
+		}
+	}
+	_, err := Load(writeTemp(t, "snapshots:\n  retention:\n    keep_last: 5\n"))
+	if err == nil || !strings.Contains(err.Error(), "must be a duration string") {
+		t.Errorf("map form: err = %v, want the new-format hint", err)
 	}
 }

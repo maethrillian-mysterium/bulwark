@@ -67,11 +67,12 @@ func TestVerifyBeforePull_AllowProceeds(t *testing.T) {
 	}}
 	fd.healthTimeline = func(i int) docker.HealthStatus { return docker.HealthNone }
 	u := &Updater{
-		Docker:         fd,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
-		Verify:         fakeVerifier{decision: verify.DecisionAllow},
+		Docker:          fd,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
+		Verify:          fakeVerifier{decision: verify.DecisionAllow},
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", pinnedTarget, ApplyOptions{})
 	if res.Err != nil {
@@ -111,11 +112,12 @@ func TestVerifyBeforePull_BreakGlassProceedsAndForwardsLabels(t *testing.T) {
 		Reasons:    []string{"break-glass"},
 	}}
 	u := &Updater{
-		Docker:         fd,
-		StartupGrace:   1 * time.Millisecond,
-		HealthInterval: 1 * time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
-		Verify:         rv,
+		Docker:          fd,
+		StartupGrace:    1 * time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  1 * time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
+		Verify:          rv,
 	}
 	labels := map[string]string{"bulwark.verify.break-glass": "operator override"}
 	res := u.ApplyWithOptions(context.Background(), "old-id", pinnedTarget, ApplyOptions{Labels: labels})

@@ -30,6 +30,7 @@ func TestWaitForHealthy_ThresholdRequiresConsecutiveHealthy(t *testing.T) {
 		Docker:          fd,
 		HealthInterval:  time.Millisecond,
 		StartupGrace:    time.Millisecond,
+		StabilityWindow: time.Millisecond,
 		HealthTimeout:   time.Second,
 		HealthThreshold: 3,
 	}

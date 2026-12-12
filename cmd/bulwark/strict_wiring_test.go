@@ -34,10 +34,10 @@ func loadCfg(t *testing.T, body string) *config.Config {
 // --- health.timeout vs --health-timeout ------------------------------------
 
 func TestResolveHealth_Precedence(t *testing.T) {
-	const flagDefault = 60 * time.Second
+	const flagDefault = 120 * time.Second
 	explicit := loadCfg(t, "health:\n  timeout: 300s\n")
 	unset := loadCfg(t, "docker:\n  host: unix:///x.sock\n")
-	ui := "120s"
+	ui := "100s"
 	dash := explicit.WithUISettings(configstore.SettingsOverride{Health: &configstore.HealthOverride{Timeout: &ui}}.ToUISettings())
 
 	cases := []struct {
@@ -47,13 +47,13 @@ func TestResolveHealth_Precedence(t *testing.T) {
 		flagSet bool
 		want    time.Duration
 	}{
-		{"no config: flag value", nil, 45 * time.Second, true, 45 * time.Second},
-		{"explicit flag beats config default", unset, 45 * time.Second, true, 45 * time.Second},
-		{"explicit flag beats explicit config", explicit, 45 * time.Second, true, 45 * time.Second},
+		{"no config: flag value", nil, 90 * time.Second, true, 90 * time.Second},
+		{"explicit flag beats config default", unset, 90 * time.Second, true, 90 * time.Second},
+		{"explicit flag beats explicit config", explicit, 90 * time.Second, true, 90 * time.Second},
 		{"explicit config beats built-in default", explicit, flagDefault, false, 300 * time.Second},
 		{"unset config keeps built-in default", unset, flagDefault, false, flagDefault},
-		{"explicit flag beats dashboard override", dash, 45 * time.Second, true, 45 * time.Second},
-		{"dashboard override beats file config without flag", dash, flagDefault, false, 120 * time.Second},
+		{"explicit flag beats dashboard override", dash, 90 * time.Second, true, 90 * time.Second},
+		{"dashboard override beats file config without flag", dash, flagDefault, false, 100 * time.Second},
 	}
 	for _, c := range cases {
 		got, err := resolveHealth(c.cfg, c.flag, c.flagSet)
@@ -68,25 +68,25 @@ func TestResolveHealth_Precedence(t *testing.T) {
 
 // health.interval / threshold / grace_period reach the updater.
 func TestResolveHealth_AppliesIntervalThresholdGrace(t *testing.T) {
-	cfg := loadCfg(t, "health:\n  timeout: 90s\n  interval: 7s\n  threshold: 4\n  grace_period: 12s\n")
+	cfg := loadCfg(t, "health:\n  timeout: 90s\n  interval: 7s\n  threshold: 4\n  grace_period: 12s\n  stability_window: 20s\n")
 	hs, err := resolveHealth(cfg, time.Minute, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	u := &updater.Updater{}
 	hs.applyTo(u)
-	if u.HealthTimeout != 90*time.Second || u.HealthInterval != 7*time.Second || u.HealthThreshold != 4 || u.StartupGrace != 12*time.Second {
+	if u.HealthTimeout != 90*time.Second || u.HealthInterval != 7*time.Second || u.HealthThreshold != 4 || u.StartupGrace != 12*time.Second || u.StabilityWindow != 20*time.Second {
 		t.Fatalf("updater not configured from health block: %+v", u)
 	}
 }
 
 // Defaults must not shadow the built-in updater behaviour.
 func TestResolveHealth_DefaultsMatchBuiltins(t *testing.T) {
-	hs, err := resolveHealth(config.Defaults(), time.Minute, false)
+	hs, err := resolveHealth(config.Defaults(), 2*time.Minute, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hs.Timeout != time.Minute || hs.Interval != 2*time.Second || hs.GracePeriod != 5*time.Second || hs.Threshold != 1 {
+	if hs.Timeout != 2*time.Minute || hs.StabilityWindow != time.Minute || hs.Interval != 2*time.Second || hs.GracePeriod != 5*time.Second || hs.Threshold != 1 {
 		t.Fatalf("defaults changed behaviour: %+v", hs)
 	}
 }
@@ -182,7 +182,7 @@ func TestRun_StartupFailsOnUnknownOrUnimplementedKeys(t *testing.T) {
 		"invalid logging level":       {"logging:\n  level: loud\n", "logging.level"},
 		"cron and interval both":      {"schedule:\n  check: '0 3 * * *'\n  scan_interval: 1h\n", "schedule.check"},
 		"invalid health duration":     {"health:\n  timeout: soon\n", "health.timeout"},
-		"removed key":                 {"snapshots:\n  retention:\n    keep_last: 5\n", "snapshots.retention was removed"},
+		"old retention map form":      {"snapshots:\n  retention:\n    keep_last: 5\n", "snapshots.retention must be a duration string"},
 	}
 	for name, c := range cases {
 		var out, errb bytes.Buffer
@@ -269,8 +269,12 @@ func TestResolveHealth_CrossChecksResolvedValues(t *testing.T) {
 	if _, err := resolveHealth(cfg, 20*time.Second, true); err == nil {
 		t.Error("flag 20s with 3*10s polling: want error")
 	}
-	if _, err := resolveHealth(cfg, 45*time.Second, true); err != nil {
-		t.Errorf("flag 45s: %v", err)
+	if _, err := resolveHealth(cfg, 100*time.Second, true); err != nil {
+		t.Errorf("flag 100s: %v", err)
+	}
+	// 60s fits interval*threshold but not the default 60s stability window.
+	if _, err := resolveHealth(cfg, 60*time.Second, true); err == nil || !strings.Contains(err.Error(), "stability_window") {
+		t.Errorf("flag 60s with the default stability window: err = %v, want a stability_window refusal", err)
 	}
 	if _, err := resolveHealth(nil, 3*time.Second, true); err == nil {
 		t.Error("flag 3s <= default 5s grace: want error")

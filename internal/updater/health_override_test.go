@@ -6,7 +6,7 @@ import (
 )
 
 func TestCheckHealthTimeoutOverride(t *testing.T) {
-	u := &Updater{HealthInterval: 10 * time.Second, HealthThreshold: 3, StartupGrace: 5 * time.Second}
+	u := &Updater{HealthInterval: 10 * time.Second, HealthThreshold: 3, StartupGrace: 5 * time.Second, StabilityWindow: 10 * time.Second}
 	cases := []struct {
 		d       time.Duration
 		wantErr bool
@@ -15,6 +15,7 @@ func TestCheckHealthTimeoutOverride(t *testing.T) {
 		{30 * time.Second, true},  // == threshold*interval
 		{20 * time.Second, true},  // < threshold*interval
 		{31 * time.Second, false}, // fits
+		{40 * time.Second, false}, // == window + interval + 20s
 	}
 	for _, c := range cases {
 		if err := u.checkHealthTimeoutOverride(c.d); (err != nil) != c.wantErr {
@@ -27,6 +28,14 @@ func TestCheckHealthTimeoutOverride(t *testing.T) {
 	}
 	if (&Updater{}).checkHealthTimeoutOverride(3*time.Second) == nil {
 		t.Error("timeout <= default grace: want error")
+	}
+	// Default 60s stability window: a 65s label cannot fit window + interval.
+	w := &Updater{HealthInterval: 5 * time.Second, StartupGrace: time.Second}
+	if err := w.checkHealthTimeoutOverride(65 * time.Second); err == nil {
+		t.Error("timeout <= stability window + interval: want error")
+	}
+	if err := w.checkHealthTimeoutOverride(66 * time.Second); err != nil {
+		t.Errorf("timeout > stability window + interval refused: %v", err)
 	}
 }
 

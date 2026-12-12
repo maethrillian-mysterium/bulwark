@@ -620,6 +620,29 @@ snapshots:
 The password file must be readable by the `bulwark` user. Create
 it on the host with `umask 077; echo $REPO_PASSWORD > restic.password`.
 
+**Retention.** The pre-update snapshot of a *successful* update is kept
+rather than destroyed at once, so the data can still be restored by
+hand (for Proxmox, the VM/LXC snapshot is the only restore point).
+`snapshots.retention` (default `24h`; `0s` = destroy at the next
+successful cycle) sets the minimum age. A kept snapshot is destroyed by
+the first successful `--apply` scan cycle that starts after the update
+*and* once the retention has elapsed, whichever is later. Retained
+snapshots are recorded in `snapshot-retention.json` under `--data-dir`;
+without a data dir there is nowhere to record them and they are
+destroyed immediately, as before. A failed destroy is retried next
+cycle, and a container whose update rolled back keeps its earlier
+snapshot. A snapshot kept after a failed rollback is never destroyed
+automatically.
+
+**Health for containers without a HEALTHCHECK.** Such a container is
+healthy only once it has stayed Running, with no restart, for
+`health.stability_window` (default `60s`) and the grace period. Any
+restart during the wait (restart-policy crash loop) fails the update
+and rolls it back, with or without a HEALTHCHECK. `health.timeout`
+(default `120s`, also the `--health-timeout` default) must be longer
+than the window plus one `health.interval`; a shorter value, or a
+`bulwark.health.timeout` label that is too short, is refused.
+
 ---
 
 ## Step 13 — Private registry credentials
