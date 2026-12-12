@@ -411,17 +411,25 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 	if !rec.dryRun {
 		// Phase 2 holds too: an update the updater refused without touching
 		// anything (verify-before-pull, shared-network dependents) is
-		// reported Blocked and stack-skips its peers like any hold.
+		// reported Blocked and stack-skips its peers like any hold. A
+		// stack-skipped update holds its own depends-on dependents and
+		// network sharers this cycle, so it is remembered as well: when its
+		// scan errors next, a dependency chain must not apply around it.
 		remembered := make(map[string]bool, len(holds))
 		for _, h := range holds {
 			remembered[h.ContainerName] = true
 		}
 		for _, c := range candidates {
 			oc, ok := out[c.r.Container.Name]
-			if !ok || !oc.Blocked || oc.Success || remembered[c.r.Container.Name] {
+			if !ok || oc.Success || remembered[c.r.Container.Name] {
 				continue
 			}
-			remember(c.r, c.project, "apply-refused", oc.HoldReason)
+			switch {
+			case oc.Blocked:
+				remember(c.r, c.project, "apply-refused", oc.HoldReason)
+			case oc.StackSkipped:
+				remember(c.r, c.project, "stack-skipped", fmt.Sprintf("stack-skipped behind %q", oc.StackPeer))
+			}
 		}
 		rememberHolds(rec.st, ordered, holds, evalStart, logger)
 	}
@@ -884,7 +892,8 @@ const erroredScanHoldLookback = 20
 //
 //   - Any other hold it carried when it was last evaluated (stack-hold
 //     memory, see rememberHolds: trust-gate block, snapshot hold, unusable
-//     labels, an apply the updater refused untouched) keeps holding until a cycle evaluates it again
+//     labels, an apply the updater refused untouched, a stack-skip) keeps
+//     holding until a cycle evaluates it again
 //     and does not hold it. Nothing it changes since (a new approval, a fixed
 //     label) releases it while its scan errors: the check that would re-judge
 //     it cannot run.
@@ -965,17 +974,19 @@ func erroredScanHold(r scanner.Result, st *store.Store, gate *verify.Gate, hist 
 }
 
 // rememberHolds records an apply phase's holds in the stack-hold memory (not
-// in dry-run). With clearBefore set, every container in results that phase 1
-// evaluated (its scan succeeded, it was not crash-looping and it was not a
-// hold-only peer) and that is not held is cleared, unless its record is newer
-// than clearBefore (another process held it meanwhile). Containers the phase
-// did not evaluate (an errored scan, a crash-looping container skipped before
-// any lookup, a hold-only peer, one outside this cycle's subset) keep what
-// they had. A crash loop is held live every cycle it lasts, so it needs no
-// record, and a container whose registry lookup always fails is not frozen
-// by one crash loop: a check that could not run releases nothing. The in-process
-// backstop takes the same update, so a hold whose record could not be
-// written still holds for the life of this process.
+// in dry-run). With clearBefore set, every container in results that the
+// phase fully evaluated and did not hold is cleared, unless its record is
+// newer than clearBefore (another process held it meanwhile). Fully
+// evaluated means its scan succeeded, it was not skipped and both its running
+// and its registry digest are known; a monitor-only container, which never
+// holds anything, is cleared too. Anything else keeps what it had: an errored
+// scan, an unknown local digest, a skip (crash loop, exclusion, opt-out), a
+// hold-only peer, a container outside this cycle's subset. A crash loop is
+// held live every cycle it lasts, so it needs no record, and one crash loop
+// does not freeze a container whose registry lookup always fails.
+//
+// A write that fails is kept in the in-process backstop (unrecordedHolds)
+// until a later write for those containers succeeds.
 func rememberHolds(st *store.Store, results []scanner.Result, holds []store.StackHoldRecord, clearBefore time.Time, logger *slog.Logger) {
 	held := make(map[string]bool, len(holds))
 	for _, h := range holds {
@@ -983,7 +994,7 @@ func rememberHolds(st *store.Store, results []scanner.Result, holds []store.Stac
 	}
 	var cleared []store.StackHoldRef
 	for _, r := range results {
-		if r.Err != nil || r.HoldOnly || r.SkippedRestarting() || held[r.Container.Name] {
+		if held[r.Container.Name] || !fullyEvaluated(r) {
 			continue
 		}
 		cleared = append(cleared, store.StackHoldRef{ContainerID: r.Container.ID, ContainerName: r.Container.Name, ComposeProject: r.Container.ComposeProject()})
@@ -992,16 +1003,36 @@ func rememberHolds(st *store.Store, results []scanner.Result, holds []store.Stac
 	for i := range holds {
 		holds[i].HeldAt = now
 	}
-	unrecordedHolds.update(st, holds, cleared, clearBefore)
 	if err := st.UpdateStackHolds(holds, cleared, clearBefore); err != nil {
 		logger.Error("apply: could not record stack holds; holds are kept in memory for this process only", "err", err, "held", len(holds))
+		unrecordedHolds.update(st, holds, cleared, clearBefore)
+		return
 	}
+	// Written: the file now speaks for these containers.
+	var written []store.StackHoldRef
+	for _, h := range holds {
+		written = append(written, store.StackHoldRef{ContainerID: h.ContainerID, ContainerName: h.ContainerName, ComposeProject: h.ComposeProject})
+	}
+	unrecordedHolds.update(st, nil, written, now.Add(time.Nanosecond))
+	unrecordedHolds.update(st, nil, cleared, clearBefore)
 }
 
-// unrecordedHolds mirrors the stack-hold memory in process, per data dir,
-// so a hold whose record could not be written (disk full, lock timeout,
-// damaged file) still holds when the container's scan errors later in this
-// process's life. A one-shot `scan --apply` loses it on exit.
+// fullyEvaluated reports whether this cycle judged r's update completely,
+// so that not holding it may clear its stack-hold record.
+func fullyEvaluated(r scanner.Result) bool {
+	if r.HoldOnly || r.Err != nil {
+		return false
+	}
+	if r.MonitorOnly {
+		return true // never a hold, whatever its scan says
+	}
+	return !r.Skipped && r.LocalDigest != "" && r.RegistryDigest != ""
+}
+
+// unrecordedHolds keeps, per data dir, the holds whose record could not be
+// written (disk full, lock timeout, damaged file), so they still hold when
+// the container's scan errors later in this process's life. A one-shot
+// `scan --apply` loses it on exit.
 var unrecordedHolds = &holdBackstop{}
 
 type holdBackstop struct {

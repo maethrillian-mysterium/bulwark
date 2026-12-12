@@ -12,9 +12,10 @@ import (
 )
 
 // Stack-hold memory. A container that the apply phase HOLDS (trust-gate
-// block, snapshot hold, unusable labels, a failed update, crash-looping, any
-// hold that keeps its compose project and its bulwark.depends-on dependents
-// from moving) is remembered here, together with why. When that container's
+// block, snapshot hold, unusable labels, a failed or refused update, a
+// stack-skip: any hold that keeps its compose project or its
+// bulwark.depends-on dependents from moving) is remembered here, together
+// with why. Crash loops are held live and not recorded. When that container's
 // scan errors on a later cycle there is no candidate to evaluate, so the
 // apply phase cannot tell whether it would still be held; it reads this
 // memory and keeps holding (fail closed). A check that cannot run never

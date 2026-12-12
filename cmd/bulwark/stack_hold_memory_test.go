@@ -364,3 +364,113 @@ func TestU10o_ClearDoesNotDropNewerHold(t *testing.T) {
 		t.Fatalf("a hold newer than the evaluation must survive its clear, got %v %v", holds, err)
 	}
 }
+
+// Review round 2, major 1: a stack-skipped container holds its own
+// depends-on dependents in its cycle, so it is remembered: a chain
+// app <- db <- c must not apply c when db's scan errors next.
+func TestU10o_StackSkippedChainCarries(t *testing.T) {
+	st := openStore(t)
+	chain := func() ([]scanner.Result, *stubUpdaterDocker) {
+		results, stub := stackFixture(nil)
+		for i := range results {
+			delete(results[i].Container.Labels, "com.docker.compose.project")
+			delete(results[i].Container.Labels, "com.docker.compose.depends_on")
+		}
+		results[1].Dependencies = []string{"app"} // db depends on app
+		c := results[1]
+		c.Container = docker.Container{ID: "c-id", Name: "c", Image: "example.com/c:1", Labels: map[string]string{}}
+		c.Dependencies = []string{"db"}
+		results = append(results, c)
+		stub.containers["c-id"] = sampleUpdaterInspect("c-id", "c", "example.com/c:1")
+		return results, stub
+	}
+	results, stub := chain()
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), vulnGate("app"), api.NewMetrics(), nil)
+	if !out["app"].Blocked || !out["db"].StackSkipped || !out["c"].StackSkipped {
+		t.Fatalf("cycle 1: app held, db and c skipped, got %+v", out)
+	}
+	unrecordedHolds.reset()
+	results2, stub2 := chain()
+	results2[1].Err = errors.New("registry resolve: 503")
+	results2[1].RegistryDigest, results2[1].Assessment = "", nil
+	out2 := applyEligibleUpdates(context.Background(), results2, &updater.Updater{Docker: stub2, Logger: quietLogger()}, st, nil, quietLogger(), vulnGate("app"), api.NewMetrics(), nil)
+	if oc := out2["c"]; !oc.StackSkipped || oc.StackPeer != "db" || len(stub2.pullOrder) != 0 {
+		t.Fatalf("c must stay behind db, got %+v pulls %v", out2, stub2.pullOrder)
+	}
+}
+
+// Review round 2, minor 3: only a full evaluation clears. An unknown local
+// digest or a skip keeps the record; monitor-only (never a hold) clears it.
+func TestU10o_OnlyFullEvaluationClears(t *testing.T) {
+	cases := map[string]struct {
+		mutate func(*scanner.Result)
+		keep   bool
+	}{
+		"unknown local digest": {func(r *scanner.Result) { r.LocalDigest = "" }, true},
+		"skipped":              {func(r *scanner.Result) { r.Skipped, r.SkipReason = true, "excluded" }, true},
+		"monitor-only":         {func(r *scanner.Result) { r.MonitorOnly = true }, false},
+		"no update":            {func(r *scanner.Result) { r.RegistryDigest, r.Assessment = r.LocalDigest, nil }, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			st := openStore(t)
+			results, stub := stackFixture(nil)
+			pinResults(t, st, results)
+			applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), vulnGate("app"), api.NewMetrics(), nil)
+			results2, stub2 := stackFixture(nil)
+			tc.mutate(&results2[0])
+			applyEligibleUpdates(context.Background(), results2, &updater.Updater{Docker: stub2, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+			holds, err := st.StackHoldsForContainer("app-id", "app", "media")
+			if err != nil || (len(holds) == 1) != tc.keep {
+				t.Fatalf("keep=%v, got %v %v", tc.keep, holds, err)
+			}
+		})
+	}
+}
+
+// peekDocker runs peek before every pull (phase 2).
+type peekDocker struct {
+	*stubUpdaterDocker
+	peek func()
+}
+
+func (p peekDocker) PullImage(ctx context.Context, ref string) error {
+	p.peek()
+	return p.stubUpdaterDocker.PullImage(ctx, ref)
+}
+
+// Review round 2, minor 4: phase 1's holds are on disk before phase 2
+// touches any container (a crash mid-apply cannot lose them), and the phase
+// clears only records older than its own start.
+func TestU10o_PhaseOneWriteAndEvalStart(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(map[string]string{"bulwark.snapshot.dataset": "tank/app"})
+	results = append(results, scanner.Result{
+		Container:      docker.Container{ID: "solo-id", Name: "solo", Image: "example.com/solo:1", Labels: map[string]string{}},
+		LocalDigest:    "sha256:old",
+		RegistryDigest: "sha256:new",
+		Assessment:     results[0].Assessment,
+	})
+	stub.containers["solo-id"] = sampleUpdaterInspect("solo-id", "solo", "example.com/solo:1")
+	pinResults(t, st, results)
+	sawHold := false
+	peek := func() {
+		holds, err := st.StackHoldsForContainer("app-id", "app", "media")
+		sawHold = err == nil && len(holds) == 1
+		// Another process holds solo while this phase runs.
+		if err := st.UpdateStackHolds([]store.StackHoldRecord{{ContainerID: "solo-id", ContainerName: "solo", Reason: "other process"}}, nil, time.Time{}); err != nil {
+			t.Error(err)
+		}
+	}
+	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: peekDocker{stub, peek}, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if !out["solo"].Success {
+		t.Fatalf("solo must apply, got %+v", out)
+	}
+	if !sawHold {
+		t.Fatal("app's phase-1 hold must be on disk before phase 2 pulls anything")
+	}
+	if holds, err := st.StackHoldsForContainer("solo-id", "solo", ""); err != nil || len(holds) != 1 {
+		t.Fatalf("a hold recorded after this phase started must survive its clear, got %v %v", holds, err)
+	}
+}
