@@ -17,6 +17,33 @@ type candidateView struct {
 	Service     string `json:"service,omitempty"`
 	ComposePath string `json:"compose_path,omitempty"`
 	CapturedAt  string `json:"captured_at,omitempty"`
+	// Review is the pre-filled review (signature status, scan result,
+	// changelog) so approving is one action. Always present; data that was
+	// never recorded reads "unknown" / "not scanned" / "none recorded".
+	Review candidateReview `json:"review"`
+}
+
+// candidateReview is the dashboard projection of store.PinReview.
+type candidateReview struct {
+	Signature       string `json:"signature"`
+	SignatureDetail string `json:"signature_detail,omitempty"`
+	Scan            string `json:"scan"`
+	BlockingVulns   int    `json:"blocking_vulns,omitempty"`
+	HighestSeverity string `json:"highest_severity,omitempty"`
+	Changelog       string `json:"changelog"`
+	ChangelogText   string `json:"changelog_text,omitempty"`
+	Decision        string `json:"decision,omitempty"`
+	GatedAt         string `json:"gated_at,omitempty"`
+}
+
+func reviewView(p store.PinRecord) candidateReview {
+	r := p.ReviewOrDefault()
+	return candidateReview{
+		Signature: r.Signature, SignatureDetail: r.SignatureDetail,
+		Scan: r.Scan, BlockingVulns: r.BlockingVulns, HighestSeverity: r.HighestSeverity,
+		Changelog: r.Changelog, ChangelogText: r.ChangelogText,
+		Decision: r.Decision, GatedAt: r.GatedAt,
+	}
 }
 
 // listCandidates surfaces pins in a candidate or canary state (the trust engine items a
@@ -46,6 +73,7 @@ func (h *StateHandler) listCandidates(w http.ResponseWriter, _ *http.Request) {
 			Service:     p.Service,
 			ComposePath: p.ComposePath,
 			CapturedAt:  p.CapturedAt,
+			Review:      reviewView(p),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })

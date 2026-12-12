@@ -23,6 +23,63 @@ type PinRecord struct {
 	Service     string   `json:"service,omitempty"`
 	CapturedAt  string   `json:"captured_at"`
 	CanaryState string   `json:"canary_state,omitempty"` // candidate|canary|promoted|rolled-back
+
+	// Review is what the maintainer needs to approve this candidate in one
+	// action: signature status, scan result and changelog, filled by reconcile
+	// from the trust gate's verdict. Absent on pins written before it existed
+	// (backward compatible); readers must use ReviewOrDefault so missing data
+	// reads as "unknown"/"not scanned", never as clean.
+	Review *PinReview `json:"review,omitempty"`
+}
+
+// Review field values. Anything not positively established is one of the
+// "unknown"/"not scanned"/"not checked" values: a missing result must never
+// look clean.
+const (
+	ReviewSignatureVerified   = "verified"
+	ReviewSignatureUnverified = "unverified"  // evaluated, unsigned or untrusted signer
+	ReviewSignatureUnknown    = "unknown"     // the check ran but could not complete
+	ReviewSignatureNotChecked = "not checked" // the signature axis was not evaluated
+
+	ReviewScanClean      = "clean"       // scanned; nothing at or above the block threshold
+	ReviewScanVulnerable = "vulnerable"  // blocking vulnerabilities found
+	ReviewScanUnknown    = "unknown"     // the scan ran but could not answer
+	ReviewScanNotScanned = "not scanned" // no scan was run (or no record)
+
+	ReviewChangelogNone = "none recorded"
+)
+
+// PinReview is the pre-filled review of a candidate pin.
+type PinReview struct {
+	Signature       string `json:"signature"`                  // one of ReviewSignature*
+	SignatureDetail string `json:"signature_detail,omitempty"` // signer identity / short detail
+	Scan            string `json:"scan"`                       // one of ReviewScan*
+	BlockingVulns   int    `json:"blocking_vulns,omitempty"`
+	HighestSeverity string `json:"highest_severity,omitempty"`
+	Changelog       string `json:"changelog,omitempty"`      // release URL (http/https only)
+	ChangelogText   string `json:"changelog_text,omitempty"` // short excerpt
+	Decision        string `json:"decision,omitempty"`       // gate decision: allow|warn|break-glass
+	GatedAt         string `json:"gated_at,omitempty"`       // RFC 3339
+}
+
+// ReviewOrDefault returns the pin's review with every empty field made
+// explicit: a legacy pin with no review reads as signature "unknown", scan
+// "not scanned", changelog "none recorded".
+func (p PinRecord) ReviewOrDefault() PinReview {
+	var r PinReview
+	if p.Review != nil {
+		r = *p.Review
+	}
+	if r.Signature == "" {
+		r.Signature = ReviewSignatureUnknown
+	}
+	if r.Scan == "" {
+		r.Scan = ReviewScanNotScanned
+	}
+	if r.Changelog == "" && r.ChangelogText == "" {
+		r.Changelog = ReviewChangelogNone
+	}
+	return r
 }
 
 type pinsFile struct {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -87,4 +88,45 @@ func TestPinStore_GetDistinguishesNotFoundFromReadError(t *testing.T) {
 			t.Fatal("a read-error result must not report ok=true")
 		}
 	})
+}
+
+func TestPinRecordReviewBackwardCompatible(t *testing.T) {
+	dir := t.TempDir()
+	// A pins.json written before Review existed.
+	legacy := `{"version":1,"pins":{"web/app":{"ref":"nginx:1.27","index_digest":"sha256:abc","captured_at":"2026-01-01T00:00:00Z","canary_state":"candidate"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "pins.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ps := OpenPinStore(dir)
+	rec, ok, err := ps.Get("web/app")
+	if err != nil || !ok {
+		t.Fatalf("Get: %v %v", ok, err)
+	}
+	if rec.Review != nil {
+		t.Fatal("legacy pin must have no review")
+	}
+	rv := rec.ReviewOrDefault()
+	if rv.Signature != ReviewSignatureUnknown || rv.Scan != ReviewScanNotScanned || rv.Changelog != ReviewChangelogNone {
+		t.Fatalf("legacy default review looks clean or empty: %+v", rv)
+	}
+	// Round trip with a review; omitted again when nil.
+	rec.Review = &PinReview{Signature: ReviewSignatureVerified, Scan: ReviewScanClean, Changelog: "https://example.com/r"}
+	if err := ps.Set("web/app", rec); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := ps.Get("web/app")
+	if got.Review == nil || got.Review.Signature != ReviewSignatureVerified {
+		t.Fatalf("review lost: %+v", got.Review)
+	}
+	rec.Review = nil
+	_ = ps.Set("web/app", rec)
+	raw, _ := os.ReadFile(filepath.Join(dir, "pins.json"))
+	if strings.Contains(string(raw), "review") {
+		t.Fatalf("nil review must be omitted from JSON: %s", raw)
+	}
+	// Keep a partially filled review honest.
+	part := PinRecord{Review: &PinReview{Signature: ReviewSignatureVerified}}.ReviewOrDefault()
+	if part.Scan != ReviewScanNotScanned {
+		t.Fatalf("partial review scan = %q", part.Scan)
+	}
 }

@@ -487,3 +487,69 @@ func TestDIUN_ValidateReconcileAuth(t *testing.T) {
 		t.Errorf("enabled HMAC should satisfy reconcile auth: %v", err)
 	}
 }
+
+// --- new tag of a running image --------------------------------------------
+
+func newTagContainers(images ...string) *fakeDocker {
+	fd := &fakeDocker{images: map[string]*docker.ImageInspect{}}
+	for i, img := range images {
+		name := "app" + string(rune('a'+i))
+		fd.containers = append(fd.containers, docker.Container{
+			ID: "c" + name, Name: name, Image: img, ImageID: "sha256:l" + name,
+			Labels: map[string]string{"com.docker.compose.project": "media"},
+		})
+	}
+	return fd
+}
+
+func TestDIUN_NewTagOfRunningImageReconcilesTheOnlyContainer(t *testing.T) {
+	fr := &fakeReconciler{out: reconcile.Outcome{Queued: true, Decision: verify.DecisionAllow}}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = newTagContainers("registry.example.com/acme/app:1.2.3", "registry.example.com/acme/other:9")
+		h.Registry = &fakeRegistry{}
+		h.Reconciler = fr
+	})
+	resp := postJSON(h, map[string]any{"status": "new", "image": "registry.example.com/acme/app:1.2.4", "digest": "sha256:newdigest"})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var body diunResponse
+	_ = json.Unmarshal(resp.Body.Bytes(), &body)
+	if !body.ContainerMatched || body.ContainerName != "appa" {
+		t.Fatalf("expected the single same-repository container to match, got %+v", body)
+	}
+	if len(fr.got) != 1 || fr.got[0].Ref != "registry.example.com/acme/app:1.2.4" || fr.got[0].Service != "appa" || fr.got[0].Stack != "media" {
+		t.Fatalf("reconcile calls = %+v", fr.got)
+	}
+	if body.Kind != "patch" {
+		t.Fatalf("classifier should compare the running tag 1.2.3 with 1.2.4 (patch), got kind %q", body.Kind)
+	}
+}
+
+func TestDIUN_NewTagAmbiguousRepositoryDoesNotReconcile(t *testing.T) {
+	fr := &fakeReconciler{}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = newTagContainers("registry.example.com/acme/app:1.2.3", "registry.example.com/acme/app:1.1.0")
+		h.Registry = &fakeRegistry{}
+		h.Reconciler = fr
+	})
+	resp := postJSON(h, map[string]any{"status": "new", "image": "registry.example.com/acme/app:1.2.4", "digest": "sha256:newdigest"})
+	var body diunResponse
+	_ = json.Unmarshal(resp.Body.Bytes(), &body)
+	if body.ContainerMatched || len(fr.got) != 0 {
+		t.Fatalf("ambiguous repository must not match or reconcile: matched=%v calls=%d", body.ContainerMatched, len(fr.got))
+	}
+}
+
+func TestDIUN_ExactTagStillWinsOverRepositoryMatch(t *testing.T) {
+	fr := &fakeReconciler{}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = newTagContainers("registry.example.com/acme/app:1.2.3", "registry.example.com/acme/app:1.2.4")
+		h.Registry = &fakeRegistry{}
+		h.Reconciler = fr
+	})
+	postJSON(h, map[string]any{"status": "new", "image": "registry.example.com/acme/app:1.2.4", "digest": "sha256:newdigest"})
+	if len(fr.got) != 1 || fr.got[0].Service != "appb" {
+		t.Fatalf("exact tag match must win, got %+v", fr.got)
+	}
+}

@@ -64,3 +64,50 @@ func TestListCandidates_RouteOmittedWithoutPins(t *testing.T) {
 		t.Fatalf("status = %d, want 404 (route omitted when Pins is nil)", resp.StatusCode)
 	}
 }
+
+func TestListCandidates_ReviewPrefilled(t *testing.T) {
+	ps := store.OpenPinStore(t.TempDir())
+	if err := ps.Set("web/app", store.PinRecord{
+		Ref: "registry.example.com/acme/app:1.2.4", IndexDigest: "sha256:abc", CanaryState: store.CanaryCandidate,
+		Review: &store.PinReview{
+			Signature: store.ReviewSignatureVerified, SignatureDetail: "ci@example.com",
+			Scan: store.ReviewScanVulnerable, BlockingVulns: 2, HighestSeverity: "high",
+			Changelog: "https://example.com/acme/app/releases/tag/1.2.4", ChangelogText: "Fixes a crash.",
+			Decision: "warn", GatedAt: "2026-01-02T03:04:05Z",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy / unscanned entry: no review recorded at all.
+	if err := ps.Set("web/old", store.PinRecord{Ref: "redis:7", IndexDigest: "sha256:def", CanaryState: store.CanaryCandidate}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newStateServer(t, &StateHandler{Store: st, Pins: ps})
+	resp, err := http.Get(srv.URL + "/api/v1/candidates")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var raw []map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 2 {
+		t.Fatalf("got %d candidates", len(raw))
+	}
+	app := raw[0]["review"].(map[string]any)
+	if app["signature"] != "verified" || app["scan"] != "vulnerable" || app["changelog"] != "https://example.com/acme/app/releases/tag/1.2.4" {
+		t.Errorf("new-tag candidate review = %v", app)
+	}
+	if app["blocking_vulns"].(float64) != 2 || app["changelog_text"] != "Fixes a crash." || app["gated_at"] == "" {
+		t.Errorf("review detail missing: %v", app)
+	}
+	old := raw[1]["review"].(map[string]any)
+	if old["scan"] != "not scanned" || old["signature"] != "unknown" || old["changelog"] != "none recorded" {
+		t.Errorf("unscanned candidate must say so, got %v", old)
+	}
+}

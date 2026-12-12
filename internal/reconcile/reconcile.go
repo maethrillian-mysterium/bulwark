@@ -25,6 +25,12 @@ type Update struct {
 	Service     string // service name
 	ComposePath string // host compose file, when known (for later rollback)
 	Source      string // adapter/source label for the pin record
+
+	// ReleaseURL and Changelog pre-fill the candidate's review (changelog
+	// link and a short excerpt) when the caller knows them. Both optional;
+	// the URL is kept only when it is http(s).
+	ReleaseURL string
+	Changelog  string
 }
 
 func (u Update) key() string { return u.Stack + "/" + u.Service }
@@ -131,6 +137,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, u Update) (Outcome, error) {
 	// promotion. The gate has already confirmed a verified, digest-pinned ref.
 	rec.CanaryState = store.CanaryCandidate
 	rec.CapturedAt = r.now().UTC().Format(time.RFC3339)
+	rec.Review = BuildReview(v, u, r.now())
 	if r.Pins != nil {
 		if err := r.Pins.Set(u.key(), rec); err != nil {
 			return out, fmt.Errorf("reconcile: record candidate pin: %w", err)
@@ -158,4 +165,53 @@ func (r *Reconciler) audit(action, key string, rec store.PinRecord, detail strin
 		Digest:    rec.IndexDigest,
 		Detail:    detail,
 	})
+}
+
+// maxChangelogText bounds the changelog excerpt kept on a pin record.
+const maxChangelogText = 500
+
+// BuildReview turns a trust-gate verdict (plus the caller's changelog data)
+// into the review pre-filled on a candidate pin. Anything the verdict did not
+// establish is recorded as "unknown" / "not checked" / "not scanned", never as
+// clean. Error text is deliberately not copied (it can carry paths/hosts).
+func BuildReview(v verify.Verdict, u Update, at time.Time) *store.PinReview {
+	rv := &store.PinReview{
+		Decision: string(v.Decision),
+		GatedAt:  at.UTC().Format(time.RFC3339),
+	}
+	switch {
+	case !v.Signature.Evaluated:
+		rv.Signature = store.ReviewSignatureNotChecked
+	case v.Signature.Err != nil:
+		rv.Signature = store.ReviewSignatureUnknown
+		rv.SignatureDetail = "verification could not be completed"
+	case v.Signature.Verified:
+		rv.Signature = store.ReviewSignatureVerified
+		rv.SignatureDetail = v.Signature.Identity
+	default:
+		rv.Signature = store.ReviewSignatureUnverified
+		rv.SignatureDetail = v.Signature.Detail
+	}
+	switch {
+	case !v.Vuln.Evaluated:
+		rv.Scan = store.ReviewScanNotScanned
+	case v.Vuln.Err != nil:
+		rv.Scan = store.ReviewScanUnknown
+	case len(v.Vuln.Blocking) > 0:
+		rv.Scan = store.ReviewScanVulnerable
+		rv.BlockingVulns = len(v.Vuln.Blocking)
+		rv.HighestSeverity = v.Vuln.Highest.String()
+	default:
+		rv.Scan = store.ReviewScanClean
+	}
+	if url := strings.TrimSpace(u.ReleaseURL); strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") {
+		rv.Changelog = url
+	}
+	if txt := strings.TrimSpace(u.Changelog); txt != "" {
+		if r := []rune(txt); len(r) > maxChangelogText {
+			txt = string(r[:maxChangelogText]) + "..."
+		}
+		rv.ChangelogText = txt
+	}
+	return rv
 }
