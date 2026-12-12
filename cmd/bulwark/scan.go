@@ -535,7 +535,7 @@ func filterByApproval(st *store.Store, events []notifier.Event, applied map[stri
 		// covers it: the update is held until approved again, so keep
 		// reminding (dedup TTL still applies) instead of going silent.
 		if rec.Decision == store.DecisionApproved {
-			failed, ferr := st.LookupFailedApply(store.FailedApplyKey{ContainerName: e.Container, RegistryDigest: e.RegistryDigest})
+			failed, ferr := st.LookupFailedDigest(e.RegistryDigest)
 			if ferr != nil || (failed != nil && !rec.DecidedAt.After(failed.FailedAt)) {
 				kept = append(kept, e)
 				continue
