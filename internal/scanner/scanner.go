@@ -260,8 +260,10 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		case enableUnrecorded && !enableUnrecordedTrue:
 			// An unrecorded enable that is not a plain opt-in (a typo, or
 			// "false") holds, like every other dropped trust label: the
-			// operator sees it rather than the container vanishing.
-			// RecordedLabels already added the problem.
+			// operator sees it rather than the container vanishing. The
+			// problem is stated here too, so the hold does not depend on
+			// RecordedLabels having reported it.
+			overrides.Problems = append(overrides.Problems, "opt-in mode: bulwark.enable is not recorded as operator-set, so the container is not opted in")
 		default:
 			r.Skipped = true
 			r.SkipReason = "opt-in mode: container lacks an operator-set bulwark.enable=true"
@@ -273,6 +275,13 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 				// image must not manage the container (U10l).
 				r.SkipReason += " (bulwark.enable is set but not recorded as operator-set; if you set it, record it with \"bulwark labels trust --data-dir <dir> <container> bulwark.enable=<value>\")"
 			}
+			return r
+		}
+		// Invariant: in opt-in mode a container that did not opt in is
+		// either skipped above or held here; it is never managed.
+		if len(overrides.Problems) == 0 {
+			r.Skipped = true
+			r.SkipReason = "opt-in mode: container lacks an operator-set bulwark.enable=true"
 			return r
 		}
 	}

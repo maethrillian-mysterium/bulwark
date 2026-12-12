@@ -343,10 +343,34 @@ func TestLabelModes_UnrecordedEnableMatrix(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := res[0]
+			if tc.value != "" && strings.Contains(r.SkipReason, tc.value+"\"") {
+				t.Fatalf("skip reason must not echo the label value: %q", r.SkipReason)
+			}
 			held := !r.Skipped && len(r.LabelProblems) > 0
 			if r.Skipped != tc.want.skipped || held != tc.want.held {
 				t.Fatalf("skipped=%v held=%v (reason %q, problems %v), want %+v", r.Skipped, held, r.SkipReason, r.LabelProblems, tc.want)
 			}
 		})
+	}
+}
+
+// A recorded value that differs from the label is not a record of it: in
+// opt-in mode the container is not opted in.
+func TestOptIn_RecordMismatchDoesNotOptIn(t *testing.T) {
+	fd := &fakeDocker{
+		containers: []docker.Container{{ID: "c1", Name: "sonarr", Image: lmImage, ImageID: "sha256:img",
+			Labels: map[string]string{"bulwark.enable": "yes"}}},
+		images: map[string]*docker.ImageInspect{"sha256:img": {}},
+	}
+	cfg := config.Defaults()
+	cfg.LabelMode = config.LabelModeOptIn
+	s := &Scanner{Docker: fd, Registry: &fakeRegistry{}, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg,
+		TrustedLabels: func(string) map[string]string { return map[string]string{"bulwark.enable": "true"} }}
+	res, err := s.Scan(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res[0].Skipped {
+		t.Fatalf("a mismatched record must not opt in: %+v", res[0])
 	}
 }

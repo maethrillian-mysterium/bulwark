@@ -199,9 +199,9 @@ func RecordedLabels(labels, recorded map[string]string) LabelSource {
 		}
 		// The value is deliberately left out: it may come from an image
 		// and must not be echoed into a notification or a command line.
-		// So is the key, unless it is one bulwark knows: any
-		// bulwark.hook.* or bulwark.snapshot.* key is a trust label, and
-		// an unknown one may come from an image too.
+		// An unknown key under a trust prefix may come from an image too, so
+		// it gets no suggested command and is only shown %q-quoted (escaped,
+		// never pasted into a command line) so the operator can find it.
 		if knownTrustLabel(k) {
 			out.Problems = append(out.Problems, fmt.Sprintf(
 				"%s is not recorded as operator-set and is ignored; check its value (docker inspect) and record it with \"bulwark labels trust --data-dir <dir> <container> %s=<value>\", or remove it",
