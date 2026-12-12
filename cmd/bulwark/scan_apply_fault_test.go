@@ -249,6 +249,7 @@ func sampleUpdaterInspect(id, name, imageRef string) *docker.ContainerInspect {
 	return &docker.ContainerInspect{
 		ID:              id,
 		Name:            "/" + name,
+		Image:           "sha256:old",
 		ImageRef:        imageRef,
 		Running:         true,
 		Health:          docker.HealthNone,
