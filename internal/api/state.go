@@ -916,12 +916,16 @@ func (h *StateHandler) deleteSession(w http.ResponseWriter, r *http.Request) {
 
 // emptyTriggerBody reports whether the request body is absent, empty, or an
 // empty JSON object. Anything else (or an unreadable body) is not empty.
+const maxEmptyTriggerBody = 64
+
 func emptyTriggerBody(r *http.Request) bool {
 	if r.Body == nil || r.ContentLength == 0 {
 		return true
 	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, 64))
-	if err != nil {
+	// Read one byte past the limit: a body longer than the limit is never
+	// "empty", whatever its first bytes look like.
+	b, err := io.ReadAll(io.LimitReader(r.Body, maxEmptyTriggerBody+1))
+	if err != nil || len(b) > maxEmptyTriggerBody {
 		return false
 	}
 	t := strings.Join(strings.Fields(string(b)), "")

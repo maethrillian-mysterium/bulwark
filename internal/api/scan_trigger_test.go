@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -290,4 +291,42 @@ func TestPostScanAcceptsDashboardEmptyJSONBody(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("full scan did not run")
 	}
+}
+
+// Bodies that start like an empty object but carry more must not pass,
+// including past the read limit and with an unknown (chunked) length.
+func TestPostScanRejectsPaddedAndChunkedBodies(t *testing.T) {
+	srv := scanTriggerServer(t, &StateHandler{
+		TriggerScan:         func(context.Context) error { t.Error("full scan must not run"); return nil },
+		TriggerScanFiltered: func(context.Context, ScanFilter) error { t.Error("filtered scan must not run"); return nil },
+	})
+	pad := strings.Repeat(" ", 62)
+	bodies := map[string]string{
+		"padded json":   "{}" + pad + `{"image":"nginx"}`,
+		"padded form":   "{}" + pad + "&image=nginx",
+		"two objects":   `{} {"image":"x"}`,
+		"trailing text": "{}" + strings.Repeat(" ", 30) + "x",
+	}
+	for name, body := range bodies {
+		for _, chunked := range []bool{false, true} {
+			var rd io.Reader = strings.NewReader(body)
+			if chunked {
+				rd = io.MultiReader(rd) // hides the length: sent chunked
+			}
+			req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/scans", rd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("%s (chunked=%v): status = %d, want 400", name, chunked, resp.StatusCode)
+			}
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
 }
