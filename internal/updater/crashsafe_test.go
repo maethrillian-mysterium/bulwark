@@ -27,6 +27,11 @@ type policyDocker struct {
 	mu         sync.Mutex
 	policyOps  []string
 	failPolicy bool
+	// lostPolicy applies the first policy change but reports it failed (a
+	// response lost on the way back).
+	lostPolicy bool
+	// created marks containers that exist but were never started.
+	created map[string]bool
 }
 
 func newPolicyDocker(policy string) *policyDocker {
@@ -55,6 +60,10 @@ func (p *policyDocker) UpdateRestartPolicy(_ context.Context, id string, rp dock
 	if c, ok := p.containers[id]; ok {
 		setPolicy(c, rp)
 	}
+	if p.lostPolicy {
+		p.lostPolicy = false
+		return errors.New("injected lost response")
+	}
 	return nil
 }
 
@@ -65,8 +74,11 @@ func (p *policyDocker) ListContainers(_ context.Context, _ bool) ([]docker.Conta
 			continue
 		}
 		state := "exited"
-		if c.Running {
+		switch {
+		case c.Running:
 			state = "running"
+		case p.created[c.ID]:
+			state = "created"
 		}
 		out = append(out, docker.Container{ID: c.ID, Name: c.NameWithoutSlash(), Image: c.ImageRef, State: state})
 	}
@@ -482,9 +494,11 @@ func TestRestartPolicy_RestoredAfterRenameFailure(t *testing.T) {
 
 // A failed policy clear stops the update before the rename: going on would
 // leave an old container a daemon restart starts beside its replacement.
+// The clear may have applied with its response lost, so the policy is put
+// back.
 func TestRestartPolicy_ClearFailureAbortsAndRestartsOld(t *testing.T) {
 	d := newPolicyDocker("always")
-	d.failPolicy = true
+	d.lostPolicy = true
 	res := fastUpdater(d).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 	assertOutcome(t, res, OutcomeStopFailedRestored)
 	if !strings.Contains(res.Err.Error(), "restart policy") {
@@ -492,6 +506,21 @@ func TestRestartPolicy_ClearFailureAbortsAndRestartsOld(t *testing.T) {
 	}
 	if containsOp(d.ops, "rename:old-id->app-bulwark-old") || !d.old().Running {
 		t.Fatalf("want no rename and the old container running: %v", d.ops)
+	}
+	if got := d.old().RestartPolicy().Name; got != "always" {
+		t.Fatalf("restart policy after a lost clear response = %q, want always", got)
+	}
+}
+
+// When the policy cannot be put back either, the old container still runs
+// and the outcome says the policy is wrong.
+func TestRestartPolicy_RestoreFailureKeepsServiceUp(t *testing.T) {
+	d := newPolicyDocker("always")
+	d.failPolicy = true
+	res := fastUpdater(d).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeRollbackFailed)
+	if !d.old().Running || !strings.Contains(res.Err.Error(), "is running but") {
+		t.Fatalf("running %v err %v", d.old().Running, res.Err)
 	}
 }
 

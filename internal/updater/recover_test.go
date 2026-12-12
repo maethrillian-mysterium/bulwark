@@ -90,6 +90,7 @@ func TestRecover_StoppingPhase_OldRestartedSnapshotDestroyed(t *testing.T) {
 
 func TestRecover_RecreatingPhase_NeverStartedNewRemovedNoRestore(t *testing.T) {
 	d := crashState(t, boolp(false))
+	d.created = map[string]bool{"new-app": true}
 	snap := &fakeSnapshotBackend{}
 	u := fastUpdater(d)
 	u.Snapshots = snap
@@ -122,8 +123,8 @@ func TestRecover_StartedPhase_FullRollbackWithRestore(t *testing.T) {
 	if len(snap.restored) != 1 {
 		t.Fatalf("the new container ran, so the snapshot must be restored: %v", snap.restored)
 	}
-	remove, restoreAt := indexOf(d.ops, "remove:new-app"), indexOf(d.ops, "start:old-id")
-	if remove < 0 || restoreAt < remove {
+	remove, oldStart := indexOf(d.ops, "remove:new-app"), indexOf(d.ops, "start:old-id")
+	if remove < 0 || oldStart < remove {
 		t.Fatalf("new must be removed before old starts: %v", d.ops)
 	}
 	assertOldBack(t, d, "always")
@@ -335,5 +336,76 @@ func TestRecover_WaitsForTheApplyLock(t *testing.T) {
 	}
 	if len(d.ops) != 0 {
 		t.Fatalf("touched: %v", d.ops)
+	}
+}
+
+// A "recreating" record whose new container ran and exited (a hand start)
+// still counts as having run.
+func TestRecover_RecreatingPhase_NewRanAndExited_Restores(t *testing.T) {
+	d := crashState(t, boolp(false)) // exited, not "created"
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	u.Journal = journalWith(JournalEntry{Phase: PhaseRecreating, NewID: "new-app", SnapshotID: "tank/app@s"})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryRolledBack || len(snap.restored) != 1 {
+		t.Fatalf("action %s restored %v", r.Action, snap.restored)
+	}
+}
+
+// The crash came while the daemon was still stopping the old container:
+// recovery waits for the stop to finish before restarting it.
+func TestRecover_StoppingPhase_WaitsForDaemonStop(t *testing.T) {
+	d := crashState(t, nil)
+	d.old().Name = "/app"
+	d.old().Running = true
+	sd := &settlingPolicy{policyDocker: d, stopsAfter: 3}
+	u := fastUpdater(sd)
+	u.stopSettle = 2 * time.Second
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStopping})
+	got, err := u.Recover(context.Background(), sd)
+	if err != nil || len(got) != 1 || got[0].Action != RecoveryRolledBack {
+		t.Fatalf("got %+v err %v", got, err)
+	}
+	if sd.inspects < 3 {
+		t.Fatalf("recovery did not wait for the daemon's stop (inspects %d)", sd.inspects)
+	}
+	if !d.old().Running {
+		t.Fatal("old container not running after recovery")
+	}
+}
+
+// settlingPolicy reports the old container running for the first few
+// inspects, then stopped, as a daemon finishing a stop would.
+type settlingPolicy struct {
+	*policyDocker
+	stopsAfter int
+	inspects   int
+}
+
+func (s *settlingPolicy) InspectContainer(ctx context.Context, id string) (*docker.ContainerInspect, error) {
+	if id == "old-id" {
+		s.inspects++
+		if s.inspects == s.stopsAfter {
+			s.old().Running = false
+		}
+	}
+	return s.policyDocker.InspectContainer(ctx, id)
+}
+
+// An update whose old container could not be removed stays on record as
+// finished, so recovery completes it instead of restoring the old image.
+func TestJournal_KeptWhenOldRemoveFails(t *testing.T) {
+	d := newPolicyDocker("")
+	d.healthTimeline = healthyTimeline
+	d.failNth["remove"] = 1
+	j := newRecordingJournal()
+	u := fastUpdater(d)
+	u.Journal = j
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeApplied)
+	e, ok := j.entries["old-id"]
+	if !ok || e.Phase != PhaseHealthy || e.NewID == "" {
+		t.Fatalf("journal entry = %+v (kept %v), want phase healthy with the new ID", e, ok)
 	}
 }

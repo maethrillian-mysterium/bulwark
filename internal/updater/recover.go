@@ -50,6 +50,9 @@ type Recovery struct {
 	// Note is extra advice for a successful recovery (for example a
 	// restart policy that could not be known).
 	Note string
+	// Journaled is true when the update was on record (a crash part way);
+	// false for a leftover found with no record.
+	Journaled bool
 }
 
 // Recover finishes or undoes updates that a crash, restart or OOM kill
@@ -134,7 +137,7 @@ func (u *Updater) Recover(ctx context.Context, lister ContainerLister) ([]Recove
 
 // recoverEntry resolves one journaled update.
 func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Container, logger *slog.Logger) Recovery {
-	r := Recovery{Container: e.Container, OldID: e.OldID, NewID: e.NewID, OldImage: e.OldImage, NewImage: e.NewImage, SnapshotID: e.SnapshotID}
+	r := Recovery{Container: e.Container, OldID: e.OldID, NewID: e.NewID, OldImage: e.OldImage, NewImage: e.NewImage, SnapshotID: e.SnapshotID, Journaled: true}
 	// needsHuman leaves everything as found. The journal entry is deleted
 	// afterwards, so the report carries what only it knew: the original
 	// restart policy (the old container may now have "no").
@@ -160,7 +163,14 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 	// kept for a human rather than thrown away or rolled back onto.
 	if e.Phase == PhaseHealthy && newExists {
 		if newC.State != "running" {
-			return needsHuman("the new %s had passed its health check but is %s now; the old container %s and the snapshot were kept", e.Container, newC.State, e.Container+PreservedSuffix)
+			kept := "nothing was changed"
+			if oldExists {
+				kept = fmt.Sprintf("the old container %s was kept", e.Container+PreservedSuffix)
+			}
+			if e.SnapshotID != "" {
+				kept += fmt.Sprintf(", and snapshot %s", e.SnapshotID)
+			}
+			return needsHuman("the new %s had passed its health check but is %s now; %s", e.Container, newC.State, kept)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
 		defer cancel()
@@ -251,9 +261,9 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		newID := e.NewID
 		if !newExists {
 			newID = "" // never created, or already gone
-		} else if newC.State == "running" {
-			// The journal says it was never started; it runs anyway (a
-			// restart policy, a hand start), so treat it as having run.
+		} else if newC.State != "created" {
+			// The journal says it was never started, yet it has run (a
+			// restart policy, a hand start): treat it as having written.
 			return rollback(newID, true)
 		}
 		return rollback(newID, false)

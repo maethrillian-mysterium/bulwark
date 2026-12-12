@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -32,7 +33,11 @@ func enableCrashSafety(ctx context.Context, u *updater.Updater, dataDir string, 
 		logger.Warn("apply: no --data-dir, so updates are not journaled; an update interrupted by a crash or restart is only recovered when no snapshot is involved")
 	}
 	if lister != nil {
-		if id := selfContainerID(ctx, lister); id != "" {
+		id, ambiguous := selfContainerID(ctx, lister, u.Docker)
+		if ambiguous != "" {
+			logger.Warn("apply: cannot tell which container is bulwark's own; give it the bulwark.enable=false label so it is never updated by itself", "reason", ambiguous)
+		}
+		if id != "" {
 			u.SelfID = id
 			logger.Info("apply: running in a container; it is never updated by bulwark itself", "id", shortContainerID(u.SelfID))
 		}
@@ -70,6 +75,7 @@ func runStartupRecovery(ctx context.Context, u *updater.Updater, lister updater.
 		switch r.Action {
 		case updater.RecoveryCompleted:
 			ev.Action, liveType, action = store.ActionApplied, api.EventApplySuccess, types.ActionAutoUpdated
+			ev.Image = r.NewImage
 		case updater.RecoveryRolledBack:
 			ev.Action, liveType, action = store.ActionRolledBack, api.EventApplyRolledBack, types.ActionRolledBack
 		default:
@@ -101,12 +107,20 @@ func runStartupRecovery(ctx context.Context, u *updater.Updater, lister updater.
 // Error text goes through notifier.FailureReason (scrubbed, truncated).
 func recoveryLine(r updater.Recovery) string {
 	var b strings.Builder
-	b.WriteString("Startup recovery: bulwark stopped part way through updating this container. ")
+	if r.Journaled {
+		b.WriteString("Startup recovery: bulwark stopped part way through updating this container. ")
+	} else {
+		b.WriteString("Startup recovery: found the container left over from an earlier update under its " + updater.PreservedSuffix + " name, with no record of that update. ")
+	}
 	switch r.Action {
 	case updater.RecoveryCompleted:
 		b.WriteString("The new container had passed its health check; the update was completed.")
 	case updater.RecoveryRolledBack:
-		b.WriteString("The update was undone and the old container is running again.")
+		if r.Journaled {
+			b.WriteString("The update was undone and the old container is running again.")
+		} else {
+			b.WriteString("It was renamed back and is running again.")
+		}
 	case updater.RecoveryFailed:
 		b.WriteString("Undoing the update failed; the service may be down.")
 	default:
@@ -119,10 +133,12 @@ func recoveryLine(r updater.Recovery) string {
 			b.WriteString(".")
 		}
 	}
-	if r.Note != "" {
+	if note := notifier.FailureReason(errors.New(r.Note)); r.Note != "" && note != "" {
 		b.WriteString(" Note: ")
-		b.WriteString(r.Note)
-		b.WriteString(".")
+		b.WriteString(note)
+		if !strings.HasSuffix(note, ".") {
+			b.WriteString(".")
+		}
 	}
 	if r.SnapshotID != "" && r.Action != updater.RecoveryCompleted && r.Action != updater.RecoveryRolledBack {
 		fmt.Fprintf(&b, " Snapshot %s was kept.", r.SnapshotID)

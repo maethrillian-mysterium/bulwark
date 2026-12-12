@@ -131,7 +131,8 @@ type Updater struct {
 // container's restart policy (*docker.Client does). The updater clears the
 // old container's policy while it is out of service, so a daemon or host
 // restart mid-update cannot start it beside its replacement or on data that
-// was not restored. A client without it skips that step with a warning.
+// was not restored. A client without it skips that step silently (test
+// doubles only; *docker.Client has it).
 type RestartPolicyUpdater interface {
 	UpdateRestartPolicy(ctx context.Context, id string, p docker.RestartPolicy) error
 }
@@ -470,6 +471,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		return res
 	}
 	origPolicy := insp.RestartPolicy()
+	keepJournal := false // set when a leftover must stay on record for recovery
 	entry := JournalEntry{
 		Container:     originalName,
 		OldID:         insp.ID,
@@ -488,6 +490,9 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 			return res
 		}
 		defer func() {
+			if keepJournal {
+				return
+			}
 			if err := u.Journal.Delete(insp.ID); err != nil {
 				logger.Warn("updater: could not clear the journal entry; startup recovery will report it", "container", originalName, "err", err)
 			}
@@ -518,7 +523,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// that would run the old container beside the new one on the same data.
 	// Every path that starts it again puts the policy back.
 	if err := u.setRestartPolicy(ctx, insp.ID, origPolicy, docker.RestartPolicyNone); err != nil {
-		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("clear restart policy %q of the stopped old container: %w", origPolicy.Name, err), false, docker.RestartPolicy{}, logger) // never cleared: nothing to put back
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("clear restart policy %q of the stopped old container: %w", origPolicy.Name, err), false, origPolicy, logger) // the clear may have applied with its response lost; putting it back is idempotent
 		return res
 	}
 
@@ -583,8 +588,18 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		// the old one around as orphan is recoverable; the user can
 		// `docker rm` it manually. Surface as a non-fatal warning.
 		logger.Warn("updater: failed to remove preserved old container", "id", insp.ID, "err", err)
+		// Keep it on record as a finished update: without the entry,
+		// startup recovery would see an unexplained leftover and could
+		// start the old image on data the new one has written.
+		keepJournal = u.Journal != nil
 	}
 	u.tryDestroySnapshot(ctx, &res, logger)
+	if keepJournal {
+		entry.SnapshotID = "" // destroyed (or reported) above
+		if err := advance(PhaseHealthy); err != nil {
+			keepJournal = false
+		}
+	}
 
 	// --- 9. Post-update hook -----------------------------------------------
 	// The new container is healthy, the old has been cleaned up. Failure
@@ -653,13 +668,20 @@ func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect,
 		err = u.waitStopSettled(ctx, old)
 	}
 	if err == nil {
-		err = u.restoreRestartPolicy(ctx, old.ID, policy)
-	}
-	if err == nil {
 		err = u.startAndConfirm(ctx, old.ID)
 	}
 	if err == nil {
 		err = u.ensureName(ctx, old.ID, name)
+	}
+	// The policy goes back after the start: a failure to restore it must
+	// not keep the service down, only be reported.
+	if err == nil {
+		if perr := u.restoreRestartPolicy(ctx, old.ID, policy); perr != nil {
+			u.tryDestroySnapshot(ctx, res, logger)
+			res.Outcome = OutcomeRollbackFailed
+			res.Err = fmt.Errorf("%w; %w: old container %s is running but %w, so it will not come back after a daemon restart", cause, ErrRollbackFailed, name, perr)
+			return
+		}
 	}
 	u.tryDestroySnapshot(ctx, res, logger)
 	if err != nil {

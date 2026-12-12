@@ -50,7 +50,7 @@ func mountinfoFor(id string) string {
 func TestSelfContainerID_FromMountinfo(t *testing.T) {
 	withProc(t, mountinfoFor(selfID), "0::/\n")
 	fd := &fakeDocker{containers: []docker.Container{{ID: "other"}, {ID: selfID, Name: "bulwark"}}}
-	if got := selfContainerID(context.Background(), fd); got != selfID {
+	if got, _ := selfContainerID(context.Background(), fd, inspectorOf(nil)); got != selfID {
 		t.Fatalf("got %q, want %q", got, selfID)
 	}
 }
@@ -62,7 +62,7 @@ func TestSelfContainerID_FromCgroupV1AndSystemd(t *testing.T) {
 	} {
 		withProc(t, "", cg)
 		fd := &fakeDocker{containers: []docker.Container{{ID: selfID}}}
-		if got := selfContainerID(context.Background(), fd); got != selfID {
+		if got, _ := selfContainerID(context.Background(), fd, inspectorOf(nil)); got != selfID {
 			t.Errorf("cgroup %q: got %q", cg, got)
 		}
 	}
@@ -73,7 +73,7 @@ func TestSelfContainerID_FromCgroupV1AndSystemd(t *testing.T) {
 func TestSelfContainerID_UnlistedCandidateIgnored(t *testing.T) {
 	withProc(t, mountinfoFor(selfID), "")
 	fd := &fakeDocker{containers: []docker.Container{{ID: "someone-else"}}}
-	if got := selfContainerID(context.Background(), fd); got != "" {
+	if got, _ := selfContainerID(context.Background(), fd, inspectorOf(nil)); got != "" {
 		t.Fatalf("got %q, want none", got)
 	}
 }
@@ -193,7 +193,7 @@ func TestSelfContainerID_HostMountTableIsNotSelf(t *testing.T) {
 		"120 29 0:52 / /var/lib/docker/containers/"+selfID+"/mounts/shm rw,nosuid - tmpfs shm rw,size=65536k\n",
 		"0::/user.slice/user-1000.slice/session-3.scope\n")
 	fd := &fakeDocker{containers: []docker.Container{{ID: selfID, Name: "postgres"}}}
-	if got := selfContainerID(context.Background(), fd); got != "" {
+	if got, _ := selfContainerID(context.Background(), fd, inspectorOf(nil)); got != "" {
 		t.Fatalf("host install took container %q for itself", got)
 	}
 }
@@ -203,7 +203,7 @@ func TestSelfContainerID_DisagreeingSourcesDetectNothing(t *testing.T) {
 	other := strings.Repeat("f", 64)
 	withProc(t, mountinfoFor(selfID), "0::/system.slice/docker-"+other+".scope\n")
 	fd := &fakeDocker{containers: []docker.Container{{ID: selfID}, {ID: other}}}
-	if got := selfContainerID(context.Background(), fd); got != "" {
+	if got, _ := selfContainerID(context.Background(), fd, inspectorOf(nil)); got != "" {
 		t.Fatalf("got %q, want none", got)
 	}
 }
@@ -243,5 +243,47 @@ func TestScanApply_OwnContainerHoldDoesNotHoldItsStack(t *testing.T) {
 	}
 	if !strings.Contains(stub.pullOrder[0], "proxy") {
 		t.Fatalf("pulled %v, want the proxy", stub.pullOrder)
+	}
+}
+
+// inspectorOf serves HostConfig network modes by container ID.
+type inspectorOf map[string]string
+
+func (m inspectorOf) InspectContainer(_ context.Context, id string) (*docker.ContainerInspect, error) {
+	mode, ok := m[id]
+	if !ok {
+		return &docker.ContainerInspect{ID: id}, nil
+	}
+	return &docker.ContainerInspect{ID: id, HostConfig: json.RawMessage(`{"NetworkMode":"` + mode + `"}`)}, nil
+}
+
+// bulwark with network_mode service:vpn sees the sidecar's hostname files
+// and short ID: it must not take the sidecar for itself.
+func TestSelfContainerID_SharedNetworkNamespaceIsAmbiguous(t *testing.T) {
+	withProc(t, mountinfoFor(selfID), "0::/\n")
+	bulwarkID := strings.Repeat("b", 64)
+	fd := &fakeDocker{containers: []docker.Container{{ID: selfID, Name: "vpn"}, {ID: bulwarkID, Name: "bulwark"}}}
+	for _, mode := range []string{"container:" + selfID, "container:vpn", "container:" + selfID[:12]} {
+		got, why := selfContainerID(context.Background(), fd, inspectorOf{bulwarkID: mode})
+		if got != "" || why == "" {
+			t.Errorf("mode %s: got %q (reason %q), want none with a reason", mode, got, why)
+		}
+	}
+	// A bridge-networked peer does not make it ambiguous.
+	if got, _ := selfContainerID(context.Background(), fd, inspectorOf{bulwarkID: "bridge"}); got != selfID {
+		t.Errorf("bridge peer: got %q", got)
+	}
+}
+
+func TestRecoveryLine_NoteIsScrubbedAndLeftoverWorded(t *testing.T) {
+	line := recoveryLine(updater.Recovery{
+		Action: updater.RecoveryRolledBack,
+		Note:   "snapshot destroy failed: GET https://root:hunter2@example.com/api",
+	})
+	if strings.Contains(line, "hunter2") {
+		t.Errorf("note leaked a secret: %s", line)
+	}
+	if !strings.Contains(line, "no record of that update") {
+		t.Errorf("a leftover with no journal entry must not claim bulwark stopped part way: %s", line)
 	}
 }

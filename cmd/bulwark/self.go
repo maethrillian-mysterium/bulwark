@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -36,11 +37,20 @@ var (
 // if the daemon lists a container with that ID, so a match from another
 // runtime or host is never mistaken for one of ours. Empty when bulwark
 // does not run in a container on this daemon.
+//
+// A container that shares another's network namespace (network_mode
+// container:X or service:X) gets X's hostname, hosts and resolv.conf, and
+// X's short ID as hostname, so every file-based source names X. When any
+// listed container runs in the candidate's network namespace the answer is
+// ambiguous: nothing is detected and the reason is returned for a warning
+// (the bulwark.enable=false label still protects bulwark then).
 func selfContainerID(ctx context.Context, lister interface {
 	ListContainers(ctx context.Context, all bool) ([]docker.Container, error)
-}) string {
+}, inspector interface {
+	InspectContainer(ctx context.Context, id string) (*docker.ContainerInspect, error)
+}) (id, ambiguous string) {
 	if lister == nil {
-		return ""
+		return "", ""
 	}
 	// Every source that names an ID must name the same one, and each
 	// source must name exactly one; anything else is ambiguous and
@@ -51,7 +61,7 @@ func selfContainerID(ctx context.Context, lister interface {
 		matchFile(filepath.Join(procRoot, "self", "cgroup"), cgroupID),
 	} {
 		if len(ids) > 1 || (len(ids) == 1 && len(candidates) == 1 && candidates[0] != ids[0]) {
-			return ""
+			return "", "the container ID sources in /proc disagree"
 		}
 		if len(ids) == 1 && len(candidates) == 0 {
 			candidates = ids
@@ -63,20 +73,68 @@ func selfContainerID(ctx context.Context, lister interface {
 		}
 	}
 	if len(candidates) == 0 {
-		return ""
+		return "", ""
 	}
 	containers, err := lister.ListContainers(ctx, true)
 	if err != nil {
-		return ""
+		return "", ""
 	}
+	var match *docker.Container
 	for _, cand := range candidates {
-		for _, c := range containers {
+		for i, c := range containers {
 			if c.ID == cand || (len(cand) == 12 && strings.HasPrefix(c.ID, cand)) {
-				return c.ID
+				match = &containers[i]
+				break
 			}
 		}
+		if match != nil {
+			break
+		}
 	}
-	return ""
+	if match == nil {
+		return "", ""
+	}
+	if inspector == nil {
+		return "", "cannot check whether another container shares its network namespace"
+	}
+	for _, c := range containers {
+		if c.ID == match.ID {
+			continue
+		}
+		insp, err := inspector.InspectContainer(ctx, c.ID)
+		if err != nil {
+			return "", "cannot check whether another container shares its network namespace"
+		}
+		if insp == nil {
+			continue // removed since the listing
+		}
+		if mode := networkMode(insp); mode != "" && sharesNetworkOf(mode, *match) {
+			return "", "container " + c.Name + " shares the network namespace of " + match.Name
+		}
+	}
+	return match.ID, ""
+}
+
+// networkMode reads HostConfig.NetworkMode.
+func networkMode(c *docker.ContainerInspect) string {
+	var hc struct {
+		NetworkMode string `json:"NetworkMode"`
+	}
+	if len(c.HostConfig) == 0 || json.Unmarshal(c.HostConfig, &hc) != nil {
+		return ""
+	}
+	return hc.NetworkMode
+}
+
+// sharesNetworkOf reports whether a "container:<ref>" network mode points
+// at c, by full ID, ID prefix or name.
+func sharesNetworkOf(mode string, c docker.Container) bool {
+	ref, ok := strings.CutPrefix(mode, "container:")
+	if !ok || ref == "" {
+		return false
+	}
+	ref = strings.TrimPrefix(ref, "/")
+	return ref == c.Name || strings.HasPrefix(c.ID, ref)
 }
 
 // mountinfoIDs returns the container IDs whose hostname, hosts or

@@ -865,8 +865,12 @@ and a `bulwark scan --apply` that shares the daemon's `--data-dir` (it waits
 on `<data-dir>/apply.lock`). Run `scan --apply` only with the daemon's own
 `--data-dir` (inside the container, `BULWARK_DATA_DIR` already is): with
 another directory the two processes cannot see each other's updates. Once
-an update has started stopping a container, a scan timeout or a shutdown
-signal no longer cuts it short.
+an update has started stopping a container, a scan timeout no longer cuts
+it short and bulwark's own shutdown no longer cancels it. Docker still kills
+bulwark when its stop grace period runs out (10s by default) and the next
+start recovers the update, so give the bulwark service a
+`stop_grace_period` longer than your health timeout (for example `2m`) if
+you want a `docker compose down` to let a running update finish.
 
 If bulwark is killed part way (a restart, an OOM kill, a reboot), the next
 `bulwark run --apply` (or `scan --apply --data-dir ...`) finishes or undoes
