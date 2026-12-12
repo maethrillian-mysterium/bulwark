@@ -103,7 +103,7 @@ func overrideRunWith(t *testing.T, cfg *config.Config, name string, labels, imag
 	stubDoc := &stubUpdaterDocker{
 		startupHealth: health,
 		containers: map[string]*docker.ContainerInspect{"old-id": {
-			ID: "old-id", Name: "/" + name, ImageRef: coImage, Running: true,
+			ID: "old-id", Name: "/" + name, Image: "sha256:old", ImageRef: coImage, Running: true,
 			Config:          json.RawMessage(`{"Image":"` + coImage + `"}`),
 			HostConfig:      json.RawMessage(`{}`),
 			NetworkSettings: json.RawMessage(`{"Networks":{}}`),
