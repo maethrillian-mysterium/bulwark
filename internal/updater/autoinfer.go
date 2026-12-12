@@ -7,6 +7,7 @@ import (
 
 	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/snapshot/detect"
+	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 // containerLister is the optional read capability auto-inference needs to
@@ -15,6 +16,26 @@ import (
 // auto-inference refuse (fail closed).
 type containerLister interface {
 	ListContainers(ctx context.Context, all bool) ([]docker.Container, error)
+}
+
+// InferSnapshotTarget resolves the snapshot target for a container that
+// opted into bulwark.snapshot.auto (see inferSnapshotTarget for every
+// refusal). The apply pipeline calls it before deciding to apply, turns a
+// refusal into a hold, and passes the result back as
+// ApplyOptions.SnapshotTarget with SnapshotInferred set, so the updater
+// re-runs the same check right before the snapshot.
+func (u *Updater) InferSnapshotTarget(ctx context.Context, containerID string) (string, error) {
+	if u.Docker == nil {
+		return "", errors.New("no docker client to inspect the container")
+	}
+	insp, err := u.Docker.InspectContainer(ctx, containerID)
+	if err != nil {
+		return "", fmt.Errorf("inspect: %w", err)
+	}
+	if insp == nil {
+		return "", errors.New("inspect: container not found")
+	}
+	return u.inferSnapshotTarget(ctx, insp)
 }
 
 // inferSnapshotTarget resolves the snapshot target for a container that
@@ -29,6 +50,9 @@ type containerLister interface {
 func (u *Updater) inferSnapshotTarget(ctx context.Context, insp *docker.ContainerInspect) (string, error) {
 	if u.MountTable == nil {
 		return "", errors.New("no host mount table available")
+	}
+	if u.Snapshots == nil {
+		return "", errors.New("no snapshot backend is active")
 	}
 	// Auto-infer maps binds to ZFS datasets or Btrfs subvolumes; any
 	// other backend (restic, proxmox) would be handed a target it cannot
@@ -72,5 +96,29 @@ func (u *Updater) inferSnapshotTarget(ctx context.Context, insp *docker.Containe
 		}
 		others[c.Name] = binds
 	}
-	return detect.ResolveTarget(self, others, tbl, fsType)
+	target, err := detect.ResolveTarget(self, others, tbl, fsType)
+	if err != nil {
+		return "", err
+	}
+	// The target reaches zfs/btrfs as an argument, so it gets the same
+	// check as an operator-set dataset (no argument injection).
+	if err := types.ValidateSnapshotTarget(target); err != nil {
+		return "", fmt.Errorf("inferred an unusable target: %w", err)
+	}
+	return target, nil
+}
+
+// recheckInferredTarget runs the inference again for an apply whose
+// target was auto-inferred and refuses unless it still resolves to the
+// same target: a container started since may now share the dataset, or
+// the mount table may have changed under it.
+func (u *Updater) recheckInferredTarget(ctx context.Context, insp *docker.ContainerInspect, want string) error {
+	again, err := u.inferSnapshotTarget(ctx, insp)
+	if err == nil && again != want {
+		err = fmt.Errorf("target changed from %s to %s", want, again)
+	}
+	if err != nil {
+		return fmt.Errorf("snapshot auto-infer: %w", err)
+	}
+	return nil
 }

@@ -75,10 +75,33 @@ func TestAutoInfer_SharedDatasetRefuses(t *testing.T) {
 		{ID: "s-id", Name: "sonarr"}, {ID: "r-id", Name: "radarr"},
 	}}
 	snap := &fakeSnapshotBackend{}
-	res := autoInferUpdater(ld, snap).ApplyWithOptions(context.Background(), "s-id", "example.com/sonarr:1.1",
-		ApplyOptions{SnapshotAutoInfer: true})
-	if !errors.Is(res.Err, detect.ErrSharedTarget) || !strings.Contains(res.Err.Error(), "radarr") {
-		t.Fatalf("err = %v, want ErrSharedTarget naming radarr", res.Err)
+	_, err := autoInferUpdater(ld, snap).InferSnapshotTarget(context.Background(), "s-id")
+	if !errors.Is(err, detect.ErrSharedTarget) || !strings.Contains(err.Error(), "radarr") {
+		t.Fatalf("err = %v, want ErrSharedTarget naming radarr", err)
+	}
+	assertNoMutation(t, fd, snap)
+}
+
+// applyInferred mirrors the apply pipeline: infer, then apply with the
+// inferred target marked as such.
+func applyInferred(t *testing.T, u *Updater, id, image, label string) Result {
+	t.Helper()
+	target, err := u.InferSnapshotTarget(context.Background(), id)
+	if err != nil {
+		t.Fatalf("InferSnapshotTarget: %v", err)
+	}
+	return u.ApplyWithOptions(context.Background(), id, image,
+		ApplyOptions{SnapshotTarget: target, SnapshotInferred: true, SnapshotLabel: label})
+}
+
+// An inferred apply without a target is refused before any side effect.
+func TestAutoInfer_InferredWithoutTargetRefuses(t *testing.T) {
+	fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"s-id": bindInspect("s-id", "sonarr", "/mnt/tank/apps/sonarr")}}
+	snap := &fakeSnapshotBackend{}
+	res := autoInferUpdater(&listingDocker{fakeDocker: fd}, snap).ApplyWithOptions(context.Background(), "s-id", "example.com/sonarr:1.1",
+		ApplyOptions{SnapshotInferred: true})
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "snapshot auto-infer") {
+		t.Fatalf("err = %v, want a refusal", res.Err)
 	}
 	assertNoMutation(t, fd, snap)
 }
@@ -93,8 +116,7 @@ func TestAutoInfer_ExclusiveDatasetSnapshots(t *testing.T) {
 		{ID: "d-id", Name: "db"}, {ID: "r-id", Name: "radarr"},
 	}}
 	snap := &fakeSnapshotBackend{}
-	res := autoInferUpdater(ld, snap).ApplyWithOptions(context.Background(), "d-id", "example.com/db:1.1",
-		ApplyOptions{SnapshotAutoInfer: true, SnapshotLabel: "db"})
+	res := applyInferred(t, autoInferUpdater(ld, snap), "d-id", "example.com/db:1.1", "db")
 	if res.Err != nil {
 		t.Fatalf("Apply: %v\nops: %v", res.Err, fd.ops)
 	}
@@ -129,6 +151,25 @@ func TestAutoInfer_FailsClosed(t *testing.T) {
 			u.Snapshots = namedBackend{snap, "restic"}
 			return u, fd, snap
 		},
+		"no snapshot backend": func() (*Updater, *fakeDocker, *fakeSnapshotBackend) {
+			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"s-id": bindInspect("s-id", "sonarr", "/mnt/tank/apps/sonarr")}}
+			snap := &fakeSnapshotBackend{}
+			u := autoInferUpdater(&listingDocker{fakeDocker: fd}, snap)
+			u.Snapshots = nil
+			return u, fd, snap
+		},
+		"unusable inferred target": func() (*Updater, *fakeDocker, *fakeSnapshotBackend) {
+			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"s-id": bindInspect("s-id", "sonarr", "/mnt/evil/sonarr")}}
+			snap := &fakeSnapshotBackend{}
+			u := autoInferUpdater(&listingDocker{fakeDocker: fd}, snap)
+			u.MountTable = detect.NewMountTable([]detect.Mount{{Source: "-oevil", MountPoint: "/mnt/evil", FSType: "zfs"}})
+			return u, fd, snap
+		},
+		"container missing": func() (*Updater, *fakeDocker, *fakeSnapshotBackend) {
+			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{}}
+			snap := &fakeSnapshotBackend{}
+			return autoInferUpdater(&listingDocker{fakeDocker: fd}, snap), fd, snap
+		},
 		"list error": func() (*Updater, *fakeDocker, *fakeSnapshotBackend) {
 			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"s-id": bindInspect("s-id", "sonarr", "/mnt/tank/apps/sonarr")}}
 			snap := &fakeSnapshotBackend{}
@@ -144,10 +185,8 @@ func TestAutoInfer_FailsClosed(t *testing.T) {
 	for name, build := range cases {
 		t.Run(name, func(t *testing.T) {
 			u, fd, snap := build()
-			res := u.ApplyWithOptions(context.Background(), "s-id", "example.com/sonarr:1.1",
-				ApplyOptions{SnapshotAutoInfer: true})
-			if res.Err == nil || !strings.Contains(res.Err.Error(), "snapshot auto-infer") {
-				t.Fatalf("err = %v, want snapshot auto-infer refusal", res.Err)
+			if target, err := u.InferSnapshotTarget(context.Background(), "s-id"); err == nil {
+				t.Fatalf("inferred %q, want a refusal", target)
 			}
 			assertNoMutation(t, fd, snap)
 		})
@@ -218,8 +257,7 @@ func TestAutoInfer_RecheckBeforeSnapshot(t *testing.T) {
 		late:          docker.Container{ID: "r-id", Name: "radarr"},
 	}
 	snap := &fakeSnapshotBackend{}
-	res := autoInferUpdater(ld, snap).ApplyWithOptions(context.Background(), "s-id", "example.com/sonarr:1.1",
-		ApplyOptions{SnapshotAutoInfer: true})
+	res := applyInferred(t, autoInferUpdater(ld, snap), "s-id", "example.com/sonarr:1.1", "sonarr")
 	if !errors.Is(res.Err, detect.ErrSharedTarget) {
 		t.Fatalf("err = %v, want ErrSharedTarget on re-check", res.Err)
 	}
