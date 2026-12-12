@@ -556,6 +556,14 @@ notifications:
 	} else if a.Digest != digests[good] {
 		t.Errorf("apply.success digest = %s, want %s", a.Digest, digests[good])
 	}
+	// The updated good service must carry the audited target digest in its
+	// image's RepoDigests: that is what the ledger's wrong-image check looks
+	// for, so this proves the check can fire on every engine in the matrix.
+	goodImageID := dockerCLI(t, "container", "inspect", "-f", "{{.Image}}", good)
+	goodRepoDigests := dockerCLI(t, "image", "inspect", "-f", "{{range .RepoDigests}}{{.}} {{end}}", goodImageID)
+	if !strings.Contains(goodRepoDigests, "@"+digests[good]) {
+		t.Errorf("good service image RepoDigests %q lack @%s: the ledger's wrong-image check could not fire here", goodRepoDigests, digests[good])
+	}
 	if auditFor(audit, bad, "apply.rolled_back") == nil {
 		t.Errorf("no apply.rolled_back for %s in %+v", bad, audit)
 	}
@@ -575,7 +583,7 @@ notifications:
 	// it also checks the rollback against the engine: the bad service must be
 	// running and not on the digest the audit says it was rolled back from.
 	script := filepath.Join(root, "scripts", "soak-ledger.sh")
-	out, code := runLedger(t, script, "--data-dir", dataDir)
+	out, code := runLedger(t, script, "--verify-horizon", "0", "--data-dir", dataDir)
 	if code != 0 || !strings.Contains(out, "\nVERDICT: rollback exercised, good\n") {
 		t.Errorf("ledger on the drill: exit %d\n%s", code, out)
 	}
@@ -606,7 +614,7 @@ notifications:
 
 	// A doctored copy with a failed rollback must fail the soak.
 	extra := `{"time":"2026-01-01T00:00:00Z","action":"apply.failed","container":"` + bad + `","detail":"health check failed; rollback failed: old container ` + bad + ` may be down"}` + "\n"
-	out, code = runLedger(t, script, "--data-dir", doctor(append(append([]byte{}, orig...), extra...)))
+	out, code = runLedger(t, script, "--verify-horizon", "0", "--data-dir", doctor(append(append([]byte{}, orig...), extra...)))
 	if code != 2 || !strings.Contains(out, "\nVERDICT: FAIL - bad rollback\n") {
 		t.Errorf("ledger on a doctored log: exit %d, want 2 and the FAIL verdict\n%s", code, out)
 	}
@@ -636,7 +644,7 @@ notifications:
 		}
 		lied = append(append(lied, enc...), '\n')
 	}
-	out, code = runLedger(t, script, "--data-dir", doctor(lied))
+	out, code = runLedger(t, script, "--verify-horizon", "0", "--data-dir", doctor(lied))
 	if code != 2 || !strings.Contains(out, "runs the audited target digest") {
 		t.Errorf("ledger on a rollback the engine contradicts: exit %d, want 2 and the digest reason\n%s", code, out)
 	}
