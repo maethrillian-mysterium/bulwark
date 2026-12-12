@@ -100,6 +100,7 @@ func TestInspectContainer_FullShape(t *testing.T) {
 		"Config": {"Image":"lscr.io/linuxserver/sonarr:4.0.10-ls45","Env":["TZ=UTC"],"Cmd":["sonarr"],"Labels":{"x":"y"}},
 		"HostConfig": {"Binds":["/data:/data"],"NetworkMode":"bridge"},
 		"NetworkSettings": {"Networks":{"media":{"IPAddress":"203.0.113.5"}}},
+		"Mounts": [{"Type":"volume","Name":"anon","Destination":"/config","RW":true}],
 		"State": {"Running": true, "Health": {"Status": "healthy"}}
 	}`
 	c, srv := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -122,6 +123,12 @@ func TestInspectContainer_FullShape(t *testing.T) {
 	}
 	if got.ImageRef != "lscr.io/linuxserver/sonarr:4.0.10-ls45" {
 		t.Errorf("ImageRef = %q", got.ImageRef)
+	}
+	if got.Image != "sha256:imgid" {
+		t.Errorf("Image = %q", got.Image)
+	}
+	if !strings.Contains(string(got.Mounts), `"Name":"anon"`) {
+		t.Errorf("Mounts not carried: %s", got.Mounts)
 	}
 	// RawMessage round-trip preserves the JSON.
 	var cfg map[string]any
@@ -245,7 +252,7 @@ func TestCreateContainer_PassesThroughConfigAndReturnsID(t *testing.T) {
 		HostConfig:      json.RawMessage(`{"Binds":["/data:/data"]}`),
 		NetworkSettings: json.RawMessage(`{"Networks":{"media":{"IPAddress":"203.0.113.5"}}}`),
 	}
-	cfg, err := NewCreateConfigFromInspect(insp, "lscr.io/linuxserver/sonarr:4.0.11-ls47")
+	cfg, err := NewCreateConfigFromInspect(insp, &ImageInspect{Config: json.RawMessage(`{"Env":["PATH=/usr/bin"]}`)}, "lscr.io/linuxserver/sonarr:4.0.11-ls47")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +278,7 @@ func TestNewCreateConfigFromInspect_NoNetworksProducesNilNetCfg(t *testing.T) {
 		HostConfig:      json.RawMessage(`{}`),
 		NetworkSettings: json.RawMessage(`{"Networks":null}`),
 	}
-	cfg, err := NewCreateConfigFromInspect(insp, "x:2")
+	cfg, err := NewCreateConfigFromInspect(insp, &ImageInspect{}, "x:2")
 	if err != nil {
 		t.Fatal(err)
 	}

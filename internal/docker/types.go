@@ -41,6 +41,10 @@ type ImageInspect struct {
 	// every container created from the image, so they are what separates a
 	// publisher-set label from an operator-set one (see OperatorLabels).
 	Labels map[string]string
+	// Config is the image's own runtime config (Env, Cmd, Entrypoint,
+	// Labels, Volumes, ...). NewCreateConfigFromInspect diffs a
+	// container's Config against it to find the user-set fields.
+	Config json.RawMessage
 }
 
 // HealthStatus is the parsed value of /containers/<id>/json's State.Health.Status.
@@ -82,6 +86,7 @@ type ContainerInspect struct {
 	Config          json.RawMessage // Cmd, Env, Labels, ExposedPorts, Image, etc.
 	HostConfig      json.RawMessage // Binds, RestartPolicy, NetworkMode, etc.
 	NetworkSettings json.RawMessage // Networks (used to rebuild NetworkingConfig.EndpointsConfig)
+	Mounts          json.RawMessage // resolved mount points, incl. anonymous volumes absent from HostConfig
 }
 
 // NameWithoutSlash returns Name with the leading "/" stripped, matching
