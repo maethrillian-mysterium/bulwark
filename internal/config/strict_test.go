@@ -70,7 +70,7 @@ type disposition struct {
 
 var dispositions = []disposition{
 	{"docker.host", "cmd/bulwark/run.go", "Docker.Host"},
-	{"docker.tls", "", ""},
+	{"docker.tls", "cmd/bulwark/dockerconn.go", "Docker.TLS"},
 	{"schedule.check", "cmd/bulwark/run.go", "Schedule.Check"},
 	{"schedule.scan_interval", "cmd/bulwark/run.go", "Schedule.ScanInterval"},
 	{"schedule.maintenance_windows", "cmd/bulwark/auth.go", "MaintenanceWindows"},
