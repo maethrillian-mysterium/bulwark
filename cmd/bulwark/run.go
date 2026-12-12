@@ -84,7 +84,7 @@ Flags:`)
 	listen := fs.String("listen", ":8080", "HTTP listen address (host:port)")
 	configPath := fs.String("config", "", "path to bulwark.yaml (optional)")
 	dataDir := fs.String("data-dir", os.Getenv("BULWARK_DATA_DIR"), "directory for persistent state")
-	dockerHost := fs.String("docker-host", "", "Docker socket path (default /var/run/docker.sock)")
+	dockerHost := fs.String("docker-host", "", dockerHostFlagHelp)
 	noDocker := fs.Bool("no-docker", false, "do not connect to Docker (cross-host DIUN deployments)")
 	scanInterval := fs.Duration("scan-interval", 6*time.Hour, "interval between scheduled scans (0 disables periodic scanning); ignored when --cron is set")
 	scanCron := fs.String("cron", "", `cron expression for the scan schedule (5 fields, e.g. "0 3 * * *"); takes precedence over --scan-interval`)
@@ -134,6 +134,9 @@ Flags:`)
 		if err != nil {
 			return err
 		}
+		if err := notifier.ValidateShoutrrr(c); err != nil {
+			return err
+		}
 		loaded = c
 		cfg = loaded.ClassifierConfig()
 		// logging.level / logging.format take effect now that the config is
@@ -174,10 +177,7 @@ Flags:`)
 	case *noDocker:
 		logger.Warn("run: --no-docker set; periodic scan loop will be disabled")
 	default:
-		dc := docker.New(*dockerHost)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := dc.Ping(ctx)
-		cancel()
+		dc, err := connectDocker(*dockerHost, loaded, logger)
 		if err != nil {
 			return fmt.Errorf("run: %w", err)
 		}
@@ -405,6 +405,10 @@ Flags:`)
 			CVE:           cveSource,
 			CVEThreshold:  cveThreshold,
 			TrustedLabels: trusted,
+			Now:           deps.Now,
+		}
+		if st != nil {
+			scn.FirstSeen = st.FirstSeen
 		}
 		// snapshotOverrides lets the apply pipeline read per-container
 		// UI overrides from the configstore. A nil configstore yields

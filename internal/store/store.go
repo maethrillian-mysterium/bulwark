@@ -77,7 +77,10 @@ func (s *Store) historyDir() string {
 
 // writeAtomic writes data to path via a tmp file + rename, so an interrupted
 // write never leaves a half-written file in place. tmp lives in the same
-// directory as path so the rename is on the same filesystem.
+// directory as path so the rename is on the same filesystem. The data is
+// fsynced before the rename and the directory after it, so a power loss
+// cannot leave an empty file where the old content was (the failure memory
+// reads that as "unknown", but other files would read it as empty).
 func writeAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".bulwark-tmp-*")
@@ -98,11 +101,20 @@ func writeAtomic(path string, data []byte, mode os.FileMode) error {
 		_ = tmp.Close()
 		return fmt.Errorf("store: chmod tmp: %w", err)
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("store: sync tmp: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("store: close tmp: %w", err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("store: rename tmp: %w", err)
+	}
+	// Best effort: some filesystems refuse a directory fsync.
+	if d, err := os.Open(dir); err == nil { // #nosec G304 -- the store's own directory
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }
