@@ -491,7 +491,7 @@ idempotent so a crash-and-restart never leaves state half-applied.
   blocks; an unset signature mode defaults to `block`; a break-glass label
   with no expiry, an invalid, expired or over-30-day one, or one baked into
   the image is ignored rather than honored. `bulwark.*` labels baked into an
-  image are never honoured (except `bulwark.risk`, which only raises risk). Hooks run only from `hooks_root` (default
+  image are never honoured (except `bulwark.risk`, which only raises risk). See [label modes](docs/label-modes.md). Hooks run only from `hooks_root` (default
   `/hooks`).
 - **Pinned, digest-verified tooling.** The signature axis refuses to trust an
   ambient `cosign`: both the expected version and the binary's `sha256` digest

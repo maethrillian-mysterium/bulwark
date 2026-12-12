@@ -139,8 +139,8 @@ a container it removes the old image's `bulwark.*` labels from the new
 container, so they are never carried forward and mistaken for the operator's.
 
 The same rule covers every `bulwark.*` label except `bulwark.risk` (which can
-only raise risk). An image-baked hook, snapshot or `bulwark.enable: "false"`
-label holds the container from auto-apply rather than letting it update
+only raise risk). An image-baked hook, snapshot, `bulwark.monitor-only` or
+`bulwark.enable: "false"` label holds the container from auto-apply rather than letting it update
 without that step; it is still scanned and notified about. To override an
 image's label, set the same key on the container to a different value (`""`
 for no hook).

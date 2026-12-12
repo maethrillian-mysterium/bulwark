@@ -193,3 +193,27 @@ func contains(s []string, want string) bool {
 	}
 	return false
 }
+
+func TestLabelModeValidation(t *testing.T) {
+	for _, ok := range []string{"", "opt-out", "opt-in"} {
+		c := Defaults()
+		c.LabelMode = ok
+		if err := c.Validate(); err != nil {
+			t.Errorf("label_mode %q rejected: %v", ok, err)
+		}
+		if got := c.OptIn(); got != (ok == "opt-in") {
+			t.Errorf("label_mode %q: OptIn=%v", ok, got)
+		}
+	}
+	for _, bad := range []string{"optin", "Opt-In", "true", "opt_in"} {
+		c := Defaults()
+		c.LabelMode = bad
+		if err := c.Validate(); err == nil {
+			t.Errorf("label_mode %q must be rejected", bad)
+		}
+	}
+	var nilCfg *Config
+	if nilCfg.OptIn() {
+		t.Error("nil config must be opt-out")
+	}
+}
