@@ -9,6 +9,7 @@ package reconcile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -57,6 +58,9 @@ type Verdicter interface {
 // the reconcile see the record it would replace.
 type Recorder interface {
 	Set(key string, rec store.PinRecord) error
+	// SetIf writes rec only when ok approves the record that exists at write
+	// time (re-read under a cross-process lock); ok's error aborts the write.
+	SetIf(key string, rec store.PinRecord, ok func(existing *store.PinRecord) error) error
 	Get(key string) (store.PinRecord, bool, error)
 }
 
@@ -146,12 +150,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, u Update) (Outcome, error) {
 				r.audit(store.ActionReconcileHeld, u.key(), rec, "existing pin kept; update held — "+why)
 				return out, nil
 			}
-			// A replaced record keeps the rollback location it had.
+			// A replaced record keeps the compose location it had. The
+			// BackupPath is NOT inherited: a proposal's digest was never
+			// written to compose, so a rollback must not restore a stale file.
 			if rec.ComposePath == "" {
 				rec.ComposePath = existing.ComposePath
-			}
-			if rec.BackupPath == "" {
-				rec.BackupPath = existing.BackupPath
 			}
 		}
 	}
@@ -171,8 +174,29 @@ func (r *Reconciler) Reconcile(ctx context.Context, u Update) (Outcome, error) {
 	rec.CanaryState = store.CanaryCandidate
 	rec.CapturedAt = r.now().UTC().Format(time.RFC3339)
 	rec.Review = BuildReview(v, u, r.now())
+	rec.Proposed = true
 	if r.Pins != nil {
-		if err := r.Pins.Set(u.key(), rec); err != nil {
+		// Re-check the hold against the record present at WRITE time, under
+		// the store's cross-process lock: the gate is slow, and the canary CLI
+		// may have changed the record since the early check above.
+		var heldWhy string
+		err := r.Pins.SetIf(u.key(), rec, func(existing *store.PinRecord) error {
+			if existing == nil {
+				return nil
+			}
+			if why := overwriteHold(*existing, u); why != "" {
+				heldWhy = why
+				return errOverwriteHeld
+			}
+			return nil
+		})
+		if errors.Is(err, errOverwriteHeld) {
+			out.Held = true
+			out.Reasons = []string{heldWhy}
+			r.audit(store.ActionReconcileHeld, u.key(), rec, "existing pin kept; update held — "+heldWhy)
+			return out, nil
+		}
+		if err != nil {
 			return out, fmt.Errorf("reconcile: record candidate pin: %w", err)
 		}
 	}
@@ -186,19 +210,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, u Update) (Outcome, error) {
 	return out, nil
 }
 
+// errOverwriteHeld is the sentinel a SetIf predicate returns to refuse a write.
+var errOverwriteHeld = errors.New("reconcile: existing pin held")
+
 // overwriteHold says why a reconcile must not replace existing ("" when it
-// may). An active canary is never replaced: it carries rollback data. An
-// update reached through the new-tag fallback also keeps a promoted or
-// captured pin, which describes what is running now; it may create a record
-// when none exists or replace a candidate.
+// may). An active canary is always held (any update): it carries rollback
+// data. An update reached through the new-tag fallback replaces an existing
+// record only when that record is itself a reconcile proposal still in the
+// candidate state; a captured pin, a promoted pin or a legacy record describes
+// what is running now and is kept. A same-tag update otherwise replaces as it
+// always did.
 func overwriteHold(existing store.PinRecord, u Update) string {
-	switch existing.CanaryState {
-	case store.CanaryActive:
+	if existing.CanaryState == store.CanaryActive {
 		return "an active canary exists for this key; promote or roll it back first"
-	case store.CanaryPromoted, "":
-		if u.NewTag {
-			return "the current pin must be promoted or cleared first: a new tag does not replace it"
-		}
+	}
+	if u.NewTag && !(existing.Proposed && existing.CanaryState == store.CanaryCandidate) {
+		return "the current pin must be promoted or cleared first: a new tag does not replace it"
 	}
 	return ""
 }

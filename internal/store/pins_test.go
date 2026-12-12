@@ -1,10 +1,12 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPinStore_RoundTripAndPersist(t *testing.T) {
@@ -144,5 +146,91 @@ func TestPinReview_ScanDisplay(t *testing.T) {
 		if got := r.ScanDisplay(); got != want {
 			t.Errorf("ScanDisplay(%+v) = %q, want %q", r, got, want)
 		}
+	}
+}
+
+func TestPinStore_LegacyRecordWithoutProposedReadsAsCaptured(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `{"version":1,"pins":{"web/web":{"ref":"nginx:1.27","index_digest":"sha256:` + strings.Repeat("a", 64) + `","captured_at":"2024-01-01T00:00:00Z","canary_state":"candidate"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "pins.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := OpenPinStore(dir).Get("web/web")
+	if err != nil || !ok {
+		t.Fatalf("Get: ok=%v err=%v", ok, err)
+	}
+	if got.Proposed {
+		t.Fatal("a legacy record without `proposed` must read as captured (Proposed=false)")
+	}
+}
+
+func TestPinStore_SetIfRereadsAndGuards(t *testing.T) {
+	dir := t.TempDir()
+	ps := OpenPinStore(dir)
+	// No record: predicate sees nil, write happens.
+	err := ps.SetIf("a/b", PinRecord{Ref: "x:1", IndexDigest: "sha256:1"}, func(e *PinRecord) error {
+		if e != nil {
+			t.Fatal("expected no existing record")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A record written by ANOTHER store handle (a second process) after this
+	// handle was opened is seen by the predicate, and a refusal writes nothing.
+	other := OpenPinStore(dir)
+	if err := other.Set("a/b", PinRecord{Ref: "x:1", IndexDigest: "sha256:2", CanaryState: CanaryActive}); err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("refused")
+	err = ps.SetIf("a/b", PinRecord{Ref: "x:1", IndexDigest: "sha256:3"}, func(e *PinRecord) error {
+		if e == nil || e.IndexDigest != "sha256:2" || e.CanaryState != CanaryActive {
+			t.Fatalf("predicate must see the current record, got %+v", e)
+		}
+		return refused
+	})
+	if !errors.Is(err, refused) {
+		t.Fatalf("err = %v, want predicate error", err)
+	}
+	if got, _, _ := ps.Get("a/b"); got.IndexDigest != "sha256:2" {
+		t.Fatalf("refused SetIf must not write, got %+v", got)
+	}
+}
+
+// The flock serialises writers: while a SetIf predicate is running, a Set from
+// another handle blocks until it returns.
+func TestPinStore_SetIfHoldsCrossHandleLock(t *testing.T) {
+	dir := t.TempDir()
+	ps := OpenPinStore(dir)
+	inPred := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- ps.SetIf("a/b", PinRecord{Ref: "x:1", IndexDigest: "sha256:1"}, func(*PinRecord) error {
+			close(inPred)
+			<-release
+			return nil
+		})
+	}()
+	<-inPred
+	setDone := make(chan struct{})
+	go func() {
+		_ = OpenPinStore(dir).Set("c/d", PinRecord{Ref: "y:1", IndexDigest: "sha256:9"})
+		close(setDone)
+	}()
+	select {
+	case <-setDone:
+		t.Fatal("a Set from another handle must block while SetIf holds the lock")
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-setDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Set never proceeded after release")
 	}
 }

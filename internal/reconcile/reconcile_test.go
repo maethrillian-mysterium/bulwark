@@ -27,6 +27,25 @@ type fakeRecorder struct {
 	set     map[string]store.PinRecord
 	existed map[string]store.PinRecord
 	getErr  error
+	// beforeSetIf runs at the start of SetIf, simulating another writer
+	// changing the record between Reconcile's early Get and its write.
+	beforeSetIf func(f *fakeRecorder)
+}
+
+func (f *fakeRecorder) SetIf(key string, rec store.PinRecord, ok func(existing *store.PinRecord) error) error {
+	if f.beforeSetIf != nil {
+		f.beforeSetIf(f)
+	}
+	var cur *store.PinRecord
+	if r, found := f.set[key]; found {
+		cur = &r
+	} else if r, found := f.existed[key]; found {
+		cur = &r
+	}
+	if err := ok(cur); err != nil {
+		return err
+	}
+	return f.Set(key, rec)
 }
 
 func (f *fakeRecorder) Get(key string) (store.PinRecord, bool, error) {
@@ -188,10 +207,19 @@ func wantHeldKept(t *testing.T, out Outcome, rec *fakeRecorder, aud *fakeAuditor
 
 // Review H3a: a new-tag update never replaces a captured, promoted or canary pin.
 func TestReconcile_NewTagKeepsExistingPin(t *testing.T) {
-	for _, state := range []string{"", store.CanaryPromoted, store.CanaryActive} {
+	for _, old := range []store.PinRecord{
+		{CanaryState: ""},
+		{CanaryState: store.CanaryPromoted},
+		{CanaryState: store.CanaryActive},
+		// A captured pin (written into compose by capture --apply) is recorded
+		// as "candidate" but is NOT a proposal.
+		{CanaryState: store.CanaryCandidate},
+		{CanaryState: store.CanaryCandidate, Proposed: false, BackupPath: "/b"},
+	} {
+		old.IndexDigest = "sha256:old"
 		u := upd()
 		u.NewTag = true
-		out, rec, aud := reconcileWith(t, store.PinRecord{IndexDigest: "sha256:old", CanaryState: state}, u)
+		out, rec, aud := reconcileWith(t, old, u)
 		wantHeldKept(t, out, rec, aud)
 		if !strings.Contains(aud.events[0].Detail, "existing pin kept") {
 			t.Fatalf("audit detail %q", aud.events[0].Detail)
@@ -202,8 +230,8 @@ func TestReconcile_NewTagKeepsExistingPin(t *testing.T) {
 func TestReconcile_NewTagMayReplaceCandidateOrCreate(t *testing.T) {
 	u := upd()
 	u.NewTag = true
-	out, rec, _ := reconcileWith(t, store.PinRecord{IndexDigest: "sha256:old", CanaryState: store.CanaryCandidate}, u)
-	if !out.Queued || rec.set["web/nginx"].CanaryState != store.CanaryCandidate {
+	out, rec, _ := reconcileWith(t, store.PinRecord{IndexDigest: "sha256:old", CanaryState: store.CanaryCandidate, Proposed: true}, u)
+	if !out.Queued || rec.set["web/nginx"].CanaryState != store.CanaryCandidate || !rec.set["web/nginx"].Proposed {
 		t.Fatalf("a candidate may be replaced, got %+v", out)
 	}
 	r, rec2, _ := newReconciler(allow(), nil)
@@ -219,13 +247,13 @@ func TestReconcile_NeverOverwritesActiveCanary(t *testing.T) {
 	wantHeldKept(t, out, rec, aud)
 }
 
-func TestReconcile_ReplacementCarriesComposeAndBackupPath(t *testing.T) {
+func TestReconcile_ReplacementCarriesComposePathButNotBackupPath(t *testing.T) {
 	u := upd()
 	u.ComposePath = ""
 	out, rec, _ := reconcileWith(t, store.PinRecord{IndexDigest: "sha256:old", ComposePath: "/stacks/web/compose.yaml", BackupPath: "/stacks/web/compose.yaml.bak"}, u)
 	got := rec.set["web/nginx"]
-	if !out.Queued || got.ComposePath != "/stacks/web/compose.yaml" || got.BackupPath != "/stacks/web/compose.yaml.bak" {
-		t.Fatalf("paths must carry over, got %+v", got)
+	if !out.Queued || got.ComposePath != "/stacks/web/compose.yaml" || got.BackupPath != "" {
+		t.Fatalf("ComposePath carries over but BackupPath must not (a proposal was never written to compose), got %+v", got)
 	}
 }
 
@@ -234,5 +262,29 @@ func TestReconcile_UnreadablePinStateFailsClosed(t *testing.T) {
 	rec.getErr = errors.New("boom")
 	if out, err := r.Reconcile(context.Background(), upd()); err == nil || out.Queued || len(rec.set) != 0 {
 		t.Fatalf("unreadable pin state must fail closed, got %+v err=%v", out, err)
+	}
+}
+
+// A record that changes between the early Get and the write (slow gate) is
+// re-checked by SetIf: an active canary appearing meanwhile holds the update.
+func TestReconcile_HoldRecheckedAtWriteTime(t *testing.T) {
+	r, rec, aud := newReconciler(allow(), nil)
+	rec.beforeSetIf = func(f *fakeRecorder) {
+		f.existed = map[string]store.PinRecord{"web/nginx": {IndexDigest: "sha256:old", CanaryState: store.CanaryActive, BackupPath: "/b"}}
+	}
+	out, err := r.Reconcile(context.Background(), upd())
+	if err != nil {
+		t.Fatalf("a write-time refusal is a hold, not an error: %v", err)
+	}
+	wantHeldKept(t, out, rec, aud)
+}
+
+func TestReconcile_ProposalIsMarkedProposed(t *testing.T) {
+	r, rec, _ := newReconciler(allow(), nil)
+	if _, err := r.Reconcile(context.Background(), upd()); err != nil {
+		t.Fatal(err)
+	}
+	if !rec.set["web/nginx"].Proposed {
+		t.Fatal("reconcile must mark its record Proposed")
 	}
 }

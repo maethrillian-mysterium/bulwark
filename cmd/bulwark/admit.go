@@ -137,8 +137,11 @@ func admitPinState(r capture.ImageRef, target string, pins *store.PinStore) (pin
 			return false, r.Raw, "", err
 		}
 		// A reconcile candidate is a proposal awaiting human promotion, not a
-		// pin (decision 3: a new reference is REVIEW until pinned).
-		if ok && strings.TrimSpace(rec.IndexDigest) != "" && rec.CanaryState != store.CanaryCandidate {
+		// pin (decision 3: a new reference is REVIEW until pinned). Only
+		// reconcile sets Proposed; a captured pin (capture --apply writes the
+		// digest into compose and records "candidate") and a legacy record
+		// without the field count as pinned.
+		if ok && strings.TrimSpace(rec.IndexDigest) != "" && !(rec.Proposed && rec.CanaryState == store.CanaryCandidate) {
 			base := r.Raw
 			if strings.TrimSpace(rec.Ref) != "" {
 				base = rec.Ref // the captured repo ref, never a raw ${VAR} literal
