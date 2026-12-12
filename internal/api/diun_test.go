@@ -524,6 +524,13 @@ func TestDIUN_NewTagOfRunningImageReconcilesTheOnlyContainer(t *testing.T) {
 	if body.Kind != "patch" {
 		t.Fatalf("classifier should compare the running tag 1.2.3 with 1.2.4 (patch), got kind %q", body.Kind)
 	}
+	// Review M1: a patch bump of an unpinned new tag is never SAFE.
+	if body.Level != "review" || !strings.Contains(body.Rationale, "new tag: review until pinned") {
+		t.Fatalf("new tag must be capped at REVIEW with a rationale line, got level=%q rationale=%q", body.Level, body.Rationale)
+	}
+	if !fr.got[0].NewTag {
+		t.Fatal("the fallback match must set Update.NewTag")
+	}
 }
 
 func TestDIUN_NewTagAmbiguousRepositoryDoesNotReconcile(t *testing.T) {
@@ -551,5 +558,8 @@ func TestDIUN_ExactTagStillWinsOverRepositoryMatch(t *testing.T) {
 	postJSON(h, map[string]any{"status": "new", "image": "registry.example.com/acme/app:1.2.4", "digest": "sha256:newdigest"})
 	if len(fr.got) != 1 || fr.got[0].Service != "appb" {
 		t.Fatalf("exact tag match must win, got %+v", fr.got)
+	}
+	if fr.got[0].NewTag {
+		t.Fatal("an exact tag match is not a new tag")
 	}
 }

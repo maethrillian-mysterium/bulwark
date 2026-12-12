@@ -222,6 +222,7 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	available := types.ImageInfo{Repository: ref.FullName(), Tag: ref.Tag, Digest: payload.Digest}
 
 	matched := h.findLocalContainer(r.Context(), ref)
+	newTag := false // matched through the repository-level fallback (different tag)
 	if matched != nil {
 		resp.ContainerMatched = true
 		resp.ContainerName = matched.Name
@@ -230,6 +231,7 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// digest check.
 		if got, perr := registry.Parse(matched.Image); perr == nil && got.Tag != "" {
 			current.Tag = got.Tag
+			newTag = got.Tag != ref.Tag
 		}
 		if h.Docker != nil && matched.ImageID != "" {
 			if insp, err := h.Docker.InspectImage(r.Context(), matched.ImageID); err == nil && insp != nil {
@@ -263,6 +265,11 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		resp.Note = "classification error: " + err.Error()
 		writeJSON(w, http.StatusOK, resp)
 		return
+	}
+	if newTag && assessment.Level == types.RiskSafe {
+		// A tag nobody pinned yet is never SAFE: review until pinned.
+		assessment.Level = types.RiskReview
+		assessment.Rationale = strings.TrimSpace(assessment.Rationale + " new tag: review until pinned")
 	}
 	resp.ClassificationPerformed = true
 	resp.Level = assessment.Level.String()
@@ -338,6 +345,7 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Stack:   matched.ComposeProject(),
 			Service: resp.ContainerName,
 			Source:  "diun",
+			NewTag:  newTag,
 			// Pre-fill the candidate's review with the changelog the
 			// classifier found; the gate's verdict fills the rest.
 			ReleaseURL: assessment.ReleaseURL,

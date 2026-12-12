@@ -31,6 +31,13 @@ type Update struct {
 	// the URL is kept only when it is http(s).
 	ReleaseURL string
 	Changelog  string
+
+	// NewTag is true when the update was reached through the repository-level
+	// fallback: the announced tag differs from the tag the container runs
+	// (running app:1.2.3, announced app:1.2.4). Such an update must not
+	// overwrite a pin that governs what is running now: see the existing-pin
+	// guard in Reconcile.
+	NewTag bool
 }
 
 func (u Update) key() string { return u.Stack + "/" + u.Service }
@@ -46,9 +53,11 @@ type Verdicter interface {
 	Evaluate(ctx context.Context, in verify.Input) verify.Verdict
 }
 
-// Recorder queues a candidate pin (satisfied by *store.PinStore).
+// Recorder queues a candidate pin (satisfied by *store.PinStore). Get lets
+// the reconcile see the record it would replace.
 type Recorder interface {
 	Set(key string, rec store.PinRecord) error
+	Get(key string) (store.PinRecord, bool, error)
 }
 
 // Auditor appends an audit event (satisfied by *store.Store).
@@ -123,6 +132,30 @@ func (r *Reconciler) Reconcile(ctx context.Context, u Update) (Outcome, error) {
 	}
 	out.PinnedRef = u.Ref + "@" + rec.IndexDigest
 
+	// Never overwrite a pin that governs what is running or carries rollback
+	// data. Unreadable pin state fails closed (nothing is queued).
+	if r.Pins != nil {
+		existing, found, gerr := r.Pins.Get(u.key())
+		if gerr != nil {
+			return out, fmt.Errorf("reconcile: read existing pin: %w", gerr)
+		}
+		if found {
+			if why := overwriteHold(existing, u); why != "" {
+				out.Held = true
+				out.Reasons = []string{why}
+				r.audit(store.ActionReconcileHeld, u.key(), rec, "existing pin kept; update held — "+why)
+				return out, nil
+			}
+			// A replaced record keeps the rollback location it had.
+			if rec.ComposePath == "" {
+				rec.ComposePath = existing.ComposePath
+			}
+			if rec.BackupPath == "" {
+				rec.BackupPath = existing.BackupPath
+			}
+		}
+	}
+
 	v := r.Gate.Evaluate(ctx, verify.Input{PinnedRef: out.PinnedRef})
 	out.Decision = v.Decision
 	out.Reasons = v.Reasons
@@ -151,6 +184,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, u Update) (Outcome, error) {
 	r.audit(store.ActionReconcileQueued, u.key(), rec, note+" — "+v.Summary())
 	// AutoStartCanary is intentionally deferred (an internal note default: manual).
 	return out, nil
+}
+
+// overwriteHold says why a reconcile must not replace existing ("" when it
+// may). An active canary is never replaced: it carries rollback data. An
+// update reached through the new-tag fallback also keeps a promoted or
+// captured pin, which describes what is running now; it may create a record
+// when none exists or replace a candidate.
+func overwriteHold(existing store.PinRecord, u Update) string {
+	switch existing.CanaryState {
+	case store.CanaryActive:
+		return "an active canary exists for this key; promote or roll it back first"
+	case store.CanaryPromoted, "":
+		if u.NewTag {
+			return "the current pin must be promoted or cleared first: a new tag does not replace it"
+		}
+	}
+	return ""
 }
 
 func (r *Reconciler) audit(action, key string, rec store.PinRecord, detail string) {

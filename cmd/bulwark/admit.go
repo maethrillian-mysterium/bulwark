@@ -136,7 +136,9 @@ func admitPinState(r capture.ImageRef, target string, pins *store.PinStore) (pin
 			// this via admit.Image.PinStoreErr regardless of --pin-mode.
 			return false, r.Raw, "", err
 		}
-		if ok && strings.TrimSpace(rec.IndexDigest) != "" {
+		// A reconcile candidate is a proposal awaiting human promotion, not a
+		// pin (decision 3: a new reference is REVIEW until pinned).
+		if ok && strings.TrimSpace(rec.IndexDigest) != "" && rec.CanaryState != store.CanaryCandidate {
 			base := r.Raw
 			if strings.TrimSpace(rec.Ref) != "" {
 				base = rec.Ref // the captured repo ref, never a raw ${VAR} literal
