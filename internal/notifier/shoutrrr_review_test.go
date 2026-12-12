@@ -42,7 +42,11 @@ func TestShoutrrrParseErrorsNeverLeakPasswordFragments(t *testing.T) {
 					t.Errorf("%s sep %q: error leaks %q: %v", name, sep, frag, err)
 				}
 			}
-			if !strings.Contains(err.Error(), "malformed URL") {
+			want := "malformed URL"
+			if sep == "#" {
+				want = "'#' must be percent-encoded as %23"
+			}
+			if !strings.Contains(err.Error(), want) {
 				t.Errorf("%s sep %q: unexpected error %v", name, sep, err)
 			}
 		}
@@ -73,10 +77,11 @@ func TestShoutrrrUnknownParamNeverEchoesSecretText(t *testing.T) {
 			}
 		}
 	}
-	// A near-miss of a real parameter is named with a hint.
+	// A near-miss is not echoed either (it may be secret text); the error
+	// lists the supported parameters instead.
 	_, err := parseShoutrrr(0, "ntfy://h.example.com/topic1?priorty=1", types.RiskReview, nil)
-	if err == nil || !strings.Contains(err.Error(), `"priority"`) {
-		t.Errorf("did-you-mean missing: %v", err)
+	if err == nil || strings.Contains(err.Error(), "priorty") || !strings.Contains(err.Error(), "supported: click, disabletls") {
+		t.Errorf("near-miss handling: %v", err)
 	}
 }
 

@@ -54,7 +54,7 @@ func parseDiscord(u *url.URL) (*ShoutrrrChannel, error) {
 		color = int(n)
 	}
 	ch := &ShoutrrrChannel{limits: shoutrrrLimits{Title: 256, Body: 2000}}
-	ch.secrets = []string{token, id}
+	ch.secrets = []string{token}
 	ch.send = func(ctx context.Context, c *ShoutrrrChannel, m shoutrrrOut) error {
 		col := color
 		switch {
@@ -82,7 +82,9 @@ func parseDiscord(u *url.URL) (*ShoutrrrChannel, error) {
 			return c.fail("marshal: %v", err)
 		}
 		target := "https://discord.com/api/webhooks/" + url.PathEscape(id) + "/" + url.PathEscape(token)
-		if thread != "" {
+		// Urgent events go to the channel root: a thread post only notifies
+		// thread members, which could bury a failure alarm.
+		if thread != "" && !m.Urgent {
 			target += "?thread_id=" + url.QueryEscape(thread)
 		}
 		req, err := c.newReq(ctx, "POST", target, "application/json", body)

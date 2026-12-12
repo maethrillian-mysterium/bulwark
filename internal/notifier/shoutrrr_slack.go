@@ -37,7 +37,7 @@ func parseSlack(u *url.URL) (*ShoutrrrChannel, error) {
 	kind := strings.ToLower(u.User.Username())
 	pw, _ := u.User.Password()
 	ch := &ShoutrrrChannel{limits: shoutrrrLimits{Title: 200, Body: 3000}}
-	ch.secrets = []string{pw, u.User.Username()}
+	ch.secrets = []string{pw}
 
 	post := func(m shoutrrrOut, payload map[string]any) map[string]any {
 		payload["text"] = "*" + m.Title + "*\n" + m.Body
@@ -66,7 +66,7 @@ func parseSlack(u *url.URL) (*ShoutrrrChannel, error) {
 		if thread != "" {
 			return nil, fmt.Errorf("parameter \"thread_ts\" needs a bot token")
 		}
-		ch.secrets = append(ch.secrets, parts...)
+		ch.secrets = append(ch.secrets, parts[2])
 		ch.send = func(ctx context.Context, c *ShoutrrrChannel, m shoutrrrOut) error {
 			body, err := json.Marshal(post(m, map[string]any{}))
 			if err != nil {
@@ -89,6 +89,11 @@ func parseSlack(u *url.URL) (*ShoutrrrChannel, error) {
 			p := post(m, map[string]any{"channel": channel})
 			if thread != "" {
 				p["thread_ts"] = thread
+				if m.Urgent {
+					// A thread reply does not notify the channel; broadcast
+					// so a failure alarm is not buried in the thread.
+					p["reply_broadcast"] = true
+				}
 			}
 			body, err := json.Marshal(p)
 			if err != nil {

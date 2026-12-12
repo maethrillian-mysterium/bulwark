@@ -109,6 +109,9 @@ func parseSMTPURL(u *url.URL) (*ShoutrrrChannel, error) {
 
 	ch := &ShoutrrrChannel{limits: shoutrrrLimits{Title: 200, Body: 20000}}
 	ch.secrets = []string{pass, user}
+	if user != "" {
+		ch.basicAuth = []string{user + ":" + pass}
+	}
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	ch.send = func(ctx context.Context, c *ShoutrrrChannel, m shoutrrrOut) error {
 		title := m.Title
@@ -170,7 +173,15 @@ func smtpDeliver(ctx context.Context, addr, host, enc string, auth smtp.Auth, fr
 	if enc == "implicit" {
 		conn = tls.Client(conn, tlsCfg)
 	}
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	// The whole exchange is bounded by the earlier of ctx and 30s, and a ctx
+	// cancel closes the connection so a blocked read returns at once.
+	deadline := time.Now().Add(30 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	cl, err := smtp.NewClient(conn, host)
 	if err != nil {
 		_ = conn.Close()

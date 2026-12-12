@@ -6,12 +6,13 @@ package notifier
 // cited above each parser below).
 //
 // Strictness: an unknown scheme is an error naming only the scheme; an unknown
-// query parameter is named only when it is a known-unsupported shoutrrr key or
-// a near-miss of a supported one (anything else could be secret text, e.g. a
-// bare "?secret"). No error ever contains the URL, userinfo or a token.
+// query parameter is named only when it is a known-unsupported shoutrrr key
+// (anything else could be secret text, e.g. a bare "?secret"). No error ever contains the URL, userinfo or a token.
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -65,8 +66,10 @@ type ShoutrrrChannel struct {
 	// (test hook: lets golden tests record the production host).
 	reqHook func(*http.Request)
 	// mailSend/now are SMTP test hooks (nil in production).
-	mailSend func(from string, to []string, msg []byte) error
-	now      func() time.Time
+	// basicAuth lists "user:pass" pairs whose base64 form is scrubbed too.
+	basicAuth []string
+	mailSend  func(from string, to []string, msg []byte) error
+	now       func() time.Time
 }
 
 func (c *ShoutrrrChannel) Name() string              { return c.name }
@@ -82,8 +85,10 @@ func (c *ShoutrrrChannel) HasTemplates() bool { return c.tmpl != nil && c.tmpl.a
 // err is non-nil when a user template failed and the built-in default was
 // substituted (the returned text is still what would be delivered).
 func (c *ShoutrrrChannel) RenderEvent(e Event) (title, body string, err error) {
+	// Rendered text is not scrubbed: templates see only event fields (no
+	// channel secrets), and --render must equal what Notify sends.
 	title, body, err = c.tmpl.render(e, c.limits)
-	return title, c.scrub(body), c.scrubErr(err)
+	return title, body, c.scrubErr(err)
 }
 
 // Notify renders and sends each event, failure-class events first so alarms
@@ -120,15 +125,45 @@ func (c *ShoutrrrChannel) Notify(ctx context.Context, events []Event) error {
 	return errors.Join(errs...)
 }
 
+// lowerPercent lower-cases the hex digits of every %XX escape in s.
+var pctRe = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
+
+func lowerPercent(s string) string {
+	return pctRe.ReplaceAllStringFunc(s, strings.ToLower)
+}
+
 // scrubVariants returns every secret form to mask, longest first so a secret
-// that contains another is replaced whole.
+// that contains another is replaced whole. Forms: raw, query/path escaped (and
+// their lower-case percent variants), JSON-escaped, and base64 of every
+// basic-auth "user:pass" pair (the Authorization header value).
 func (c *ShoutrrrChannel) scrubVariants() []string {
+	seen := map[string]bool{}
 	var vs []string
+	add := func(v string) {
+		if len(v) >= 3 && !seen[v] {
+			seen[v] = true
+			vs = append(vs, v)
+		}
+	}
 	for _, sec := range c.secrets {
 		if len(sec) < 3 {
 			continue
 		}
-		vs = append(vs, sec, url.QueryEscape(sec), url.PathEscape(sec))
+		add(sec)
+		for _, v := range []string{url.QueryEscape(sec), url.PathEscape(sec)} {
+			add(v)
+			add(lowerPercent(v))
+		}
+		if b, err := json.Marshal(sec); err == nil && len(b) >= 2 {
+			add(string(b[1 : len(b)-1]))
+		}
+	}
+	for _, pair := range c.basicAuth {
+		raw := []byte(pair)
+		add(base64.StdEncoding.EncodeToString(raw))
+		add(base64.RawStdEncoding.EncodeToString(raw))
+		add(base64.URLEncoding.EncodeToString(raw))
+		add(base64.RawURLEncoding.EncodeToString(raw))
 	}
 	sort.SliceStable(vs, func(i, j int) bool { return len(vs[i]) > len(vs[j]) })
 	return vs
@@ -236,6 +271,11 @@ func parseShoutrrr(index int, raw string, min types.RiskLevel, tmpl *shoutrrrTem
 	if !schemeRe.MatchString(scheme) {
 		return nil, errors.New("not a shoutrrr URL (invalid scheme)")
 	}
+	// A raw '#' starts a URL fragment and silently truncates whatever
+	// credential precedes it, so it must be percent-encoded.
+	if strings.Contains(raw, "#") {
+		return nil, fmt.Errorf("%s: '#' must be percent-encoded as %%23", scheme)
+	}
 	base := scheme
 	if j := strings.Index(scheme, "+"); j > 0 && scheme[:j] == "generic" {
 		base = "generic"
@@ -245,6 +285,9 @@ func parseShoutrrr(index int, raw string, min types.RiskLevel, tmpl *shoutrrrTem
 		// net/url errors embed fragments of the input (a password containing
 		// "/" ends up in the "invalid port" text), so no part of err is used.
 		return nil, fmt.Errorf("%s: malformed URL (percent-encode special characters in the userinfo)", scheme)
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return nil, fmt.Errorf("%s: '#' must be percent-encoded as %%23", scheme)
 	}
 	var (
 		ch   *ShoutrrrChannel
@@ -292,6 +335,9 @@ func buildShoutrrr(sc config.ShoutrrrConfig) ([]*ShoutrrrChannel, error) {
 	tmpl, err := newShoutrrrTemplates(sc.Templates.Title, sc.Templates.Body)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("notifications.shoutrrr.templates: %w", err))
+	}
+	if sc.MinLevel != "" && types.ParseRiskLevel(sc.MinLevel) == types.RiskUnknown {
+		errs = append(errs, errors.New("notifications.shoutrrr.min_level: must be safe, review or breaking"))
 	}
 	min := parseMin(sc.MinLevel)
 	var out []*ShoutrrrChannel
@@ -375,8 +421,6 @@ func truncUnits(s string, n int, utf16w bool) string {
 	return b.String()
 }
 
-var paramNameRe = regexp.MustCompile(`^[a-z_]{1,32}$`)
-
 // unsupportedParams are documented shoutrrr keys this implementation rejects
 // on purpose; they are safe to name.
 var unsupportedParams = map[string]bool{
@@ -405,52 +449,33 @@ var unsupportedParams = map[string]bool{
 var knownParams = unsupportedParams
 
 // checkParams validates query parameters: every key must be in allowed. The
-// offending key is echoed only when it is a known-unsupported shoutrrr key or
-// within edit distance 2 of an allowed one; otherwise it could be secret text
-// (a "&" inside a token, a bare "?secret"), so the error stays generic.
+// offending key is named only when it is a documented shoutrrr key this
+// implementation rejects; anything else could be secret text (a "&" inside a
+// token, a bare "?secret"), so the error lists the supported parameters and
+// never echoes the key.
 func checkParams(q url.Values, allowed ...string) error {
 	ok := map[string]bool{}
 	for _, a := range allowed {
 		ok[a] = true
 	}
+	keys := make([]string, 0, len(q))
 	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
 		lk := strings.ToLower(k)
 		if ok[lk] {
 			continue
 		}
-		if paramNameRe.MatchString(lk) {
-			if unsupportedParams[lk] {
-				return fmt.Errorf("parameter %q is not supported", lk)
-			}
-			for _, a := range allowed {
-				if editDistance(lk, a) <= 2 {
-					return fmt.Errorf("unknown parameter %q (did you mean %q?)", lk, a)
-				}
-			}
+		if knownParams[lk] {
+			return fmt.Errorf("parameter %q is not supported", lk)
 		}
-		return errors.New("an unknown parameter is present")
+		sup := append([]string(nil), allowed...)
+		sort.Strings(sup)
+		return fmt.Errorf("an unknown parameter is present (supported: %s)", strings.Join(sup, ", "))
 	}
 	return nil
-}
-
-func editDistance(a, b string) int {
-	prev := make([]int, len(b)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		cur := make([]int, len(b)+1)
-		cur[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 1
-			if a[i-1] == b[j-1] {
-				cost = 0
-			}
-			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
-		}
-		prev = cur
-	}
-	return prev[len(b)]
 }
 
 // queryParams parses u's query with url.ParseQuery (u.Query() silently drops

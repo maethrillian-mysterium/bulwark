@@ -493,10 +493,13 @@ security:
 URLs, implemented natively (no shoutrrr dependency). Only the services below
 exist; any other scheme is a **startup error** naming the scheme, as is an
 unknown URL parameter or a template that does not parse. A parameter is named
-in the error only when it is a known-unsupported shoutrrr key or a near-miss of
-a supported one; otherwise the error says "an unknown parameter" because the
-text could be part of a secret. Errors never echo the URL, so tokens stay out
-of logs. A password containing `/`, `?` or `#` must be percent-encoded.
+in the error only when it is a known-unsupported shoutrrr key; otherwise the
+error says "an unknown parameter is present" and lists the supported ones,
+because the text could be part of a secret. Errors never echo the URL, so
+tokens stay out of logs. A password or token containing `/`, `?` or `#` must be
+percent-encoded; a raw `#` is rejected (it would start a URL fragment and
+silently truncate the credential), write `%23`. `min_level` must be `safe`,
+`review` or `breaking`.
 
 ```yaml
 notifications:
@@ -526,6 +529,12 @@ Everything uses HTTPS unless the service has an explicit opt-out (`disabletls`,
 (`encryption=None` with `auth` is accepted for localhost only; Plain, Login and
 CRAMMD5 all refuse a clear channel). Redirects are never followed. Titles come from templates, so shoutrrr's
 `title` parameter is not accepted; `skiptlsverify` is not supported.
+
+Notes: Telegram `chat_id:thread_id` (topic) targets are not supported and are a
+startup error (`chats` takes plain ids or `@channel`). A generic URL without
+`template=json` sends plain text as `title\n\nbody`. For failures, a Slack
+`thread_ts` reply is also broadcast to the channel (`reply_broadcast`) and a
+Discord `thread_id` is ignored so the alarm lands in the channel root.
 
 **Failures always alarm.** Rolled-back, failed and trust-gate-blocked events
 bypass `min_level` and are sent at the service's highest urgency whatever the

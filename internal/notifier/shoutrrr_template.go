@@ -208,13 +208,23 @@ func newShoutrrrTemplates(title, body string) (*shoutrrrTemplates, error) {
 	if !t.any() {
 		return nil, nil
 	}
+	// One bad template fails for most sample events with the same message;
+	// report each distinct (template, error) once with the first action.
+	type seenKey struct{ name, msg string }
+	seen := map[seenKey]int{}
 	for _, e := range SampleEvents() {
-		for name, tm := range map[string]*template.Template{"title": t.title, "body": t.body} {
-			if tm == nil {
+		for _, nt := range []struct {
+			name string
+			tm   *template.Template
+		}{{"title", t.title}, {"body", t.body}} {
+			if nt.tm == nil {
 				continue
 			}
-			if _, err := execTemplate(tm, newShoutrrrView(e)); err != nil {
-				errs = append(errs, fmt.Errorf("%s template does not execute for action %s: %w", name, e.Action, err))
+			if _, err := execTemplate(nt.tm, newShoutrrrView(e)); err != nil {
+				k := seenKey{nt.name, err.Error()}
+				if seen[k]++; seen[k] == 1 {
+					errs = append(errs, fmt.Errorf("%s template does not execute for action %s: %w", nt.name, e.Action, err))
+				}
 			}
 		}
 	}

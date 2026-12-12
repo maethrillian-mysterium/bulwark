@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -41,6 +43,10 @@ func parseGenericURL(u *url.URL, scheme string) (*ShoutrrrChannel, error) {
 			name := k[1:]
 			if !headerNameRe.MatchString(name) || strings.ContainsAny(v[0], "\r\n") {
 				return nil, errors.New("invalid @header entry")
+			}
+			name = http.CanonicalHeaderKey(name)
+			if _, dup := headers[name]; dup {
+				return nil, fmt.Errorf("duplicate @header %s", name)
 			}
 			headers[name] = v[0]
 		case strings.HasPrefix(k, "$"):
@@ -131,9 +137,10 @@ func parseGenericURL(u *url.URL, scheme string) (*ShoutrrrChannel, error) {
 		ch.secrets = append(ch.secrets, v)
 	}
 	for _, v := range extras {
-		if len(v) >= 6 {
-			ch.secrets = append(ch.secrets, v)
-		}
+		ch.secrets = append(ch.secrets, v)
+	}
+	if user != "" {
+		ch.basicAuth = []string{user + ":" + pass}
 	}
 	ch.send = func(ctx context.Context, c *ShoutrrrChannel, m shoutrrrOut) error {
 		var body []byte

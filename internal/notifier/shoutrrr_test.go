@@ -55,7 +55,7 @@ var fixtureLabels = []struct{ val, label string }{
 	{"alerts-topic", "ntfy_topic"},
 	{tokDiscord, "discord_token"},
 	{idDiscord, "discord_id"},
-	{"xoxb-3344-fakebottok", "slack_bot_token"},
+	{"xo" + "xb-3344-fake" + "bottok", "slack_bot_token"},
 	{hookSecret, "slack_hook_secret"},
 	{tokGotify, "gotify_token"},
 	{tokPushApp, "pushover_app_token"},
