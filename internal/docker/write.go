@@ -23,6 +23,10 @@ import (
 // Authentication is not implemented at this layer — public registries only.
 // Private-registry pulls require the X-Registry-Auth header per the Docker
 // engine docs and will be added when Bulwark grows credential management.
+//
+// A pull has no overall deadline beyond the caller's context. It fails
+// with ErrPullStalled when the daemon sends nothing (no response headers,
+// then no progress line) for the pull idle timeout.
 func (c *Client) PullImage(ctx context.Context, ref string) error {
 	if ref == "" {
 		return errors.New("docker: PullImage requires a reference")
@@ -36,16 +40,31 @@ func (c *Client) PullImage(ctx context.Context, ref string) error {
 	if tag != "" {
 		q.Set("tag", tag)
 	}
+	idle := c.pullIdleTimeout()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	dog := newIdleWatchdog(idle, func() { cancel(ErrPullStalled) })
+	defer dog.stop()
+	stalled := func(err error) error {
+		if errors.Is(context.Cause(ctx), ErrPullStalled) {
+			return fmt.Errorf("docker: pull %s: %w for %s", ref, ErrPullStalled, idle)
+		}
+		return err
+	}
+
 	resp, err := c.do(ctx, "POST", "/images/create?"+q.Encode(), nil)
 	if err != nil {
-		return err
+		return stalled(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("docker: pull %s: %s — %s", ref, resp.Status, strings.TrimSpace(string(body)))
 	}
-	return drainPullStream(resp.Body)
+	if err := drainPullStream(idleReader{r: resp.Body, w: dog}); err != nil {
+		return stalled(err)
+	}
+	return nil
 }
 
 func splitImageTag(ref string) (fromImage, tag string) {
@@ -101,6 +120,8 @@ func (c *Client) InspectContainer(ctx context.Context, id string) (*ContainerIns
 	if id == "" {
 		return nil, errors.New("docker: InspectContainer requires an id")
 	}
+	ctx, cancel := context.WithTimeout(ctx, c.readTimeout())
+	defer cancel()
 	resp, err := c.do(ctx, "GET", "/containers/"+url.PathEscape(id)+"/json", nil)
 	if err != nil {
 		return nil, err
@@ -182,7 +203,14 @@ func imageRefFromConfig(cfg json.RawMessage) string {
 // StopContainer stops the container with a per-container stop-timeout
 // (seconds). Pass 0 for the engine default. 304 (already stopped) is
 // treated as success.
+//
+// The daemon answers only once the container has exited, so the call's
+// deadline is the grace period plus StopMargin: timeoutSec when given,
+// else the container's own StopTimeout (read with one inspect), else the
+// engine's 10s default.
 func (c *Client) StopContainer(ctx context.Context, id string, timeoutSec int) error {
+	ctx, cancel := context.WithTimeout(ctx, c.stopDeadline(ctx, id, timeoutSec))
+	defer cancel()
 	q := url.Values{}
 	if timeoutSec > 0 {
 		q.Set("t", strconv.Itoa(timeoutSec))
@@ -197,6 +225,8 @@ func (c *Client) StopContainer(ctx context.Context, id string, timeoutSec int) e
 // StartContainer starts an existing stopped container. 304 (already
 // running) is treated as success.
 func (c *Client) StartContainer(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, c.writeTimeout())
+	defer cancel()
 	return c.expectNoBody(ctx, "POST",
 		"/containers/"+url.PathEscape(id)+"/start",
 		http.StatusNoContent, http.StatusNotModified)
@@ -211,6 +241,8 @@ func (c *Client) RemoveContainer(ctx context.Context, id string, force bool) err
 		q.Set("force", "true")
 	}
 	q.Set("v", "false") // never auto-remove anonymous volumes
+	ctx, cancel := context.WithTimeout(ctx, c.writeTimeout())
+	defer cancel()
 	return c.expectNoBody(ctx, "DELETE",
 		"/containers/"+url.PathEscape(id)+"?"+q.Encode(),
 		http.StatusNoContent)
@@ -222,6 +254,8 @@ func (c *Client) RemoveContainer(ctx context.Context, id string, force bool) err
 func (c *Client) RenameContainer(ctx context.Context, id, newName string) error {
 	q := url.Values{}
 	q.Set("name", newName)
+	ctx, cancel := context.WithTimeout(ctx, c.writeTimeout())
+	defer cancel()
 	return c.expectNoBody(ctx, "POST",
 		"/containers/"+url.PathEscape(id)+"/rename?"+q.Encode(),
 		http.StatusNoContent)
@@ -810,6 +844,8 @@ func (c *Client) CreateContainer(ctx context.Context, name string, cfg CreateCon
 
 	q := url.Values{}
 	q.Set("name", name)
+	ctx, cancel := context.WithTimeout(ctx, c.writeTimeout())
+	defer cancel()
 	resp, err := c.do(ctx, "POST", "/containers/create?"+q.Encode(), bytes.NewReader(body))
 	if err != nil {
 		return "", err
@@ -831,7 +867,8 @@ func (c *Client) CreateContainer(ctx context.Context, name string, cfg CreateCon
 
 // expectNoBody wraps the common pattern of issuing a body-less POST/DELETE
 // and asserting the response status is one of `expected`. The response body
-// is drained and closed.
+// is drained and closed. Callers bound ctx with the deadline for the
+// operation.
 func (c *Client) expectNoBody(ctx context.Context, method, path string, expected ...int) error {
 	resp, err := c.do(ctx, method, path, nil)
 	if err != nil {
