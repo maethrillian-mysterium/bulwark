@@ -358,8 +358,7 @@ func TestU10o_ClearDoesNotDropNewerHold(t *testing.T) {
 	if err := st.UpdateStackHolds([]store.StackHoldRecord{{ContainerID: "app-id", ContainerName: "app", ComposeProject: "media", Reason: "gate", HeldAt: evalStart.Add(time.Second)}}, nil, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	results, _ := stackFixture(nil)
-	rememberHolds(st, results, nil, evalStart, quietLogger())
+	rememberHolds(st, nil, []store.StackHoldRef{{ContainerID: "app-id", ContainerName: "app", ComposeProject: "media"}}, evalStart, quietLogger())
 	if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 1 {
 		t.Fatalf("a hold newer than the evaluation must survive its clear, got %v %v", holds, err)
 	}
@@ -472,5 +471,131 @@ func TestU10o_PhaseOneWriteAndEvalStart(t *testing.T) {
 	}
 	if holds, err := st.StackHoldsForContainer("solo-id", "solo", ""); err != nil || len(holds) != 1 {
 		t.Fatalf("a hold recorded after this phase started must survive its clear, got %v %v", holds, err)
+	}
+}
+
+// holdApp runs a real cycle in which the trust gate holds app.
+func holdApp(t *testing.T, st *store.Store) {
+	t.Helper()
+	results, stub := stackFixture(nil)
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), vulnGate("app"), api.NewMetrics(), nil)
+	if !out["app"].Blocked {
+		t.Fatalf("app must be held, got %+v", out)
+	}
+}
+
+// Review round 3, major 1: a cycle whose eligibility checks could not run
+// (unreadable failure memory, no vulnerability scanner) clears nothing.
+func TestU10o_UnknownEligibilityClearsNothing(t *testing.T) {
+	cases := map[string]func(*testing.T, *store.Store) *verify.Gate{
+		"unreadable failure memory": func(t *testing.T, st *store.Store) *verify.Gate {
+			if err := os.WriteFile(filepath.Join(st.DataDir, "failed-applies.json"), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return scanGate()
+		},
+		"no vulnerability scanner": func(*testing.T, *store.Store) *verify.Gate { return nil },
+	}
+	for name, arrange := range cases {
+		t.Run(name, func(t *testing.T) {
+			st := openStore(t)
+			holdApp(t, st)
+			gate := arrange(t, st)
+			results, stub := stackFixture(nil)
+			applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), gate, api.NewMetrics(), nil)
+			if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 1 {
+				t.Fatalf("a cycle that could not judge app must keep its hold, got %v %v", holds, err)
+			}
+		})
+	}
+}
+
+// Review round 3, major 2: a scan that succeeded without learning app's
+// running digest is judged from memory, so db stays held in that cycle.
+func TestU10o_UnknownDigestHoldsFromMemory(t *testing.T) {
+	st := openStore(t)
+	holdApp(t, st)
+	unrecordedHolds.reset()
+	results, stub := stackFixture(nil)
+	results[0].LocalDigest = ""
+	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if oc := out["db"]; !oc.StackSkipped || oc.StackPeer != "app" || len(stub.pullOrder) != 0 {
+		t.Fatalf("db must stay behind app, whose digest is unknown, got %+v pulls %v", out, stub.pullOrder)
+	}
+	if sub := withFailedHolds(results[1:], results, st, scanGate()); len(sub) != 2 {
+		t.Fatalf("the urgent subset must carry app along, got %d", len(sub))
+	}
+}
+
+// cancelDocker fails every inspect as if the cycle was cancelled.
+type cancelDocker struct{ *stubUpdaterDocker }
+
+func (c cancelDocker) InspectContainer(context.Context, string) (*docker.ContainerInspect, error) {
+	return nil, context.Canceled
+}
+
+// Review round 3, major 3: an apply that did not run (cancelled) is no
+// verdict: a phase-2 hold recorded earlier is kept.
+func TestU10o_CancelledApplyKeepsHold(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	pinResults(t, st, results)
+	// Short fixture digests: verify-before-pull refuses db, touching nothing.
+	applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger(), Verify: scanGate()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if holds, _ := st.StackHoldsForContainer("db-id", "db", "media"); len(holds) != 1 {
+		t.Fatalf("cycle 1: db's refusal must be recorded, got %v", holds)
+	}
+	results2, stub2 := stackFixture(nil)
+	out := applyEligibleUpdates(context.Background(), results2, &updater.Updater{Docker: cancelDocker{stub2}, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if out["db"].Success {
+		t.Fatalf("cycle 2: db must not apply, got %+v", out)
+	}
+	if holds, err := st.StackHoldsForContainer("db-id", "db", "media"); err != nil || len(holds) != 1 {
+		t.Fatalf("a cancelled apply must keep db's hold, got %v %v", holds, err)
+	}
+}
+
+// Review round 3, minor 4: a skip behind a crash loop is not recorded, so
+// one crash loop does not freeze a peer whose lookup always fails.
+func TestU10o_SkipBehindCrashLoopNotRecorded(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	results[0] = scanRestarting(t)
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if !out["db"].StackSkipped {
+		t.Fatalf("db must be skipped behind the crash loop, got %+v", out)
+	}
+	if holds, err := st.StackHoldsForContainer("db-id", "db", "media"); err != nil || len(holds) != 0 {
+		t.Fatalf("a skip behind a crash loop must not be recorded, got %v %v", holds, err)
+	}
+}
+
+// Review round 3, minor 5: once writes work again, a clean evaluation
+// releases a hold the backstop kept (no wedge for the life of the process).
+func TestU10o_BackstopReleasesAfterCleanWrite(t *testing.T) {
+	st := openStore(t)
+	lock := filepath.Join(st.DataDir, "stack-holds.lock")
+	if err := os.Mkdir(lock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	holdApp(t, st)
+	if len(unrecordedHolds.forContainer(st, "app-id", "app", "media")) != 1 {
+		t.Fatal("test setup: the failed write must be in the backstop")
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	results, stub := stackFixture(nil)
+	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if !out["app"].Success {
+		t.Fatalf("app must apply cleanly, got %+v", out)
+	}
+	results2, stub2 := stackFixture(nil)
+	results2 = erroredApp(results2)
+	out2 := applyEligibleUpdates(context.Background(), results2, &updater.Updater{Docker: stub2, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if !out2["db"].Success {
+		t.Fatalf("a released hold must not keep db skipped, got %+v", out2)
 	}
 }

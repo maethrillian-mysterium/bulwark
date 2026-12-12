@@ -188,6 +188,15 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 	// evalStart bounds what this phase may clear: a hold another process
 	// records after it is newer than this evaluation and survives.
 	evalStart := time.Now().UTC()
+	// judged are the containers this phase reached a definite verdict on
+	// that is not a hold (no update, monitor-only, BREAKING, REVIEW awaiting
+	// approval, rejected, cooldown, unsigned SAFE, applied). Only they clear
+	// a stack-hold record: a container whose checks could not run (an
+	// errored or incomplete scan, unreadable state, no scanner, a cancelled
+	// apply, a skip) keeps what it had. memHeld are the containers held
+	// only by memory this cycle (an errored or incomplete scan).
+	judged := make(map[string]scanner.Result)
+	memHeld := make(map[string]bool)
 	var holds []store.StackHoldRecord
 	remember := func(r scanner.Result, project, kind, reason string) {
 		holds = append(holds, store.StackHoldRecord{
@@ -211,6 +220,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			continue
 		}
 		if r.MonitorOnly {
+			if r.Err == nil {
+				judged[r.Container.Name] = r // never a hold, whatever it carried
+			}
 			continue // bulwark.monitor-only: scanned and notified, never applied, not a hold
 		}
 		if r.HoldOnly {
@@ -228,23 +240,33 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			}
 			continue
 		}
-		if r.Err != nil && !r.Skipped {
-			// The scan errored, so there is no candidate to apply. If the
-			// container still carries a failed update nobody approved again,
-			// or was held when it was last evaluated, it is a held
-			// dependency all the same: its compose peers and depends-on
-			// dependents must not move on without it.
+		if incompleteScan(r) {
+			// The scan errored, or did not learn both digests, so there is
+			// no candidate to judge. If the container still carries a failed
+			// update nobody approved again, or was held when it was last
+			// evaluated, it is a held dependency all the same: its compose
+			// peers and depends-on dependents must not move on without it.
 			if why := erroredScanHold(r, rec.st, gate, hist); why != "" {
 				logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "reason", why, "dry_run", rec.dryRun)
 				markHeld(project, r.Container.Name)
+				memHeld[r.Container.Name] = true
 			}
 			continue
 		}
-		if r.Skipped || r.Err != nil || !r.HasUpdate() || r.Assessment == nil {
+		if r.Skipped || r.Err != nil {
+			continue
+		}
+		if !r.HasUpdate() || r.Assessment == nil {
+			if !r.HasUpdate() {
+				judged[r.Container.Name] = r // both digests known, nothing to apply
+			}
 			continue
 		}
 		tier, why := applyEligibility(r, rec.st, gate)
 		if tier == tierHold {
+			if !unknownEligibility(why) {
+				judged[r.Container.Name] = r
+			}
 			if why != "" {
 				logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "reason", why, "dry_run", rec.dryRun)
 			}
@@ -268,6 +290,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		if r.Deferred() && tier != tierPinned {
 			logger.Info("apply: deferred by cooldown", "container", r.Container.Name, "image", r.Container.Image,
 				"reason", r.CooldownReason, "until", r.CooldownUntil.UTC().Format(time.RFC3339), "dry_run", rec.dryRun)
+			judged[r.Container.Name] = r
 			continue
 		}
 		// An unpinned SAFE update applies only when the gate VERIFIED a
@@ -284,6 +307,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			}
 			logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(),
 				"reason", "not pinned and no trusted signature verified: "+summary, "dry_run", rec.dryRun)
+			if verdict != nil && verdict.Signature.Evaluated && verdict.Signature.Err == nil {
+				judged[r.Container.Name] = r // definitely unsigned, not a check that errored
+			}
 			continue
 		}
 		if len(r.LabelProblems) > 0 {
@@ -313,7 +339,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 	if !rec.dryRun && len(holds) > 0 {
 		// Record phase 1's holds now (no clears yet), so a crash during
 		// phase 2 cannot lose them.
-		rememberHolds(rec.st, nil, holds, time.Time{}, logger)
+		rememberHolds(rec.st, holds, nil, time.Time{}, logger)
 	}
 
 	for _, c := range candidates {
@@ -411,27 +437,51 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 	if !rec.dryRun {
 		// Phase 2 holds too: an update the updater refused without touching
 		// anything (verify-before-pull, shared-network dependents) is
-		// reported Blocked and stack-skips its peers like any hold. A
-		// stack-skipped update holds its own depends-on dependents and
-		// network sharers this cycle, so it is remembered as well: when its
-		// scan errors next, a dependency chain must not apply around it.
+		// reported Blocked and stack-skips its peers like any hold. An
+		// update stack-skipped behind a remembered or memory-held peer holds
+		// its own depends-on dependents and network sharers this cycle, so
+		// it is remembered as well: when its scan errors next, a dependency
+		// chain must not apply around it. A skip behind a crash loop, a
+		// hold-only peer or a failure this cycle is not (those hold live or
+		// through the failure memory), and is not cleared either.
 		remembered := make(map[string]bool, len(holds))
 		for _, h := range holds {
 			remembered[h.ContainerName] = true
 		}
+		for name := range memHeld {
+			remembered[name] = true
+		}
 		for _, c := range candidates {
-			oc, ok := out[c.r.Container.Name]
-			if !ok || oc.Success || remembered[c.r.Container.Name] {
-				continue
-			}
-			switch {
-			case oc.Blocked:
+			if oc, ok := out[c.r.Container.Name]; ok && oc.Blocked && !oc.Success && !remembered[c.r.Container.Name] {
 				remember(c.r, c.project, "apply-refused", oc.HoldReason)
-			case oc.StackSkipped:
-				remember(c.r, c.project, "stack-skipped", fmt.Sprintf("stack-skipped behind %q", oc.StackPeer))
+				remembered[c.r.Container.Name] = true
 			}
 		}
-		rememberHolds(rec.st, ordered, holds, evalStart, logger)
+		for changed := true; changed; {
+			changed = false
+			for _, c := range candidates {
+				oc, ok := out[c.r.Container.Name]
+				if !ok || !oc.StackSkipped || remembered[c.r.Container.Name] || !remembered[oc.StackPeer] {
+					continue
+				}
+				remember(c.r, c.project, "stack-skipped", fmt.Sprintf("stack-skipped behind %q", oc.StackPeer))
+				remembered[c.r.Container.Name] = true
+				changed = true
+			}
+		}
+		for _, c := range candidates {
+			if oc, ok := out[c.r.Container.Name]; ok && oc.Success {
+				judged[c.r.Container.Name] = c.r
+			}
+		}
+		var cleared []store.StackHoldRef
+		for name, r := range judged {
+			if remembered[name] {
+				continue
+			}
+			cleared = append(cleared, store.StackHoldRef{ContainerID: r.Container.ID, ContainerName: name, ComposeProject: r.Container.ComposeProject()})
+		}
+		rememberHolds(rec.st, holds, cleared, evalStart, logger)
 	}
 	return out
 }
@@ -692,17 +742,17 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 		return tierHold, "" // BREAKING (and anything unknown) never auto-applies
 	}
 	if r.RegistryDigest == "" {
-		return tierHold, "no registry digest: the update cannot be pinned or verified"
+		return tierHold, whyNoDigest
 	}
 	if st == nil {
-		return tierHold, "no data store: approvals (pins) and failed updates cannot be recorded"
+		return tierHold, whyNoStore
 	}
 	// The failure memory is keyed by digest: a digest that failed on any
 	// container is held for this one too, and renaming or recreating the
 	// container does not shed the hold.
 	failed, err := st.LookupFailedDigest(r.RegistryDigest)
 	if err != nil {
-		return tierHold, "failed-update memory unreadable: " + err.Error()
+		return tierHold, whyFailedUnreadable + err.Error()
 	}
 	// The in-memory backstop holds failures that could not be written; the
 	// newer of the two wins, so an older stored failure plus a re-approval
@@ -712,7 +762,7 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 	}
 	dec, err := latestDecision(r, st)
 	if err != nil {
-		return tierHold, "approval state unreadable: " + err.Error()
+		return tierHold, whyApprovalUnreadable + err.Error()
 	}
 	if dec != nil && dec.Decision == store.DecisionRejected {
 		if failed != nil {
@@ -725,7 +775,7 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 	if (approved || level == types.RiskSafe) && !vulnScanActive(gate) {
 		// "Scan every update": nothing auto-applies unless a blocking
 		// vulnerability scan runs on it. Without one, --apply only notifies.
-		return tierHold, "no blocking vulnerability scan configured (verify.vuln.block_threshold + security.cve_source); --apply only notifies"
+		return tierHold, whyNoVulnScan
 	}
 	if failed != nil {
 		if approved && dec.DecidedAt.After(failed.FailedAt) {
@@ -751,6 +801,29 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 		return tierHold, "SAFE but not pinned, and no trusted signature can be verified (verify off, or no signature identity or key in block mode); approve it to apply"
 	}
 	return tierHold, "" // REVIEW awaiting approval: the ordinary queue
+}
+
+// Hold reasons from applyEligibility that mean its state could not be
+// judged (unknownEligibility): such a hold must not clear a stack-hold
+// record.
+const (
+	whyNoDigest           = "no registry digest: the update cannot be pinned or verified"
+	whyNoStore            = "no data store: approvals (pins) and failed updates cannot be recorded"
+	whyFailedUnreadable   = "failed-update memory unreadable: "
+	whyApprovalUnreadable = "approval state unreadable: "
+	whyNoVulnScan         = "no blocking vulnerability scan configured (verify.vuln.block_threshold + security.cve_source); --apply only notifies"
+)
+
+// unknownEligibility reports whether a tierHold reason means a check could
+// not run rather than a definite verdict (BREAKING, REVIEW awaiting
+// approval, rejected, unsigned SAFE).
+func unknownEligibility(why string) bool {
+	for _, p := range []string{whyNoDigest, whyNoStore, whyFailedUnreadable, whyApprovalUnreadable, whyNoVulnScan} {
+		if strings.HasPrefix(why, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // unrecordedFailures backstops the failed-apply memory for the life of the
@@ -845,7 +918,7 @@ func carryPeers(subset, all []scanner.Result, st *store.Store, gate *verify.Gate
 		if r.Skipped {
 			continue
 		}
-		if r.Err != nil {
+		if incompleteScan(r) {
 			if !r.MonitorOnly && erroredScanHold(r, st, gate, hist) != "" {
 				out = append(out, r)
 			}
@@ -907,6 +980,9 @@ func erroredScanHold(r scanner.Result, st *store.Store, gate *verify.Gate, hist 
 		return ""
 	}
 	cause := notifier.FailureReason(r.Err)
+	if r.Err == nil {
+		cause = "running or registry digest unknown"
+	}
 	last, err := hist.lastGood(r.Container.ID, r.Container.Name)
 	if err != nil {
 		return fmt.Sprintf("scan failed (%s) and scan history is unreadable: %v", cause, err)
@@ -974,31 +1050,16 @@ func erroredScanHold(r scanner.Result, st *store.Store, gate *verify.Gate, hist 
 }
 
 // rememberHolds records an apply phase's holds in the stack-hold memory (not
-// in dry-run). With clearBefore set, every container in results that the
-// phase fully evaluated and did not hold is cleared, unless its record is
-// newer than clearBefore (another process held it meanwhile). Fully
-// evaluated means its scan succeeded, it was not skipped and both its running
-// and its registry digest are known; a monitor-only container, which never
-// holds anything, is cleared too. Anything else keeps what it had: an errored
-// scan, an unknown local digest, a skip (crash loop, exclusion, opt-out), a
-// hold-only peer, a container outside this cycle's subset. A crash loop is
-// held live every cycle it lasts, so it needs no record, and one crash loop
-// does not freeze a container whose registry lookup always fails.
+// in dry-run) and clears the containers in cleared whose record is older than
+// clearBefore (a hold another process recorded meanwhile survives). The
+// caller clears only containers it reached a definite, non-hold verdict on;
+// anything whose checks could not run keeps what it had. A crash loop is held
+// live every cycle it lasts, so it needs no record, and one crash loop does
+// not freeze a container whose registry lookup always fails.
 //
 // A write that fails is kept in the in-process backstop (unrecordedHolds)
 // until a later write for those containers succeeds.
-func rememberHolds(st *store.Store, results []scanner.Result, holds []store.StackHoldRecord, clearBefore time.Time, logger *slog.Logger) {
-	held := make(map[string]bool, len(holds))
-	for _, h := range holds {
-		held[h.ContainerName] = true
-	}
-	var cleared []store.StackHoldRef
-	for _, r := range results {
-		if held[r.Container.Name] || !fullyEvaluated(r) {
-			continue
-		}
-		cleared = append(cleared, store.StackHoldRef{ContainerID: r.Container.ID, ContainerName: r.Container.Name, ComposeProject: r.Container.ComposeProject()})
-	}
+func rememberHolds(st *store.Store, holds []store.StackHoldRecord, cleared []store.StackHoldRef, clearBefore time.Time, logger *slog.Logger) {
 	now := time.Now().UTC()
 	for i := range holds {
 		holds[i].HeldAt = now
@@ -1017,16 +1078,15 @@ func rememberHolds(st *store.Store, results []scanner.Result, holds []store.Stac
 	unrecordedHolds.update(st, nil, cleared, clearBefore)
 }
 
-// fullyEvaluated reports whether this cycle judged r's update completely,
-// so that not holding it may clear its stack-hold record.
-func fullyEvaluated(r scanner.Result) bool {
-	if r.HoldOnly || r.Err != nil {
+// incompleteScan reports whether r's scan ran but learned too little to
+// judge its update: it errored, or (not skipped) its running or registry
+// digest is unknown. Such a container is judged from memory
+// (erroredScanHold), never as "no update".
+func incompleteScan(r scanner.Result) bool {
+	if r.Skipped {
 		return false
 	}
-	if r.MonitorOnly {
-		return true // never a hold, whatever its scan says
-	}
-	return !r.Skipped && r.LocalDigest != "" && r.RegistryDigest != ""
+	return r.Err != nil || r.LocalDigest == "" || r.RegistryDigest == ""
 }
 
 // unrecordedHolds keeps, per data dir, the holds whose record could not be

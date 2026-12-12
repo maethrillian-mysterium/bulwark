@@ -134,28 +134,34 @@ dry-run) records in `<data-dir>/stack-holds.json` which containers it held
 and why: a trust-gate block, a snapshot hold, unusable labels, a failed
 update, an update the updater refused without touching anything
 (verify-before-pull, shared-network dependents), or an update stack-skipped
-behind one of those. In a later cycle where such a container's own scan
-errors, it keeps holding its compose project and its `bulwark.depends-on`
-dependents, whatever changed since (a new approval, a fixed label).
+behind one of those (or behind a container held this way). In a later cycle
+where such a container's scan errors, or succeeds without learning both its
+running and its registry digest, it keeps holding its compose project and its
+`bulwark.depends-on` dependents, whatever changed since (a new approval, a
+fixed label).
 
-A record is cleared only by a cycle that fully evaluates the container (its
-scan succeeded, it was not skipped, and both its running and its registry
-digest are known) and does not hold it, or when it is marked
-`bulwark.monitor-only`, which never holds anything. A skipped container
-(excluded, opted out, crash-looping) keeps its record as it is. A
-crash-looping container holds its stack live for as long as it crash-loops
-and is never recorded. A record matches the container's ID, or its name in
-the same compose project, so recreating it releases nothing. Writers in
-different processes serialise on `stack-holds.lock`, and a clear never drops a
-hold recorded after its own evaluation started. An unreadable or damaged file
-holds every container whose scan errors and is never overwritten; restore or
-delete it after review (deleting it releases every remembered hold). A record
-that cannot be written is held in memory until a later write succeeds or the
-process exits, which for a one-shot `scan --apply` is the end of that run. A
-container that was held and whose registry lookup now always fails (a locally
-built image) therefore keeps its stack and its dependents held until the
-lookup works again, until it is recreated in another compose project, or until
-the file is cleared.
+A record is cleared only by a cycle that reaches a definite verdict on the
+container that is not a hold: no update (both digests known), BREAKING,
+REVIEW awaiting approval, rejected, deferred by cooldown, SAFE without a
+verified signature, applied, or marked `bulwark.monitor-only` (which never
+holds anything) with a scan that succeeded. A cycle whose checks could not
+run (unreadable failure or approval state, no blocking vulnerability scan, a
+signature check that errored, an apply cancelled before it ran) and a skipped
+container (excluded, opted out, crash-looping) keep the record as it is. A
+crash-looping container holds its stack live for as long as it crash-loops,
+and neither it nor a skip behind it is recorded. A record matches the
+container's ID, or its name in the same compose project, so recreating it
+releases nothing. Writers in different processes serialise on
+`stack-holds.lock`, and a clear never drops a hold recorded after its own
+evaluation started. An unreadable or damaged file holds every container whose
+scan errors and is never overwritten; restore or delete it after review
+(deleting it releases every remembered hold). A record that cannot be written
+is held in memory until a later write succeeds or the process exits, which
+for a one-shot `scan --apply` is the end of that run. A container that was
+held and whose registry lookup now always fails (a locally built image)
+therefore keeps its stack and its dependents held until the lookup works
+again, until it is recreated in another compose project, or until the file is
+cleared.
 
 ## 4. Configuration reference
 
