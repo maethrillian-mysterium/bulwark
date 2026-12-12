@@ -602,10 +602,17 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		return res
 	}
 
-	// Best effort. If this write fails, the entry says "started": recovery
-	// then rolls back only when a snapshot can restore the data, and leaves
-	// a running new container to a human otherwise.
-	_ = advance(PhaseHealthy)
+	// The update passed health. A "started" entry left on disk would make
+	// recovery undo it, so the healthy phase must be on record, or the
+	// entry gone, before the snapshot that a rollback needs is destroyed.
+	// With no entry at all, a leftover old container is never started.
+	recorded := u.Journal == nil || advance(PhaseHealthy) == nil
+	cleared := false
+	if !recorded {
+		if err := u.Journal.Delete(insp.ID); err == nil {
+			recorded, cleared = true, true
+		}
+	}
 
 	// --- 8. Cleanup: remove the preserved old container + snapshot --------
 	if err := u.Docker.RemoveContainer(ctx, insp.ID, true); err != nil {
@@ -616,10 +623,14 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		// Keep it on record as a finished update: without the entry,
 		// startup recovery would see an unexplained leftover and could
 		// start the old image on data the new one has written.
-		keepJournal = u.Journal != nil
+		keepJournal = u.Journal != nil && !cleared
 	}
-	u.tryDestroySnapshot(ctx, &res, logger)
-	if keepJournal {
+	if recorded {
+		u.tryDestroySnapshot(ctx, &res, logger)
+	} else if res.SnapshotID != "" {
+		logger.Warn("updater: journal still says the update is unfinished; keeping the snapshot a recovery would restore", "container", originalName, "snapshot", res.SnapshotID)
+	}
+	if keepJournal && recorded {
 		entry.SnapshotID = "" // destroyed (or reported) above
 		if err := advance(PhaseHealthy); err != nil {
 			keepJournal = false

@@ -585,3 +585,50 @@ func TestRecover_DeleteFailure_KeepsAction(t *testing.T) {
 		t.Fatalf("action %s err %v note %q", r.Action, r.Err, r.Note)
 	}
 }
+
+// Review round 6 (M1): when the "healthy" write and the journal delete both
+// fail, the snapshot a stale "started" entry names is kept, so recovery
+// restores real data instead of removing the new container and failing on
+// a destroyed snapshot.
+func TestApply_HealthyWriteAndDeleteFail_SnapshotKeptForRecovery(t *testing.T) {
+	d := newPolicyDocker("always")
+	d.healthTimeline = healthyTimeline
+	d.failNth["remove"] = 1
+	j := &failOnPhase{recordingJournal: newRecordingJournal(), phase: PhaseHealthy}
+	j.failDel = true
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Journal = j
+	u.Snapshots = snap
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{SnapshotTarget: "tank/app"})
+	assertOutcome(t, res, OutcomeApplied)
+	if len(snap.destroyed) != 0 {
+		t.Fatalf("snapshot destroyed while the journal still says started: %v", snap.destroyed)
+	}
+	if e := j.entries["old-id"]; e.Phase != PhaseStarted || e.SnapshotID == "" {
+		t.Fatalf("entry = %+v", e)
+	}
+}
+
+// When only the "healthy" write fails, the entry is deleted at once: an
+// unrecorded leftover is never started, so the snapshot can go.
+func TestApply_HealthyWriteFails_EntryClearedSnapshotDestroyed(t *testing.T) {
+	d := newPolicyDocker("always")
+	d.healthTimeline = healthyTimeline
+	d.failNth["remove"] = 1
+	j := &failOnPhase{recordingJournal: newRecordingJournal(), phase: PhaseHealthy}
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Journal = j
+	u.Snapshots = snap
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{SnapshotTarget: "tank/app"})
+	assertOutcome(t, res, OutcomeApplied)
+	if len(j.entries) != 0 || len(snap.destroyed) != 1 {
+		t.Fatalf("entries %+v destroyed %v", j.entries, snap.destroyed)
+	}
+	d.containers[res.NewContainerID].Running = true
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryNeedsHuman || r.Journaled || d.old().Running {
+		t.Fatalf("leftover: action %s journaled %v ops %v", r.Action, r.Journaled, d.ops)
+	}
+}

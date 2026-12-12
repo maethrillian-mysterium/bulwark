@@ -304,7 +304,7 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 			// (a failed "healthy" write leaves "started" behind); starting
 			// the old image on data the new one may have migrated is not
 			// safe, and the service is not down, so a human decides.
-			return needsHuman("bulwark stopped mid-update after starting the new %s, which is running; with no snapshot to restore, the old container %s was kept stopped rather than started on data the new image may have changed", e.Container, preserved)
+			return needsHuman("bulwark stopped mid-update after starting the new %s, which is running but whose health check was not confirmed; with no snapshot to restore, the old container %s was kept stopped rather than started on data the new image may have changed. If the new version works, remove %s; this is reported on every start until then", e.Container, preserved, preserved)
 		}
 		newID := e.NewID
 		if !newExists {
