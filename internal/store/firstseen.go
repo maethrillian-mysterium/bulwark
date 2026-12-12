@@ -82,19 +82,33 @@ func (s *Store) FirstSeen(repository, digest string, now time.Time) (time.Time, 
 	if err != nil {
 		return time.Time{}, err
 	}
-	for _, e := range entries {
-		if e.Repository == repository && e.Digest == digest {
-			return e.FirstSeen, nil
-		}
-	}
 	now = now.UTC()
 	kept := entries[:0:0]
+	found := false
 	for _, e := range entries {
+		if e.Repository == repository && e.Digest == digest {
+			if !e.FirstSeen.After(now) {
+				return e.FirstSeen, nil
+			}
+			// Recorded in the future (the clock moved back): rewrite to now
+			// so the entry cannot hold the digest back forever.
+			found = true
+			e.FirstSeen = now
+			kept = append(kept, e)
+			continue
+		}
+		if e.FirstSeen.After(now) {
+			// Future entry for another digest: same treatment, never kept
+			// forever by the retention check below.
+			e.FirstSeen = now
+		}
 		if now.Sub(e.FirstSeen) <= firstSeenRetention {
 			kept = append(kept, e)
 		}
 	}
-	kept = append(kept, FirstSeenRecord{Repository: repository, Digest: digest, FirstSeen: now})
+	if !found {
+		kept = append(kept, FirstSeenRecord{Repository: repository, Digest: digest, FirstSeen: now})
+	}
 	sort.SliceStable(kept, func(i, j int) bool { return kept[i].FirstSeen.After(kept[j].FirstSeen) })
 	data, err := json.MarshalIndent(firstSeenFile{Version: firstSeenSchemaVersion, Entries: kept}, "", "  ")
 	if err != nil {

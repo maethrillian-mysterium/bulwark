@@ -319,7 +319,9 @@ overrides:
 # has known its image digest for at least min_age (Go duration or whole days,
 # max 90d; "0" or empty = off). Measured from when bulwark first saw the
 # digest, not the image's own timestamp; a fresh data dir waits one full
-# cooldown. Approving an update bypasses it. Docs: docs/cooldown.md
+# cooldown. Approving an update bypasses it. A tag republished more often than
+# min_age (nightly/latest) never becomes eligible: use a shorter per-container
+# cooldown, "0", or approve manually. Docs: docs/cooldown.md
 # cooldown:
 #   min_age: 7d
 

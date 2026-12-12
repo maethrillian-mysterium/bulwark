@@ -52,9 +52,13 @@ func scanOneResult(t *testing.T, s *Scanner) Result {
 	return res[0]
 }
 
+// lastNow records the now argument of the most recent fake FirstSeen call.
+var lastNow time.Time
+
 func firstSeenAt(calls *int, at time.Time) func(string, string, time.Time) (time.Time, error) {
-	return func(repo, digest string, _ time.Time) (time.Time, error) {
+	return func(repo, digest string, now time.Time) (time.Time, error) {
 		*calls++
+		lastNow = now
 		if repo != "example.com/org/app" || digest != "sha256:new" {
 			return time.Time{}, errors.New("unexpected key " + repo + " " + digest)
 		}
@@ -70,6 +74,9 @@ func TestCooldown_YoungerIsDeferredWithReason(t *testing.T) {
 	r := scanOneResult(t, s)
 	if !r.Deferred() {
 		t.Fatal("expected deferred")
+	}
+	if !lastNow.Equal(cdNow) {
+		t.Fatalf("FirstSeen got now=%v, want the scanner clock %v", lastNow, cdNow)
 	}
 	until := first.Add(72 * time.Hour)
 	if !r.CooldownUntil.Equal(until) {
@@ -115,7 +122,7 @@ func TestCooldown_FailsClosed(t *testing.T) {
 		s, _ := cdFixture(t, cdCfg("1h"), true)
 		s.FirstSeen = func(string, string, time.Time) (time.Time, error) { return time.Time{}, errors.New("disk on fire") }
 		r := scanOneResult(t, s)
-		if !r.Deferred() || !strings.Contains(r.CooldownReason, "first-seen memory unreadable: disk on fire") {
+		if !r.Deferred() || !strings.Contains(r.CooldownReason, "first-seen memory unreadable or unwritable: disk on fire") {
 			t.Fatalf("got %q", r.CooldownReason)
 		}
 	})
@@ -125,6 +132,9 @@ func TestCooldown_FailsClosed(t *testing.T) {
 		r := scanOneResult(t, s)
 		if !r.Deferred() || !r.CooldownUntil.Equal(cdNow.Add(time.Hour)) {
 			t.Fatalf("got %+v", r)
+		}
+		if !strings.Contains(r.CooldownReason, "clock moved back") {
+			t.Fatalf("reason = %q", r.CooldownReason)
 		}
 	})
 	t.Run("unparseable setting defers", func(t *testing.T) {

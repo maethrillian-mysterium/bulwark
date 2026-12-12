@@ -21,7 +21,8 @@ type CooldownConfig struct {
 
 // ParseCooldown parses a cooldown value: a Go duration ("72h", "90m") or a
 // whole number of days with a "d" suffix ("7d"). "" and "0" mean no cooldown.
-// Negative values and values above MaxCooldown are errors.
+// Negative values, values above MaxCooldown and non-zero values under 1m
+// are errors.
 func ParseCooldown(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -49,6 +50,9 @@ func ParseCooldown(s string) (time.Duration, error) {
 	}
 	if d > MaxCooldown {
 		return 0, fmt.Errorf("cooldown %q exceeds the 90 day maximum", s)
+	}
+	if d > 0 && d < time.Minute {
+		return 0, fmt.Errorf("cooldown %q must be 0 or at least 1m", s)
 	}
 	return d, nil
 }

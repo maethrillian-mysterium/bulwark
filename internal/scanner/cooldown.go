@@ -61,16 +61,20 @@ func (s *Scanner) cooldownReason(r *Result, minAge time.Duration, perr error) st
 	t := now()
 	first, err := s.FirstSeen(r.Reference.FullName(), r.RegistryDigest, t)
 	if err != nil {
-		return "first-seen memory unreadable: " + err.Error()
+		s.logger().Warn("cooldown: first-seen memory unreadable or unwritable; deferring update",
+			"container", r.Container.Name, "err", err)
+		return "first-seen memory unreadable or unwritable: " + err.Error()
 	}
+	note := ""
 	if first.After(t) {
-		first = t // clock moved back: treat as brand new
+		first = t // clock moved back: treat as brand new (defence; the store rewrites it)
+		note = " (clock moved back)"
 	}
 	until := first.Add(minAge)
 	if t.Before(until) {
 		r.CooldownUntil = until
-		return fmt.Sprintf("image first seen %s, younger than the %s cooldown; eligible after %s",
-			first.UTC().Format(time.RFC3339), minAge, until.UTC().Format(time.RFC3339))
+		return fmt.Sprintf("image first seen %s%s, younger than the %s cooldown; eligible after %s",
+			first.UTC().Format(time.RFC3339), note, minAge, until.UTC().Format(time.RFC3339))
 	}
 	return ""
 }

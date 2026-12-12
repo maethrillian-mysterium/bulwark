@@ -262,9 +262,15 @@ func (o Overrides) ForContainer(name string) ContainerOverride {
 			out.Risk = lvl
 			out.RiskPattern = pattern
 		}
-		if ov.Cooldown != "" {
-			// A value that fails to parse was rejected at load; skip it here.
-			if d, err := ParseCooldown(ov.Cooldown); err == nil && (!out.CooldownSet || d > out.Cooldown) {
+		if cd := strings.TrimSpace(ov.Cooldown); cd != "" {
+			d, err := ParseCooldown(cd)
+			switch {
+			case err != nil:
+				// Load rejects these, but a UI/configstore override may not
+				// have been validated. Never fall back to the global value.
+				out.Problems = append(out.Problems, fmt.Sprintf(
+					"overrides.containers %q: %v", pattern, err))
+			case !out.CooldownSet || d > out.Cooldown:
 				out.Cooldown, out.CooldownSet, out.CooldownPattern = d, true, pattern
 			}
 		}

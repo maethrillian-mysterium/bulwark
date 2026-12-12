@@ -16,6 +16,8 @@ func TestParseCooldown(t *testing.T) {
 		"7d":   7 * 24 * time.Hour,
 		"90d":  90 * 24 * time.Hour,
 		"90m":  90 * time.Minute,
+		"1m":   time.Minute,
+		"0s":   0,
 		" 1d ": 24 * time.Hour,
 	}
 	for in, want := range ok {
@@ -24,7 +26,7 @@ func TestParseCooldown(t *testing.T) {
 			t.Errorf("ParseCooldown(%q) = %v, %v; want %v", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"-1h", "abc", "91d", "2161h", "-3d", "1.5d", "d", "7days"} {
+	for _, in := range []string{"-1h", "abc", "91d", "2161h", "-3d", "1.5d", "d", "7days", "1ns", "30s", "59s"} {
 		if _, err := ParseCooldown(in); err == nil {
 			t.Errorf("ParseCooldown(%q) must fail", in)
 		}
@@ -86,5 +88,27 @@ func TestForContainer_CooldownLongestWins(t *testing.T) {
 	}
 	if ov := (Overrides{Containers: map[string]Override{"a": {}}}).ForContainer("a"); ov.CooldownSet {
 		t.Fatal("no cooldown key must leave CooldownSet false")
+	}
+}
+
+func TestParseCooldown_SubMinuteMessage(t *testing.T) {
+	_, err := ParseCooldown("30s")
+	if err == nil || !strings.Contains(err.Error(), "must be 0 or at least 1m") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestForContainer_CooldownWhitespaceAndUnparseable(t *testing.T) {
+	ov := Overrides{Containers: map[string]Override{"web": {Cooldown: "  "}}}.ForContainer("web")
+	if ov.CooldownSet || len(ov.Problems) != 0 {
+		t.Fatalf("whitespace-only must be unset: %+v", ov)
+	}
+	ov = Overrides{Containers: map[string]Override{"web": {Cooldown: " 7d "}}}.ForContainer("web")
+	if !ov.CooldownSet || ov.Cooldown != 7*24*time.Hour {
+		t.Fatalf("padded value must parse: %+v", ov)
+	}
+	ov = Overrides{Containers: map[string]Override{"web": {Cooldown: "bogus"}}}.ForContainer("web")
+	if ov.CooldownSet || len(ov.Problems) != 1 || !strings.Contains(ov.Problems[0], "web") {
+		t.Fatalf("unparseable must be a problem naming the container pattern: %+v", ov)
 	}
 }

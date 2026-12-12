@@ -84,3 +84,28 @@ func TestFirstSeen_NilAndEmptyAreErrors(t *testing.T) {
 		t.Fatal("empty repository must error")
 	}
 }
+
+func TestFirstSeen_FutureEntryRewrittenToNow(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	t0 := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
+	future := t0.Add(1000 * time.Hour)
+	if _, err := s.FirstSeen("example.com/app", "sha256:aaa", future); err != nil {
+		t.Fatal(err)
+	}
+	// Another digest recorded in the future must not be kept forever either.
+	if _, err := s.FirstSeen("example.com/app", "sha256:bbb", future.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.FirstSeen("example.com/app", "sha256:aaa", t0)
+	if err != nil || !got.Equal(t0) {
+		t.Fatalf("future entry must be rewritten to now, got %v, %v", got, err)
+	}
+	s2, _ := Open(dir)
+	if got, _ := s2.FirstSeen("example.com/app", "sha256:aaa", t0.Add(time.Hour)); !got.Equal(t0) {
+		t.Fatalf("rewrite not persisted: %v", got)
+	}
+	if got, _ := s2.FirstSeen("example.com/app", "sha256:bbb", t0.Add(2*time.Hour)); !got.Equal(t0) {
+		t.Fatalf("other future entry must be clamped to now, got %v", got)
+	}
+}

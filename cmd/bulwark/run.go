@@ -405,6 +405,7 @@ Flags:`)
 			CVE:           cveSource,
 			CVEThreshold:  cveThreshold,
 			TrustedLabels: trusted,
+			Now:           deps.Now,
 		}
 		if st != nil {
 			scn.FirstSeen = st.FirstSeen
