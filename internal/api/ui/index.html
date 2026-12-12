@@ -332,11 +332,11 @@
                 <td>${pill(r.level)}</td>
                 <td class="mono">${escapeHTML(r.from || "?")} → ${escapeHTML(r.to || "?")}</td>
                 <td>${pill(r.decision)}${r.decided_by ? ` <span class="text-dim">by ${escapeHTML(r.decided_by)}</span>` : ""}</td>
-                <td class="mono text-dim">${escapeHTML(r.image || "")}</td>
+                <td class="mono text-dim">${escapeHTML(r.image || "")}${r.registry_digest ? `<br><span title="${escapeHTML(r.registry_digest)}">${escapeHTML(r.registry_digest.slice(0, 19))}…</span>` : ""}</td>
                 <td>${
                   r.decision === "pending"
-                    ? `<button class="primary" data-action="approve" data-container="${escapeHTML(r.container)}">Approve</button>` +
-                      `<button class="danger" data-action="reject" data-container="${escapeHTML(r.container)}">Reject</button>`
+                    ? `<button class="primary" data-action="approve" data-container="${escapeHTML(r.container)}" data-digest="${escapeHTML(r.registry_digest || "")}">Approve</button>` +
+                      `<button class="danger" data-action="reject" data-container="${escapeHTML(r.container)}" data-digest="${escapeHTML(r.registry_digest || "")}">Reject</button>`
                     : `<button data-action="forget" data-container="${escapeHTML(r.container)}">Forget</button>`
                 }</td>
               </tr>`).join("")}
@@ -344,7 +344,7 @@
         </table>`;
       body.querySelectorAll("button[data-action]").forEach(btn => {
         btn.addEventListener("click", (e) => onQueueAction(
-          e.target.dataset.action, e.target.dataset.container,
+          e.target.dataset.action, e.target.dataset.container, e.target.dataset.digest,
         ));
       });
     } catch (err) {
@@ -352,11 +352,14 @@
     }
   }
 
-  async function onQueueAction(action, container) {
+  async function onQueueAction(action, container, digest) {
     try {
       if (action === "approve" || action === "reject") {
+        // The digest shown in this row: the server binds the decision to it
+        // and refuses if the pending update has moved on since.
         await api("POST", "/api/v1/queue", {
           container,
+          registry_digest: digest || "",
           decision: action === "approve" ? "approved" : "rejected",
           decided_by: "ui",
         });

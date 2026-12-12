@@ -40,7 +40,7 @@ export default function Queue() {
     setError(null);
     setPendingRow(row.container);
     try {
-      await decide({ container: row.container, decision });
+      await decide({ container: row.container, decision, registryDigest: row.registry_digest });
       await queue.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -102,6 +102,15 @@ export default function Queue() {
                         <code className="rounded bg-muted px-1.5 py-0.5 text-xs">
                           {row.image ?? "—"}
                         </code>
+                        {row.registry_digest ? (
+                          // The approval binds to exactly this digest.
+                          <div
+                            className="mt-1 font-mono text-[11px] text-muted-foreground"
+                            title={row.registry_digest}
+                          >
+                            {row.registry_digest.slice(0, 19)}…
+                          </div>
+                        ) : null}
                       </TD>
                       <TD>
                         <Badge tone={riskTone(row.level)}>{riskLabel(row.level)}</Badge>

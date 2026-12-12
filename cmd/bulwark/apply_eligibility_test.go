@@ -132,7 +132,7 @@ func TestU10e_RolledBackDigestHeldUntilReapproved(t *testing.T) {
 	if got := atomic.LoadInt32(&stub.pulls); got != 1 {
 		t.Fatalf("cycle 1 pulls = %d, want 1", got)
 	}
-	rec, err := st.LookupFailedApply(store.FailedApplyKey{ContainerName: "sonarr", RegistryDigest: u10eDigest})
+	rec, err := st.LookupFailedDigest(u10eDigest)
 	if err != nil || rec == nil || !rec.RolledBack {
 		t.Fatalf("rollback must be remembered, got %+v %v", rec, err)
 	}
@@ -333,7 +333,7 @@ func TestU10e_UnrecordedFailureBackstop(t *testing.T) {
 	r := u10eResult(types.RiskSafe)
 	r.Container.Name, r.RegistryDigest = "lidarr", digest
 	t.Cleanup(unrecordedFailures.reset)
-	unrecordedFailures.add(store.FailedApplyKey{ContainerName: "lidarr", RegistryDigest: digest}, time.Now().UTC(), true)
+	unrecordedFailures.add(store.FailedApplyRecord{ContainerName: "lidarr", RegistryDigest: digest, FailedAt: time.Now().UTC(), RolledBack: true})
 	if tier, why := applyEligibility(r, st, scanGate()); tier != tierFailedHold || !strings.Contains(why, "rolled back") {
 		t.Fatalf("an unrecorded failure must still hold in this process, got %v %q", tier, why)
 	}
@@ -347,7 +347,7 @@ func TestU10e_UnrecordedFailureBackstop(t *testing.T) {
 func TestU10e_HeldAfterFailureKeepsNotifying(t *testing.T) {
 	st, _ := store.Open(t.TempDir())
 	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC().Add(-time.Hour))
-	if err := st.RecordFailedApply(store.FailedApplyRecord{FailedApplyKey: store.FailedApplyKey{ContainerName: "sonarr", RegistryDigest: u10eDigest}}); err != nil {
+	if err := st.RecordFailedApply(store.FailedApplyRecord{ContainerName: "sonarr", RegistryDigest: u10eDigest}); err != nil {
 		t.Fatal(err)
 	}
 	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionNeedsReview}}
@@ -380,16 +380,15 @@ func TestU10e_NoScannerHoldsEvenPinned(t *testing.T) {
 func TestU10e_NewerBackstopFailureWins(t *testing.T) {
 	t.Cleanup(unrecordedFailures.reset)
 	st, _ := store.Open(t.TempDir())
-	key := store.FailedApplyKey{ContainerName: "sonarr", RegistryDigest: u10eDigest}
 	t1 := time.Now().UTC().Add(-time.Hour)
-	if err := st.RecordFailedApply(store.FailedApplyRecord{FailedApplyKey: key, FailedAt: t1}); err != nil {
+	if err := st.RecordFailedApply(store.FailedApplyRecord{ContainerName: "sonarr", RegistryDigest: u10eDigest, FailedAt: t1}); err != nil {
 		t.Fatal(err)
 	}
 	approveAt(t, st, "sonarr", u10eDigest, t1.Add(time.Minute))
 	if tier, _ := applyEligibility(u10eResult(types.RiskSafe), st, scanGate()); tier != tierPinned {
 		t.Fatal("re-approval after the stored failure releases it")
 	}
-	unrecordedFailures.add(key, t1.Add(2*time.Minute), true)
+	unrecordedFailures.add(store.FailedApplyRecord{ContainerName: "sonarr", RegistryDigest: u10eDigest, FailedAt: t1.Add(2 * time.Minute), RolledBack: true})
 	if tier, _ := applyEligibility(u10eResult(types.RiskSafe), st, scanGate()); tier != tierFailedHold {
 		t.Fatal("a newer unrecorded failure must hold despite the older stored one")
 	}
@@ -433,7 +432,9 @@ func TestU10e_BreakGlassDoesNotCoverUnscanned(t *testing.T) {
 			gate := signingGate(true)
 			gate.Vulns = cve.TrivyDirSource{Dir: t.TempDir()} // nothing scanned
 			r := u10eResult(types.RiskSafe)
-			r.Container.Labels = map[string]string{"bulwark.verify.break-glass": "old incident", "bulwark.verify.break-glass-expires": "2099-01-01T00:00:00Z"}
+			// A VALID break-glass (within the 30-day cap): a far-future expiry
+			// would be refused on its own and prove nothing here.
+			r.Container.Labels = breakGlassLabels()
 			stub := u10eStub(docker.HealthHealthy)
 			out := applyEligibleUpdates(context.Background(), []scanner.Result{r}, u10eUpdater(stub), st, nil, quietLogger(), gate, api.NewMetrics(), nil)
 			if oc := out["sonarr"]; !oc.Blocked || stub.pulls != 0 {
@@ -510,7 +511,7 @@ func TestU10e_UrgentSubsetKeepsFailedDependencyStackSkip(t *testing.T) {
 	db := mk("db", "", "sha256:"+strings.Repeat("1", 64))
 	web := mk("web", "db:service_started:true", "sha256:"+strings.Repeat("2", 64))
 	pinResults(t, st, []scanner.Result{db, web})
-	if err := st.RecordFailedApply(store.FailedApplyRecord{FailedApplyKey: store.FailedApplyKey{ContainerName: "db", RegistryDigest: db.RegistryDigest}, RolledBack: true}); err != nil {
+	if err := st.RecordFailedApply(store.FailedApplyRecord{ContainerName: "db", RegistryDigest: db.RegistryDigest, RolledBack: true}); err != nil {
 		t.Fatal(err)
 	}
 	subset := withFailedHolds([]scanner.Result{web}, []scanner.Result{db, web}, st, scanGate())
@@ -532,7 +533,7 @@ func TestU10e_UrgentSubsetKeepsFailedDependencyStackSkip(t *testing.T) {
 func TestU10e_RejectedFailedDependencyKeepsStackSkipped(t *testing.T) {
 	st, _ := store.Open(t.TempDir())
 	r := u10eResult(types.RiskSafe)
-	if err := st.RecordFailedApply(store.FailedApplyRecord{FailedApplyKey: store.FailedApplyKey{ContainerName: "sonarr", RegistryDigest: u10eDigest}, RolledBack: true}); err != nil {
+	if err := st.RecordFailedApply(store.FailedApplyRecord{ContainerName: "sonarr", RegistryDigest: u10eDigest, RolledBack: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.RecordDecision(store.ApprovalRecord{ApprovalKey: store.ApprovalKey{ContainerID: "sonarr", RegistryDigest: u10eDigest}, Decision: store.DecisionRejected}); err != nil {
@@ -561,7 +562,27 @@ func TestU10e_VerifyBeforePullRefusalIsAHold(t *testing.T) {
 	if events[0].IsFailure() && events[0].Action != types.ActionBlocked {
 		t.Fatalf("must not be labelled a failure, got %v", events[0].Action)
 	}
-	if rec, _ := st.LookupFailedApply(store.FailedApplyKey{ContainerName: "sonarr", RegistryDigest: u10eDigest}); rec != nil {
+	if rec, _ := st.LookupFailedDigest(u10eDigest); rec != nil {
 		t.Fatal("a refusal before the pull is not a failure of the update")
+	}
+}
+
+// A per-image trigger carries an unselected peer as a hold only when a full
+// cycle might apply it. A cooldown-deferred (unpinned) peer waits in a full
+// cycle and holds nothing, so it is not carried; an eligible one is.
+func TestWithPeerHolds_SkipsCooldownDeferredPeer(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := u10eResult(types.RiskSafe)
+	sel := u10eResult(types.RiskSafe)
+	sel.Container.Name, sel.Container.ID = "app", "app-id"
+	if got := withPeerHolds([]scanner.Result{sel}, []scanner.Result{sel, peer}, st, signingGate(true)); len(got) != 2 || !got[1].HoldOnly {
+		t.Fatalf("an eligible unselected peer must ride along as HoldOnly, got %d results", len(got))
+	}
+	peer.CooldownReason = "image younger than cooldown"
+	if got := withPeerHolds([]scanner.Result{sel}, []scanner.Result{sel, peer}, st, signingGate(true)); len(got) != 1 {
+		t.Fatalf("a cooldown-deferred peer must not be carried, got %d results", len(got))
 	}
 }

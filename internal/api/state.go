@@ -395,8 +395,13 @@ func (h *StateHandler) listQueue(w http.ResponseWriter, r *http.Request) {
 type decisionRequest struct {
 	Container string `json:"container"`
 	Decision  string `json:"decision"` // "approved" | "rejected"
-	Note      string `json:"note"`
-	DecidedBy string `json:"decided_by"`
+	// RegistryDigest is the digest the reviewer saw (the queue row's
+	// registry_digest). Required, and it must still be the
+	// pending digest: an approval binds to the reviewed image, never to
+	// whatever the tag points at by the time the request lands.
+	RegistryDigest string `json:"registry_digest"`
+	Note           string `json:"note"`
+	DecidedBy      string `json:"decided_by"`
 }
 
 func (h *StateHandler) postDecision(w http.ResponseWriter, r *http.Request) {
@@ -446,6 +451,22 @@ func (h *StateHandler) postDecision(w http.ResponseWriter, r *http.Request) {
 	}
 	if match == nil {
 		writeJSON(w, http.StatusNotFound, errEnvelope(fmt.Errorf("no pending update for container %q", req.Container)))
+		return
+	}
+	// Both decisions bind to the reviewed digest: a reject also silences
+	// notifications about the digest it names.
+	reviewed := strings.TrimSpace(req.RegistryDigest)
+	if reviewed == "" {
+		writeJSON(w, http.StatusBadRequest, errEnvelope(errors.New("registry_digest is required: send the digest that was reviewed")))
+		return
+	}
+	if reviewed != match.RegistryDigest {
+		// A newer scan found another image under the same tag since the
+		// reviewer loaded the queue. Refuse rather than approve (or veto)
+		// an image they never saw.
+		// The new digest is deliberately not echoed: a client must reload
+		// and show it for review, not resubmit it from an error.
+		writeJSON(w, http.StatusConflict, errEnvelope(fmt.Errorf("the pending update for %q changed since it was reviewed: reload the queue, review it and decide again", req.Container)))
 		return
 	}
 
