@@ -58,6 +58,8 @@ func TestIsUrgent(t *testing.T) {
 		{"review immediate", Event{Risk: types.RiskReview}, false},
 		{"breaking always urgent", Event{Risk: types.RiskBreaking}, true},
 		{"rollback always urgent", Event{Risk: types.RiskSafe, Action: types.ActionRolledBack}, true},
+		{"failed apply never buffered", Event{Risk: types.RiskSafe, Action: types.ActionFailed}, true},
+		{"trust-gate block never buffered", Event{Risk: types.RiskSafe, Action: types.ActionBlocked}, true},
 		{"stack-skipped always urgent", Event{Risk: types.RiskSafe, Action: types.ActionStackSkipped}, true},
 		{"synthetic bypasses queue", Event{Risk: types.RiskSafe, Synthetic: true}, true},
 	}

@@ -30,6 +30,7 @@ type Config struct {
 	Notifications  NotificationsConfig  `yaml:"notifications"`
 	Overrides      Overrides            `yaml:"overrides"`
 	Exclude        Exclude              `yaml:"exclude"`
+	LabelMode      string               `yaml:"label_mode"`
 	API            APIConfig            `yaml:"api"`
 	Registries     RegistriesConfig     `yaml:"registries"`
 	Logging        LoggingConfig        `yaml:"logging"`
@@ -299,6 +300,23 @@ type Override struct {
 	ClassificationPolicy PolicyConfig `yaml:"classification_policy"`
 }
 
+// LabelMode (label_mode) selects how container labels decide what bulwark
+// manages: "opt-out" (default: every container is managed unless it carries
+// bulwark.enable=false) or "opt-in" (only containers that carry an
+// operator-set bulwark.enable=true are managed; the rest are ignored).
+// Values accepted by Config.LabelMode. The empty string means opt-out.
+const (
+	LabelModeOptOut = "opt-out"
+	LabelModeOptIn  = "opt-in"
+)
+
+// OptIn reports whether the config selects opt-in label mode. Fail closed: only
+// the exact documented spelling of opt-out (or an unset value) disables it, and
+// Validate rejects every other value at startup.
+func (c *Config) OptIn() bool {
+	return c != nil && c.LabelMode == LabelModeOptIn
+}
+
 type Exclude struct {
 	Stacks     []string `yaml:"stacks"`
 	Containers []string `yaml:"containers"`
@@ -496,20 +514,17 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("classification.policies.%s %q is not safe/review/breaking", name, field)
 		}
 	}
+	switch c.LabelMode {
+	case "", LabelModeOptOut, LabelModeOptIn:
+	default:
+		return fmt.Errorf("label_mode %q is not %q or %q", c.LabelMode, LabelModeOptOut, LabelModeOptIn)
+	}
 	for stack, ov := range c.Overrides.Stacks {
 		if ov.RiskOverride == "" {
 			continue
 		}
 		if level := types.ParseRiskLevel(ov.RiskOverride); level == types.RiskUnknown {
 			return fmt.Errorf("overrides.stacks.%s.risk_override %q is invalid", stack, ov.RiskOverride)
-		}
-	}
-	for ctr, ov := range c.Overrides.Containers {
-		if ov.RiskOverride == "" {
-			continue
-		}
-		if level := types.ParseRiskLevel(ov.RiskOverride); level == types.RiskUnknown {
-			return fmt.Errorf("overrides.containers.%s.risk_override %q is invalid", ctr, ov.RiskOverride)
 		}
 	}
 	switch strings.ToLower(c.Snapshots.Backend) {
@@ -531,6 +546,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.validateHooks(); err != nil {
+		return err
+	}
+	if err := c.validateContainerOverrides(); err != nil {
 		return err
 	}
 	if err := c.validateAuth(); err != nil {

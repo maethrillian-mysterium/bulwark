@@ -139,8 +139,8 @@ a container it removes the old image's `bulwark.*` labels from the new
 container, so they are never carried forward and mistaken for the operator's.
 
 The same rule covers every `bulwark.*` label except `bulwark.risk` (which can
-only raise risk). An image-baked hook, snapshot or `bulwark.enable: "false"`
-label holds the container from auto-apply rather than letting it update
+only raise risk). An image-baked hook, snapshot, `bulwark.monitor-only` or
+`bulwark.enable: "false"` label holds the container from auto-apply rather than letting it update
 without that step; it is still scanned and notified about. To override an
 image's label, set the same key on the container to a different value (`""`
 for no hook).
@@ -217,8 +217,10 @@ Every verdict is surfaced through existing channels:
 
 ## 10. Limitations and planned work
 
-- P0 enforces on the `bulwark run` daemon apply path. The one-shot
-  `bulwark scan --apply` path and dry-run verdict preview are planned follow-ups.
+- The gate enforces on both apply paths (`bulwark run --apply` and the
+  one-shot `bulwark scan --apply`). With `--dry-run` the verdict is
+  evaluated and reported (a block shows as held, and holds its compose
+  stack) without anything being pulled.
 - P1: SLSA provenance via `cosign verify-attestation`, an external
   `GET /verify?image=...@digest` admission API for pre-reconcile checks, and a
   signed "verified digest" artifact.

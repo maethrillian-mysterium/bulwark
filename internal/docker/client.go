@@ -157,7 +157,17 @@ func (c *Client) InspectImage(ctx context.Context, idOrRef string) (*ImageInspec
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("docker: decode inspect response: %w", err)
 	}
-	return raw.normalize(), nil
+	// Keep the whole Config block too: recreate diffs a container's Config
+	// against it (NewCreateConfigFromInspect).
+	var rawCfg struct {
+		Config json.RawMessage `json:"Config"`
+	}
+	if err := json.Unmarshal(body, &rawCfg); err != nil {
+		return nil, fmt.Errorf("docker: decode inspect response: %w", err)
+	}
+	out := raw.normalize()
+	out.Config = rawCfg.Config
+	return out, nil
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
@@ -166,6 +176,14 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	// Docker Engine 29.x rejects a request that carries a body without a
+	// parseable Content-Type ("400 malformed Content-Type header ():
+	// mime: no media type"). Every body Bulwark sends is JSON. NewRequest
+	// maps an empty bytes/strings reader to http.NoBody, so bodyless calls
+	// stay header-free.
+	if req.Body != nil && req.Body != http.NoBody {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return nil, normalizeNetError(err)

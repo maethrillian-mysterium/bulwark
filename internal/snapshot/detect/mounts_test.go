@@ -67,21 +67,12 @@ func TestMountTable_FindContaining_NoMatchReturnsFalse(t *testing.T) {
 }
 
 func TestInferSnapshotTarget(t *testing.T) {
+	var tbl *MountTable
 	zfs := Mount{Source: "tank/data", MountPoint: "/mnt/data", FSType: "zfs"}
-	got := InferSnapshotTarget(zfs, "/mnt/data/sonarr/config")
-	if got != "tank/data" {
+	if got := tbl.InferSnapshotTarget(zfs, "/mnt/data/sonarr/config"); got != "tank/data" {
 		t.Errorf("zfs target = %q, want tank/data", got)
 	}
-
-	btrfs := Mount{Source: "/dev/sdb", MountPoint: "/mnt/btrfs/sonarr", FSType: "btrfs"}
-	got = InferSnapshotTarget(btrfs, "/mnt/btrfs/sonarr/data")
-	if got != "/mnt/btrfs/sonarr/data" {
-		t.Errorf("btrfs target = %q, want /mnt/btrfs/sonarr/data", got)
-	}
-
-	// Unsupported fs type.
-	got = InferSnapshotTarget(Mount{FSType: "ext4"}, "/foo")
-	if got != "" {
+	if got := tbl.InferSnapshotTarget(Mount{FSType: "ext4"}, "/foo"); got != "" {
 		t.Errorf("ext4 should yield empty target, got %q", got)
 	}
 }

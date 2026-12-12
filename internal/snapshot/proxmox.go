@@ -72,7 +72,8 @@ type ProxmoxConfig struct {
 //
 // Bulwark's container-level rollback still runs alongside the Proxmox
 // snapshot; the Proxmox snapshot is the "we tried everything else and
-// the whole machine is wedged" escape hatch.
+// the whole machine is wedged" escape hatch, restored only by hand (see
+// Restore).
 type ProxmoxBackend struct {
 	cfg     ProxmoxConfig
 	baseAPI string
@@ -175,15 +176,25 @@ func (p *ProxmoxBackend) Snapshot(ctx context.Context, target, label string) (st
 	return pvName, nil
 }
 
-// Restore rolls the configured VMID back to the snapshot named id.
-// Proxmox's rollback endpoint also reboots the VM; LXC restarts.
-func (p *ProxmoxBackend) Restore(ctx context.Context, id string) error {
-	path := fmt.Sprintf("/nodes/%s/%s/%d/snapshot/%s/rollback",
-		p.cfg.Node, p.cfg.Kind, p.cfg.VMID, url.PathEscape(id))
-	if err := p.postForm(ctx, path, url.Values{}); err != nil {
-		return fmt.Errorf("proxmox: rollback: %w", err)
+// ErrManualRestore is returned by ProxmoxBackend.Restore. The backend
+// never rolls back automatically; the operator restores by hand.
+var ErrManualRestore = errors.New("proxmox: automatic rollback disabled; restore the snapshot manually")
+
+// Restore never calls the Proxmox rollback API. A Proxmox snapshot covers
+// the whole VM or LXC that bulwark runs in, so rolling it back for one
+// container's failed update would revert every other service on the
+// guest and kill bulwark mid-rollback; for a snapshot taken without RAM,
+// `qm rollback` leaves the VM stopped unless --start is given (qm(1)).
+// Restore therefore fails closed with ErrManualRestore, naming the
+// snapshot and the command an operator can run after deciding the whole
+// guest should go back. The snapshot is kept, so that choice stays open.
+func (p *ProxmoxBackend) Restore(_ context.Context, id string) error {
+	tool := "qm"
+	if p.cfg.Kind == ProxmoxKindLXC {
+		tool = "pct"
 	}
-	return nil
+	return fmt.Errorf("%w: snapshot %q of %s %d on node %s (on the node: %s rollback %d %s)",
+		ErrManualRestore, id, p.cfg.Kind, p.cfg.VMID, p.cfg.Node, tool, p.cfg.VMID, id)
 }
 
 // Destroy removes the snapshot named id.

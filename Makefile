@@ -66,10 +66,10 @@ vuln:
 	@command -v $(GOBIN)/govulncheck >/dev/null 2>&1 || { echo "govulncheck missing — run: make tools"; exit 1; }
 	$(GOBIN)/govulncheck ./...
 
-# Security static analysis (not yet a required check). CI runs it on every PR
-# (job `gosec`) so findings are visible; it goes red until each finding is
-# fixed or justified with a #nosec rationale (see internal engineering notes
-# "Pipeline hardening — gosec triage"). Do not wire into gate-full until then.
+# Security static analysis. CI runs it on every PR (job `gosec`). It is clean:
+# every finding was fixed or carries a `#nosec G<rule> -- <reason>` comment
+# (v1 unit U02). Keep it at zero: fix new findings, and suppress only a
+# verified false positive, with its rule id and a written reason.
 sec:
 	@command -v $(GOBIN)/gosec >/dev/null 2>&1 || { echo "gosec missing — run: make tools"; exit 1; }
 	$(GOBIN)/gosec -quiet ./...
@@ -90,8 +90,8 @@ cover:
 # gate-full yet:
 #   - vuln: clean on the go.mod toolchain (go1.26.12) with brotli >= v1.2.7;
 #           making the `govulncheck` job required is a maintainer decision.
-#   - sec : gosec findings in the capture/store/registry security paths
-#           need triage (fix or #nosec rationale). See internal engineering notes.
+#   - sec : clean since U02 (each finding fixed or #nosec with a reason);
+#           making the `gosec` job required is a maintainer decision.
 gate-full: gate lint cover
 
 bench: ## run a hardening tier perf baselines (verify gate / registry parse / cve assess)

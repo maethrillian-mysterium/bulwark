@@ -550,3 +550,61 @@ func TestStateAPI_SessionResponseBody(t *testing.T) {
 		t.Errorf("response body missing ttl_seconds: %+v", body)
 	}
 }
+
+// TestClearCookie_MirrorsBuildCookieAttributes: the logout cookie carries the
+// same security attributes as the session cookie it deletes, including the
+// per-request Secure flag (gosec G124 triage).
+func TestClearCookie_MirrorsBuildCookieAttributes(t *testing.T) {
+	scheme, err := NewSessionScheme(time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secure := range []bool{true, false} {
+		built := scheme.BuildCookie("v", time.Now().Add(time.Hour), secure)
+		cleared := ClearCookie(secure)
+		if cleared.Secure != built.Secure || cleared.HttpOnly != built.HttpOnly ||
+			cleared.SameSite != built.SameSite || cleared.Path != built.Path || cleared.Name != built.Name {
+			t.Errorf("secure=%v: ClearCookie %+v does not mirror BuildCookie %+v", secure, cleared, built)
+		}
+		if !cleared.HttpOnly || cleared.SameSite != http.SameSiteLaxMode || cleared.MaxAge != -1 || cleared.Value != "" {
+			t.Errorf("secure=%v: ClearCookie = %+v; want HttpOnly, SameSite=Lax, MaxAge=-1, empty value", secure, cleared)
+		}
+	}
+}
+
+// Logout over a TLS-terminating proxy marks the deletion cookie Secure.
+func TestStateAPI_SessionLogoutSecureBehindProxy(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	scheme, _ := NewSessionScheme(time.Hour)
+	h := &StateHandler{
+		Store:            st,
+		Auth:             CookieOrInnerAuth{Inner: AnonymousAuth{}, Sessions: scheme},
+		Sessions:         scheme,
+		SessionInnerAuth: AnonymousAuth{},
+	}
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	req, _ := http.NewRequest("DELETE", srv.URL+"/api/v1/sessions", nil)
+	req.Header.Set("Origin", srv.URL)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	found := false
+	for _, c := range res.Cookies() {
+		if c.Name == SessionCookieName && c.MaxAge == -1 {
+			found = true
+			if !c.Secure {
+				t.Error("deletion cookie behind an https proxy should be Secure")
+			}
+		}
+	}
+	if !found {
+		t.Error("logout should set cookie with MaxAge=-1")
+	}
+}

@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -152,14 +153,26 @@ func TestProxmox_Snapshot_PropagatesAPIError(t *testing.T) {
 	}
 }
 
-func TestProxmox_Restore(t *testing.T) {
+// TestProxmox_RestoreNeverCallsRollback: the backend is manual-restore
+// only. Even with a rollback handler that would succeed, Restore makes no
+// API request at all and fails closed with ErrManualRestore.
+func TestProxmox_RestoreNeverCallsRollback(t *testing.T) {
 	fake := newProxmoxFake()
 	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot/bulwark-x-1/rollback", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 	b, _ := newProxmoxBackend(t, fake)
-	if err := b.Restore(context.Background(), "bulwark-x-1"); err != nil {
-		t.Fatal(err)
+	err := b.Restore(context.Background(), "bulwark-x-1")
+	if !errors.Is(err, ErrManualRestore) {
+		t.Fatalf("err = %v, want ErrManualRestore", err)
+	}
+	for _, want := range []string{"bulwark-x-1", "pct rollback 100 bulwark-x-1"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should contain %q", err.Error(), want)
+		}
+	}
+	if len(fake.requests) != 0 {
+		t.Fatalf("Restore made %d API requests, want 0: %+v", len(fake.requests), fake.requests)
 	}
 }
 

@@ -21,11 +21,15 @@ import (
 // hit the persistent_notification dashboard, the push service, and the
 // iOS critical-alert override that bypasses Do Not Disturb.
 //
-// Internal filtering is done per-event rather than via Dispatcher's
-// MinLevel mechanism, because Rollback events are categorised by Action
-// (not Risk) and would otherwise be filtered out before HA had a chance
-// to see them. We therefore advertise MinLevel=RiskSafe and decide
-// per-event whether to fire any HTTP calls.
+// HA has no min_level of its own: it advertises MinLevel=RiskSafe and routes
+// each event by its per-category config (safe/review/breaking/rollback). The
+// Dispatcher already lets failure-class events through every MinLevel, so
+// no per-event workaround is needed for them here.
+//
+// Fail-closed on the alarm path: a failure-class event (see Event.IsFailure)
+// is always delivered. If the user's category for it has neither persistent
+// nor push enabled, it falls back to a persistent_notification rather than
+// being dropped.
 type HomeAssistantNotifier struct {
 	HTTPClient  *http.Client
 	BaseURL     string
@@ -82,7 +86,10 @@ func (h *HomeAssistantNotifier) Notify(ctx context.Context, events []Event) erro
 	for _, e := range events {
 		level := h.levelFor(e)
 		if !level.Persistent && !level.Push {
-			continue
+			if !e.IsFailure() {
+				continue
+			}
+			level.Persistent = true
 		}
 		title := titleFor(e)
 		message := haBody(e)
@@ -110,11 +117,13 @@ func (h *HomeAssistantNotifier) pushService() string {
 	return h.PushService
 }
 
-// levelFor maps an event to its HA-config category. Rollback is its own
-// category — independent of the original Risk classification — so a
-// SAFE→ROLLBACK event still fires the Rollback channel.
+// levelFor maps an event to its HA-config category. The Rollback category
+// covers every apply failure (rolled back, or failed without rolling back),
+// independent of the original Risk classification, so a SAFE→ROLLBACK or
+// SAFE→FAILED event still fires the Rollback channel. A trust-gate block
+// keeps its risk category.
 func (h *HomeAssistantNotifier) levelFor(e Event) config.HANotifyLevel {
-	if e.Action == types.ActionRolledBack {
+	if e.Action == types.ActionRolledBack || e.Action == types.ActionFailed {
 		return h.Rollback
 	}
 	switch e.Risk {

@@ -147,7 +147,7 @@ func (s *SMTPNotifier) Notify(ctx context.Context, events []Event) error {
 			ReleaseURL: e.ReleaseURL,
 			StackPeer:  stackPeerFromEvent(e),
 			Project:    e.ComposeProject,
-			Color:      colorForRisk(e.Risk, e.Action),
+			Color:      colorForRisk(e.alertRisk(), e.Action),
 		})
 	}
 

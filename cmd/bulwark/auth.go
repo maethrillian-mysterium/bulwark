@@ -8,8 +8,10 @@ import (
 
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/internal/scheduler"
+	"github.com/ranklancer/bulwark/internal/snapshot"
 )
 
 // buildRegistryAuth turns the loaded YAML registries block into a
@@ -214,28 +216,33 @@ func enforceAnonymousBinding(auth api.Authenticator, listen string, cfg *config.
 }
 
 // enforceSnapshotApply applies the same secure-by-default posture to
-// auto-apply: with --apply enabled but no snapshot backend configured,
-// auto-acted SAFE updates would not be filesystem-recoverable. Bulwark
-// refuses --apply in that case unless snapshots.allow_apply_without_backend
-// is explicitly set. A nil config (no --config file) is treated as
-// backend=none.
-func enforceSnapshotApply(apply bool, cfg *config.Config) error {
+// auto-apply and fails closed. With --apply enabled it builds the
+// configured snapshot backend and returns it; startup must abort on any
+// error. Refusals:
+//   - no backend configured, unless snapshots.allow_apply_without_backend
+//     is set (container-level rollback only);
+//   - a backend that cannot be built or run on this host: unknown or
+//     unimplemented name, restic without repository/password_file, bad
+//     proxmox settings, or the tool missing from PATH. Silently running
+//     --apply without the snapshots the operator asked for would make
+//     auto-applied updates unrecoverable at the data layer.
+//
+// cs, when non-nil, merges the UI-editable snapshot settings first, so the
+// decision matches what the daemon will actually use. A nil config is
+// treated as backend=none. Without --apply it returns (nil, nil).
+func enforceSnapshotApply(apply bool, cfg *config.Config, cs *configstore.Store, logger *slog.Logger) (snapshot.Backend, error) {
 	if !apply {
-		return nil
+		return nil, nil
 	}
-	backend := ""
-	allow := false
-	if cfg != nil {
-		backend = strings.ToLower(strings.TrimSpace(cfg.Snapshots.Backend))
-		allow = cfg.Snapshots.AllowApplyWithoutBackend
+	b, err := buildSnapshotBackendStrict(cfg, cs, logger)
+	if err != nil {
+		return nil, fmt.Errorf("--apply refuses to run: %w. Fix snapshots.backend (implemented: %s), or set snapshots.backend=none with snapshots.allow_apply_without_backend=true to accept container-level rollback only", err, implementedSnapshotBackends)
 	}
-	switch backend {
-	case "", "none":
-		if allow {
-			return nil
-		}
-		return fmt.Errorf("--apply refuses to run without a snapshot backend: auto-applied updates would not be filesystem-recoverable. Configure snapshots.backend (zfs/btrfs/lvm/restic/volume), or set snapshots.allow_apply_without_backend=true to accept container-level rollback only")
-	default:
-		return nil
+	if b != nil {
+		return b, nil
 	}
+	if cfg != nil && cfg.Snapshots.AllowApplyWithoutBackend {
+		return nil, nil
+	}
+	return nil, fmt.Errorf("--apply refuses to run without a snapshot backend: auto-applied updates would not be filesystem-recoverable. Configure snapshots.backend (%s), or set snapshots.allow_apply_without_backend=true to accept container-level rollback only", implementedSnapshotBackends)
 }

@@ -17,7 +17,6 @@ import (
 	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/hooks"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/internal/releasenotes"
@@ -25,6 +24,7 @@ import (
 	"github.com/ranklancer/bulwark/internal/snapshot"
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/internal/verify"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -192,38 +192,42 @@ Flags:`)
 	}
 
 	var upd *updater.Updater
+	var verifyGate *verify.Gate
 	if *apply {
+		// scan.go's one-shot CLI doesn't have a daemon-owned configstore;
+		// pass nil so only yaml is consulted. Enforced before the client
+		// branch so every --apply path (injected updater included) fails
+		// closed on a broken or missing snapshot backend.
+		snapBackend, snapErr := enforceSnapshotApply(true, loaded, nil, logger)
+		if snapErr != nil {
+			return fmt.Errorf("scan: %w", snapErr)
+		}
 		// dockerClient is api.DockerInspector / scanner.DockerLister — for
 		// apply we also need the write methods, which only the concrete
 		// *docker.Client provides. Production paths construct a real client
 		// when --apply is set; tests inject one via deps.
 		if dc, ok := dockerClient.(*docker.Client); ok {
-			// scan.go's one-shot CLI doesn't have a daemon-owned
-			// configstore; pass nil so only yaml is consulted.
-			snapBackend := buildSnapshotBackend(loaded, nil, logger)
-			upd = &updater.Updater{
-				Docker:        dc,
-				Snapshots:     snapBackend,
-				Hooks:         hooks.ExecRunner{HooksRoot: hooksRoot(loaded)},
-				Logger:        logger,
-				HealthTimeout: *healthTimeout,
-			}
-			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"))
+			var err error
+			upd, err = newApplyUpdater(dc, snapBackend, loaded, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
 			if err != nil {
 				return fmt.Errorf("scan: health settings: %w", err)
-			}
-			hs.applyTo(upd)
-			// verify-before-pull (the verify-before-pull design): --apply must respect the same trust
-			// gate the daemon uses; without this, scan --apply would silently
-			// pull unverified images.
-			if err := attachVerifyGate(upd, loaded); err != nil {
-				return fmt.Errorf("scan: verify: %w", err)
 			}
 		} else if deps.Updater != nil {
 			upd = deps.Updater
 		} else {
 			return errors.New("scan: --apply requires a real Docker client; pass --docker-host or run inside a container with the socket mounted")
 		}
+		// verify-before-pull (the verify-before-pull design): --apply must
+		// respect the same trust gate the daemon uses; without this, scan
+		// --apply would silently pull unverified images. The same gate is
+		// the deploy-time check of the apply phase, as in `bulwark run`: a
+		// block holds the container (and its compose stack) before anything
+		// is pulled, and dry-run previews the verdict.
+		g, err := attachVerifyGate(upd, loaded)
+		if err != nil {
+			return fmt.Errorf("scan: verify: %w", err)
+		}
+		verifyGate = g
 	}
 
 	logger.Info("starting scan", "all", *all, "concurrency", *concurrency, "store", st != nil, "apply", *apply, "dry_run", *dryRun)
@@ -235,6 +239,7 @@ Flags:`)
 		Updater:            upd,
 		Apply:              *apply,
 		DryRun:             *dryRun,
+		Gate:               verifyGate,
 		MaintenanceWindows: parseMaintenanceWindows(loaded, logger),
 		DigestBuffer:       deps.DigestBuffer,
 		Now:                now,
@@ -271,6 +276,15 @@ func filterByDedup(st *store.Store, events []notifier.Event, now time.Time, ttl 
 	kept := make([]notifier.Event, 0, len(events))
 	silenced := 0
 	for _, e := range events {
+		// Rollbacks and apply failures are outage events and bypass dedup
+		// entirely: an earlier "update available" for the same digest must
+		// never silence them. A trust-gate block is a steady state, so it is
+		// deduped under its own key (see dedupKeyWithLegacy): the first block
+		// is always delivered, repeats at most once per TTL.
+		if e.IsFailure() && e.Action != types.ActionBlocked {
+			kept = append(kept, e)
+			continue
+		}
 		key, legacy := dedupKeyWithLegacy(e)
 		ok, err := st.ShouldNotifyOrLegacy(key, legacy, e.Risk, now, ttl)
 		if err != nil {
@@ -289,18 +303,37 @@ func filterByDedup(st *store.Store, events []notifier.Event, now time.Time, ttl 
 	return kept, silenced
 }
 
-// buildSnapshotBackend reads the snapshots.backend YAML field and returns
-// the matching backend, or nil if disabled / unsupported on this host.
-// Failures are warnings — the daemon falls back to "no snapshots" rather
-// than aborting startup.
+// snapshotCLIRunner is the command runner handed to the CLI-based
+// snapshot backends (zfs, btrfs, restic). nil selects the real ExecRunner;
+// tests inject a snapshot.FakeRunner to control tool availability.
+//
+// This is a package-level test seam: tests that swap it must not use
+// t.Parallel.
+var snapshotCLIRunner snapshot.Runner
+
+// snapshotProbeTimeout bounds each startup availability probe so a hung
+// tool or an unreachable Proxmox API cannot stall startup.
+const snapshotProbeTimeout = 15 * time.Second
+
+// implementedSnapshotBackends lists the names buildSnapshotBackendStrict
+// can construct. Keep in step with its switch and the guard's error text.
+const implementedSnapshotBackends = "zfs, btrfs, restic, proxmox"
+
+// buildSnapshotBackendStrict reads the snapshots.backend field and returns
+// the matching backend. It returns (nil, nil) only when snapshots are
+// disabled ("" or "none") or cfg is nil. Every other outcome that does not
+// yield a usable backend is an error: unknown or unimplemented names (lvm,
+// volume, ...), restic without repository/password_file, a misconfigured
+// proxmox, or a backend whose tooling is not available on this host. The
+// --apply paths use it to fail closed.
 //
 // When cs is non-nil, snapshot fields from the encrypted configstore
 // (the dashboard's Snapshots editor) merge on top of the yaml-loaded
 // base. This is how the UI-editable Proxmox token reaches the
 // backend without ever appearing in bulwark.yaml.
-func buildSnapshotBackend(loaded *config.Config, cs *configstore.Store, logger *slog.Logger) snapshot.Backend {
+func buildSnapshotBackendStrict(loaded *config.Config, cs *configstore.Store, logger *slog.Logger) (snapshot.Backend, error) {
 	if loaded == nil {
-		return nil
+		return nil, nil
 	}
 	if cs != nil {
 		loaded = loaded.WithUISettings(cs.Settings().ToUISettings())
@@ -308,22 +341,22 @@ func buildSnapshotBackend(loaded *config.Config, cs *configstore.Store, logger *
 	name := strings.ToLower(strings.TrimSpace(loaded.Snapshots.Backend))
 	var b snapshot.Backend
 	switch name {
+	case "", "none":
+		return nil, nil
+	case "zfs":
+		b = snapshot.NewZFS(snapshotCLIRunner)
+	case "btrfs":
+		b = snapshot.NewBtrfs(snapshotCLIRunner)
 	case "restic":
 		// Restic needs repo + password-file from YAML; the generic
-		// snapshot.New factory only takes a name. Construct directly so
-		// the misconfiguration ("restic chosen but no repo configured")
-		// produces a clear log line rather than a runtime backup failure.
+		// snapshot.New factory only takes a name.
 		repo := loaded.Snapshots.Restic.Repository
 		pw := loaded.Snapshots.Restic.PasswordFile
 		if repo == "" || pw == "" {
-			logger.Warn("snapshots: restic backend chosen but repository or password_file missing; running without snapshots")
-			return nil
+			return nil, errors.New("snapshots.backend=restic requires snapshots.restic.repository and snapshots.restic.password_file")
 		}
-		b = snapshot.NewRestic(repo, pw, nil)
+		b = snapshot.NewRestic(repo, pw, snapshotCLIRunner)
 	case "proxmox":
-		// Proxmox VE API backend. Validates url/token/node/vmid up
-		// front so a misconfig produces a clear startup warning, not
-		// a runtime failure mid-apply.
 		pxCfg := loaded.Snapshots.Proxmox
 		insecureSkip := pxCfg.TLS.InsecureSkipVerify
 		if pxCfg.InsecureTLS {
@@ -341,26 +374,100 @@ func buildSnapshotBackend(loaded *config.Config, cs *configstore.Store, logger *
 			Logger:             logger,
 		})
 		if err != nil {
-			logger.Warn("snapshots: proxmox misconfigured; running without snapshots", "err", err)
-			return nil
+			return nil, fmt.Errorf("snapshots.backend=proxmox is misconfigured: %w", err)
 		}
 		b = px
 	default:
-		built, err := snapshot.New(name)
-		if err != nil {
-			logger.Warn("snapshots: invalid backend; running without snapshots", "name", name, "err", err)
-			return nil
-		}
-		b = built
+		return nil, fmt.Errorf("snapshots.backend %q is not implemented (implemented: %s)", name, implementedSnapshotBackends)
 	}
-	if b == nil {
-		return nil
+	ctx, cancel := context.WithTimeout(context.Background(), snapshotProbeTimeout)
+	defer cancel()
+	if !b.Available(ctx) {
+		return nil, fmt.Errorf("snapshots.backend=%s is unavailable on this host: %s", name, snapshotUnavailableReason(name))
 	}
-	if !b.Available(context.Background()) {
-		logger.Warn("snapshots: backend unavailable on this host; running without snapshots", "backend", b.Name())
-		return nil
+	if err := probeSnapshotTool(ctx, name, loaded.Snapshots.Restic.PasswordFile); err != nil {
+		return nil, err
 	}
 	logger.Info("snapshots: backend ready", "backend", b.Name())
+	return b, nil
+}
+
+// probeSnapshotTool proves the CLI tool behind a backend can actually run
+// here, not merely that it is on PATH (the official image always ships the
+// tools, so PATH presence says nothing about /dev/zfs access, delegation or
+// a readable restic password file). Non-CLI backends need no probe.
+func probeSnapshotTool(ctx context.Context, name, resticPasswordFile string) error {
+	var cmd []string
+	switch name {
+	case "zfs":
+		cmd = []string{"zfs", "version"}
+	case "btrfs":
+		cmd = []string{"btrfs", "--version"}
+	case "restic":
+		cmd = []string{"restic", "version"}
+	default:
+		return nil
+	}
+	if name == "restic" {
+		f, err := os.Open(resticPasswordFile) // #nosec G304 G703 -- operator-configured restic password_file path; opened only to prove readability, never read
+		if err != nil {
+			return fmt.Errorf("snapshots.backend=restic: snapshots.restic.password_file is not readable: %v", errors.Unwrap(err))
+		}
+		_ = f.Close()
+	}
+	var runner snapshot.Runner = snapshot.ExecRunner{}
+	if snapshotCLIRunner != nil {
+		runner = snapshotCLIRunner
+	}
+	out, err := runner.Run(ctx, cmd[0], cmd[1:]...)
+	if err == nil {
+		return nil
+	}
+	msg := fmt.Sprintf("snapshots.backend=%s: `%s` failed on this host", name, strings.Join(cmd, " "))
+	if name != "restic" {
+		if line := firstLine(string(out)); line != "" {
+			msg += ": " + line
+		} else if line := firstLine(err.Error()); line != "" {
+			msg += ": " + line
+		}
+	}
+	if name == "zfs" {
+		msg += " (the container needs --device /dev/zfs and `zfs allow` delegation for its uid, or run on the host)"
+	}
+	return errors.New(msg)
+}
+
+// firstLine returns the first non-empty line of s, trimmed.
+func firstLine(s string) string {
+	for _, l := range strings.Split(s, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			return l
+		}
+	}
+	return ""
+}
+
+// snapshotUnavailableReason names the missing tool or reachability gap.
+func snapshotUnavailableReason(name string) string {
+	switch name {
+	case "zfs", "btrfs", "restic":
+		return "the `" + name + "` command was not found on PATH (install it, or use the official image)"
+	case "proxmox":
+		return "the Proxmox API did not answer the availability probe (check url, token and TLS settings)"
+	}
+	return "backend reported unavailable"
+}
+
+// buildSnapshotBackend is the warn-and-continue form used by observational
+// callers (API state, snapshot CLI, serve) that must not abort startup:
+// any build failure is logged and yields nil. Auto-apply paths use
+// buildSnapshotBackendStrict via enforceSnapshotApply instead.
+func buildSnapshotBackend(loaded *config.Config, cs *configstore.Store, logger *slog.Logger) snapshot.Backend {
+	b, err := buildSnapshotBackendStrict(loaded, cs, logger)
+	if err != nil {
+		logger.Warn("snapshots: backend not usable; running without snapshots", "err", err)
+		return nil
+	}
 	return b
 }
 
@@ -378,6 +485,18 @@ func filterByApproval(st *store.Store, events []notifier.Event, logger *slog.Log
 	kept := make([]notifier.Event, 0, len(events))
 	decided := 0
 	for _, e := range events {
+		// A decision silences "update available" noise, never an alarm: the
+		// rollback/failure/gate-block of an approved update must be seen.
+		if e.IsFailure() {
+			kept = append(kept, e)
+			continue
+		}
+		// A monitor-only container is never applied, so an approval does
+		// nothing for it: keep reporting rather than go quiet.
+		if e.MonitorOnly {
+			kept = append(kept, e)
+			continue
+		}
 		key := store.ApprovalKey{ContainerID: e.Container, RegistryDigest: e.RegistryDigest}
 		rec, err := st.LookupDecision(key)
 		if err != nil {
@@ -427,6 +546,10 @@ func markSentEvents(st *store.Store, events []notifier.Event, results []notifier
 	}
 }
 
+// blockedDedupSuffix marks the dedup key of a trust-gate block; stored
+// records keep the existing shape, only the digest string differs.
+const blockedDedupSuffix = "|blocked"
+
 // dedupKeyWithLegacy returns the new (Container.ID-keyed) primary key plus
 // the legacy (Container.Name-keyed) fallback. Pre-Phase-10 Bulwark keyed
 // dedup state on the container name; existing on-disk records still resolve
@@ -440,8 +563,14 @@ func dedupKeyWithLegacy(e notifier.Event) (primary, legacy store.NotificationKey
 	if id == "" {
 		id = e.Container
 	}
-	primary = store.NotificationKey{ContainerID: id, RegistryDigest: e.RegistryDigest}
-	legacy = store.NotificationKey{ContainerID: e.Container, RegistryDigest: e.RegistryDigest}
+	digest := e.RegistryDigest
+	if e.IsFailure() && e.Action == types.ActionBlocked {
+		// Distinct key so an earlier "update available" record for this
+		// digest does not silence the first trust-gate block.
+		digest += blockedDedupSuffix
+	}
+	primary = store.NotificationKey{ContainerID: id, RegistryDigest: digest}
+	legacy = store.NotificationKey{ContainerID: e.Container, RegistryDigest: digest}
 	return primary, legacy
 }
 
@@ -759,18 +888,16 @@ func isLikelyTTY(w io.Writer) bool {
 }
 
 // attachVerifyGate wires the verify-before-pull trust gate onto upd when the
-// config enables verification, so `scan --apply` cannot silently bypass the
-// gate the daemon uses. It is a no-op when upd or loaded is nil or when
-// verification is disabled, and fails closed (returns the error) on a broken
-// gate build.
-func attachVerifyGate(upd *updater.Updater, loaded *config.Config) error {
+// config enables verification, and returns it (nil when disabled) so the
+// apply phase uses the same gate as its deploy-time check.
+func attachVerifyGate(upd *updater.Updater, loaded *config.Config) (*verify.Gate, error) {
 	if upd == nil || loaded == nil || !loaded.Verify.Enabled {
-		return nil
+		return nil, nil
 	}
 	gate, err := buildVerifyGate(loaded)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	upd.Verify = gate
-	return nil
+	return gate, nil
 }

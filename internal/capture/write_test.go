@@ -158,3 +158,26 @@ func TestWritePin_RefusesNonDigest(t *testing.T) {
 		t.Error("refused write must not modify the file")
 	}
 }
+
+// TestBackupRefusesEscapingStackDir: a relative compose path whose parent is
+// ".." makes stackName return "..", which would put the backup outside
+// BackupDir. backup must refuse it and write nothing (gosec G703 triage).
+func TestBackupRefusesEscapingStackDir(t *testing.T) {
+	root := t.TempDir()
+	backups := filepath.Join(root, "backups")
+	s := &ComposeSource{BackupDir: backups}
+	got, err := s.backup(filepath.Join("..", "docker-compose.yml"), []byte("services: {}\n"))
+	if err == nil {
+		t.Fatalf("backup of ../docker-compose.yml succeeded (wrote %q); want refusal", got)
+	}
+	if !strings.Contains(err.Error(), "escapes backup root") {
+		t.Fatalf("error = %v; want an escapes-backup-root refusal", err)
+	}
+	entries, rerr := os.ReadDir(root)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("backup root parent has %d entries after refusal; want nothing written", len(entries))
+	}
+}

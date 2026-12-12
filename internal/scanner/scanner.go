@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -87,12 +88,24 @@ type Result struct {
 	// honoured. The container is still scanned and notified about, but it is
 	// held: never auto-applied until the labels are fixed.
 	LabelProblems []string
+	// MonitorOnly is true when the operator set bulwark.monitor-only on the
+	// container: it is scanned and notified about, and never applied.
+	MonitorOnly bool
+	// Dependencies are the names from the operator's bulwark.depends-on label,
+	// used only to order apply (SortByDependencies).
+	Dependencies []string
 	// ImageBakedLabels lists the bulwark.* label keys the running image baked
 	// in. They have already been removed from Container.Labels; the apply
 	// pipeline also removes them from the recreated container so they are not
 	// carried forward as explicit labels onto the next image.
 	ImageBakedLabels []string
-	Err              error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
+	// Override is the merged overrides.containers entry for this container
+	// (config.Overrides.ForContainer). Its risk is already folded into
+	// Assessment; the apply pipeline reads its hooks when the container has
+	// no bulwark.hook.* label for that hook. A label and an override that set
+	// the same hook to different paths hold the container instead.
+	Override config.ContainerOverride
+	Err      error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
 }
 
 // HasUpdate reports whether the registry advertises a different digest than
@@ -170,6 +183,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		}
 	}
 	var labelSourceProblems, imageBaked []string
+	enableUnverified := false // the operator's bulwark.enable could not be verified
 	if insp != nil {
 		src := docker.OperatorLabels(c.Labels, insp.Labels)
 		c.Labels = src.Labels
@@ -189,6 +203,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		// An unverifiable opt-out must hold, not hide: drop it so the
 		// container is still scanned and notified about.
 		if _, ok := c.Labels["bulwark.enable"]; ok {
+			enableUnverified = true
 			kept := make(map[string]string, len(c.Labels))
 			for k, v := range c.Labels {
 				if k != "bulwark.enable" {
@@ -202,10 +217,43 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 
 	overrides := docker.ParseLabels(c.Labels)
 	overrides.Problems = append(overrides.Problems, labelSourceProblems...)
+	if s.Config != nil {
+		r.Override = s.Config.Overrides.ForContainer(c.Name)
+		// Two matching overrides.containers entries that disagree on a hook
+		// hold the container, exactly like an unusable label.
+		overrides.Problems = append(overrides.Problems, r.Override.Problems...)
+		overrides.Problems = append(overrides.Problems, hookSourceConflicts(c.Labels, r.Override)...)
+	}
 	if !overrides.Enabled {
 		r.Skipped = true
 		r.SkipReason = "bulwark.enable=false on container"
 		return r
+	}
+	// Opt-in mode: only an operator-set bulwark.enable=true manages a
+	// container. Image-baked labels were already dropped above, so a publisher
+	// cannot opt itself in. Unlabelled, mislabelled and unverifiable
+	// (image not inspectable) containers are all ignored: fail closed.
+	// An operator mistake we can see (an unverifiable or unparseable enable
+	// label) is held and reported, not hidden: the container is scanned and
+	// notified about but never applied.
+	if s.Config.OptIn() && !overrides.OptedIn {
+		switch {
+		case enableUnverified:
+			overrides.Problems = append(overrides.Problems, "opt-in mode: bulwark.enable could not be verified as operator-set (running image could not be inspected)")
+		case hasEnableProblem(overrides.Problems):
+			// ParseLabels already reported the bad value; hold it.
+		default:
+			r.Skipped = true
+			r.SkipReason = "opt-in mode: container lacks an operator-set bulwark.enable=true"
+			if slices.Contains(imageBaked, "bulwark.enable") {
+				r.SkipReason += " (the image bakes one in, which is ignored; set a different spelling such as \"yes\" on the container)"
+			}
+			return r
+		}
+	}
+	r.MonitorOnly = overrides.MonitorOnly
+	if insp != nil { // an unverifiable depends-on label must not reorder peers
+		r.Dependencies = overrides.DependsOn
 	}
 	// Fail closed on the apply side only: a bulwark.* label we cannot honour
 	// (typo, not implemented yet, or bad value) holds the container (never
@@ -219,7 +267,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		return r
 	}
 	if len(overrides.Problems) > 0 {
-		s.logger().Warn("scan: unusable bulwark label(s); container held from auto-apply until fixed",
+		s.logger().Warn("scan: unusable bulwark label(s) or container override; container held from auto-apply until fixed",
 			"container", c.Name, "problems", strings.Join(overrides.Problems, "; "))
 	}
 
@@ -282,12 +330,16 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		return r
 	}
 
-	// Stack-level YAML override applies first, then per-container label
-	// can still ratchet up (same "never silently downgrade" invariant
+	// Stack-level YAML override applies first, then the per-container YAML
+	// override, then the per-container label; each can still ratchet up (same "never silently downgrade" invariant
 	// every other ratchet in this codebase respects).
 	if stackOverride := s.stackRiskOverride(c); stackOverride > assessment.Level {
 		assessment.Level = stackOverride
 		assessment.Rationale = fmt.Sprintf("Risk pinned to %s by stack override. (%s)", stackOverride, assessment.Rationale)
+	}
+	if cov := r.Override; cov.Risk > assessment.Level {
+		assessment.Level = cov.Risk
+		assessment.Rationale = fmt.Sprintf("Risk pinned to %s by container override %q. (%s)", cov.Risk, cov.RiskPattern, assessment.Rationale)
 	}
 	if overrides.RiskOverride != types.RiskUnknown && overrides.RiskOverride > assessment.Level {
 		// Labels can only ratchet risk *up*, never down — same invariant as
@@ -310,11 +362,14 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			}
 		}
 	}
+	if r.MonitorOnly {
+		assessment.Rationale = "MONITOR-ONLY (bulwark.monitor-only): reported, never applied. (" + assessment.Rationale + ")"
+	}
 	if len(overrides.Problems) > 0 {
 		if assessment.Level < types.RiskReview {
 			assessment.Level = types.RiskReview
 		}
-		assessment.Rationale = "HELD from auto-apply, fix container labels: " +
+		assessment.Rationale = "HELD from auto-apply, fix container labels or overrides: " +
 			strings.Join(overrides.Problems, "; ") + ". (" + assessment.Rationale + ")"
 	}
 	r.Assessment = assessment
@@ -341,6 +396,35 @@ func (s *Scanner) versionEvidence(ctx context.Context, r Result) *classifier.Ver
 		ev.Available = v
 	}
 	return ev
+}
+
+func hasEnableProblem(problems []string) bool {
+	for _, p := range problems {
+		if strings.HasPrefix(p, "bulwark.enable=") {
+			return true
+		}
+	}
+	return false
+}
+
+// hookSourceConflicts reports every hook that the container's own
+// bulwark.hook.* label and the matching overrides.containers entry both set,
+// to different paths. Neither source silently replaces the other (a label
+// must never quietly drop a backup hook the config asks for), so the
+// container is held until the operator makes them agree or removes one.
+func hookSourceConflicts(labels map[string]string, ov config.ContainerOverride) []string {
+	var out []string
+	for _, h := range []struct{ label, field, fromConfig string }{
+		{"bulwark.hook.pre-update", "pre_update_hook", ov.PreUpdateHook},
+		{"bulwark.hook.post-update", "post_update_hook", ov.PostUpdateHook},
+		{"bulwark.hook.rollback", "rollback_hook", ov.RollbackHook},
+	} {
+		if v := labels[h.label]; v != "" && h.fromConfig != "" && v != h.fromConfig {
+			out = append(out, fmt.Sprintf("label %s=%q disagrees with overrides.containers %s=%q; make them match or remove one",
+				h.label, v, h.field, h.fromConfig))
+		}
+	}
+	return out
 }
 
 // stackRiskOverride returns the parsed RiskLevel from the stack-level YAML

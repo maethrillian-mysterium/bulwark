@@ -108,7 +108,7 @@ func teamsAttachment(e Event) map[string]any {
 			"size":   "Medium",
 			"weight": "Bolder",
 			"text":   titleFor(e),
-			"color":  teamsColor(e.Risk),
+			"color":  teamsColor(e.alertRisk()),
 			"wrap":   true,
 		},
 		{

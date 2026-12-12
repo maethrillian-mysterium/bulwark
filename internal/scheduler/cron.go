@@ -9,7 +9,8 @@ import (
 
 // CronSchedule is a parsed 5-field cron expression. Fields are stored as
 // bitmasks for fast Match: the bit at position N is set when the field
-// matches value N.
+// matches value N. Every field is a uint64, the type parseField returns, so
+// no narrowing conversion is needed (the widest field, minute, uses 60 bits).
 //
 // Supported syntax (subset of POSIX cron):
 //   - any value
@@ -26,10 +27,10 @@ import (
 // (logical OR). When only one is restricted, normal AND semantics apply.
 type CronSchedule struct {
 	minute   uint64 // 0-59
-	hour     uint32 // 0-23
-	dom      uint32 // 1-31
-	month    uint16 // 1-12
-	dow      uint8  // 0-6, Sunday=0
+	hour     uint64 // 0-23
+	dom      uint64 // 1-31
+	month    uint64 // 1-12
+	dow      uint64 // 0-6, Sunday=0
 	domStar  bool   // true if day-of-month was "*"
 	dowStar  bool   // true if day-of-week was "*"
 	original string
@@ -73,10 +74,10 @@ func ParseCron(expr string) (*CronSchedule, error) {
 
 	c := &CronSchedule{
 		minute:   min,
-		hour:     uint32(hr),
-		dom:      uint32(dom),
-		month:    uint16(mon),
-		dow:      uint8(dow),
+		hour:     hr,
+		dom:      dom,
+		month:    mon,
+		dow:      dow,
 		domStar:  fields[2] == "*",
 		dowStar:  fields[4] == "*",
 		original: expr,

@@ -51,26 +51,29 @@ func TestEnforceAnonymousBinding(t *testing.T) {
 }
 
 func TestEnforceSnapshotApply(t *testing.T) {
-	if err := enforceSnapshotApply(false, nil); err != nil {
-		t.Errorf("no --apply must pass, got %v", err)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if b, err := enforceSnapshotApply(false, nil, nil, log); err != nil || b != nil {
+		t.Errorf("no --apply must pass with nil backend, got %v, %v", b, err)
 	}
-	if err := enforceSnapshotApply(true, nil); err == nil {
+	if _, err := enforceSnapshotApply(true, nil, nil, log); err == nil {
 		t.Error("--apply with nil config (backend none) must be refused")
 	}
 	none := &config.Config{}
 	none.Snapshots.Backend = "none"
-	if err := enforceSnapshotApply(true, none); err == nil {
+	if _, err := enforceSnapshotApply(true, none, nil, log); err == nil {
 		t.Error("--apply with backend=none must be refused")
 	}
 	override := &config.Config{}
 	override.Snapshots.Backend = "none"
 	override.Snapshots.AllowApplyWithoutBackend = true
-	if err := enforceSnapshotApply(true, override); err != nil {
-		t.Errorf("allow_apply_without_backend override must permit, got %v", err)
+	if b, err := enforceSnapshotApply(true, override, nil, log); err != nil || b != nil {
+		t.Errorf("allow_apply_without_backend override must permit with nil backend, got %v, %v", b, err)
 	}
+	useFakeSnapshotRunner(t, true)
 	zfs := &config.Config{}
 	zfs.Snapshots.Backend = "zfs"
-	if err := enforceSnapshotApply(true, zfs); err != nil {
-		t.Errorf("--apply with a real backend must pass, got %v", err)
+	b, err := enforceSnapshotApply(true, zfs, nil, log)
+	if err != nil || b == nil || b.Name() != "zfs" {
+		t.Errorf("--apply with an available backend must return it, got %v, %v", b, err)
 	}
 }

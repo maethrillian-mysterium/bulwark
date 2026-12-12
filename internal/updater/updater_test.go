@@ -73,6 +73,9 @@ type fakeDocker struct {
 	healthTimeline func(callIndex int) docker.HealthStatus
 
 	inspectCalls atomic.Int32
+
+	// missingImage makes InspectImage report the old image as absent.
+	missingImage bool
 }
 
 type createRecord struct {
@@ -106,6 +109,17 @@ func (f *fakeDocker) InspectContainer(_ context.Context, id string) (*docker.Con
 		return &cp, nil
 	}
 	return c, nil
+}
+
+func (f *fakeDocker) InspectImage(_ context.Context, id string) (*docker.ImageInspect, error) {
+	f.ops = append(f.ops, "inspect-image:"+id)
+	if err := f.failurePoints["inspect-image"]; err != nil {
+		return nil, err
+	}
+	if f.missingImage {
+		return nil, nil
+	}
+	return &docker.ImageInspect{ID: id, Config: json.RawMessage(`{"Env":["PATH=/usr/bin"]}`)}, nil
 }
 
 func (f *fakeDocker) StopContainer(_ context.Context, id string, _ int) error {
@@ -158,6 +172,7 @@ func sampleInspect(id, name, image string) *docker.ContainerInspect {
 	return &docker.ContainerInspect{
 		ID:              id,
 		Name:            "/" + name,
+		Image:           "sha256:old-" + id,
 		ImageRef:        image,
 		Running:         true,
 		Health:          docker.HealthNone,
@@ -200,11 +215,13 @@ func TestApply_HappyPath_NoHealthcheck(t *testing.T) {
 	}
 
 	// Expected operation order:
-	//   inspect old → pull → stop old → rename old → create new → start new →
-	//   inspect new (health) ... → remove old.
+	//   inspect old → inspect old image (create config) → pull → stop old →
+	//   rename old → create new → start new → inspect new (health) ... →
+	//   remove old.
 	// Inspect runs first so we know OldImage for hook context before pulling.
 	want := []string{
 		"inspect:old-id",
+		"inspect-image:sha256:old-old-id",
 		"pull:lscr.io/linuxserver/sonarr:4.0.11-ls47",
 		"stop:old-id",
 		"rename:old-id->sonarr-bulwark-old",
@@ -386,7 +403,10 @@ func TestApplyWithOptions_SnapshotFailureAbortsBeforeMutation(t *testing.T) {
 	}
 }
 
-func TestApplyWithOptions_RollbackContinuesEvenIfSnapshotRestoreFails(t *testing.T) {
+// A failed data restore is a failed rollback (C5): the container is renamed
+// back but never started on un-restored data. The full contract is in
+// updater_rollback_outcome_test.go.
+func TestApplyWithOptions_SnapshotRestoreFailureIsRollbackFailed(t *testing.T) {
 	fd := &fakeDocker{
 		containers: map[string]*docker.ContainerInspect{
 			"old-id": sampleInspect("old-id", "app", "ghcr.io/owner/app:1.0"),
@@ -411,13 +431,16 @@ func TestApplyWithOptions_RollbackContinuesEvenIfSnapshotRestoreFails(t *testing
 	if res.Err == nil {
 		t.Fatal("expected health-failure error")
 	}
-	if !res.RolledBack {
-		t.Error("expected RolledBack=true even when snapshot restore fails")
+	if res.RolledBack || res.Outcome != OutcomeRollbackFailed {
+		t.Errorf("restore failure reported as RolledBack=%v Outcome=%q, want false/%q",
+			res.RolledBack, res.Outcome, OutcomeRollbackFailed)
 	}
-	// The container-level rollback (rename old back, start old) should
-	// still have been attempted.
+	// The old container is renamed back but must not be started.
 	if !containsOp(fd.ops, "rename:old-id->app") {
-		t.Errorf("container-level rollback skipped after snapshot-restore failure\nops: %v", fd.ops)
+		t.Errorf("old container not renamed back after snapshot-restore failure\nops: %v", fd.ops)
+	}
+	if containsOp(fd.ops, "start:old-id") {
+		t.Errorf("old container started on un-restored data\nops: %v", fd.ops)
 	}
 }
 
@@ -477,14 +500,13 @@ func TestApply_RollbackOnStartFailure(t *testing.T) {
 	}
 	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 	// First start (the new container) fails; second start (the old one,
-	// during rollback) is also configured to fail because failurePoints is
-	// shared. That's fine — the test asserts the rollback sequence is
-	// attempted, not that it succeeded.
+	// during rollback) also fails because failurePoints is shared. The
+	// rollback sequence is attempted, and reported as failed, not clean.
 	if res.Err == nil {
 		t.Fatal("expected error when start fails")
 	}
-	if !res.RolledBack {
-		t.Error("expected RolledBack=true")
+	if res.RolledBack || res.Outcome != OutcomeRollbackFailed {
+		t.Errorf("RolledBack=%v Outcome=%q, want false/%q", res.RolledBack, res.Outcome, OutcomeRollbackFailed)
 	}
 	// The rename-back attempt must be present.
 	if !containsOp(fd.ops, "rename:old-id->app") {
@@ -806,4 +828,39 @@ func containsOp(ops []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// The create config is built from the old image's config before the old
+// container is touched; if that image cannot be inspected the update aborts
+// with the old container still running (U10b, fail closed).
+func TestApply_OldImageUnavailable_AbortsBeforeStop(t *testing.T) {
+	cases := map[string]func(*fakeDocker){
+		"inspect error": func(f *fakeDocker) { f.failurePoints = map[string]error{"inspect-image": errors.New("boom")} },
+		"image missing": func(f *fakeDocker) { f.missingImage = true },
+		"no image id":   func(f *fakeDocker) { f.containers["old-id"].Image = "" },
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{
+				"old-id": sampleInspect("old-id", "sonarr", "lscr.io/linuxserver/sonarr:4.0.10-ls45"),
+			}}
+			setup(fd)
+			u := &Updater{Docker: fd}
+			res := u.ApplyWithOptions(context.Background(), "old-id", "lscr.io/linuxserver/sonarr:4.0.11-ls47", ApplyOptions{})
+			if res.Err == nil || !strings.Contains(res.Err.Error(), "build create config") {
+				t.Fatalf("Err = %v, want build create config failure", res.Err)
+			}
+			if res.RolledBack {
+				t.Error("RolledBack = true; nothing was changed so nothing should roll back")
+			}
+			if res.Outcome != OutcomeFailed {
+				t.Errorf("Outcome = %q, want %q (nothing was touched)", res.Outcome, OutcomeFailed)
+			}
+			for _, op := range fd.ops {
+				if strings.HasPrefix(op, "pull:") || strings.HasPrefix(op, "stop:") || strings.HasPrefix(op, "rename:") || strings.HasPrefix(op, "create:") {
+					t.Errorf("mutating op %q ran; ops: %v", op, fd.ops)
+				}
+			}
+		})
+	}
 }

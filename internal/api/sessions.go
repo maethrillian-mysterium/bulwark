@@ -108,6 +108,10 @@ func (s *SessionScheme) now() time.Time {
 // Bulwark should also set X-Forwarded-Proto and trust it (operator's
 // responsibility to configure their proxy).
 func (s *SessionScheme) BuildCookie(value string, expires time.Time, secure bool) *http.Cookie {
+	// #nosec G124 -- Secure is per-request by design (isSecureRequest: TLS or
+	// X-Forwarded-Proto https). Hard-coding true would make browsers drop the
+	// cookie on plain-HTTP deployments and break login; a spoofed header can
+	// only make it stricter. HttpOnly and SameSite=Lax are unconditional.
 	return &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    value,
@@ -122,14 +126,18 @@ func (s *SessionScheme) BuildCookie(value string, expires time.Time, secure bool
 
 // ClearCookie returns a deletion cookie — same name, empty value,
 // MaxAge=-1. Set this in the response to a logout request so the
-// browser drops its copy.
-func ClearCookie() *http.Cookie {
+// browser drops its copy. secure mirrors BuildCookie (pass
+// isSecureRequest(r)) so the deletion carries the same attributes as the
+// cookie it replaces.
+func ClearCookie(secure bool) *http.Cookie {
+	// #nosec G124 -- same per-request Secure as BuildCookie, for the same reason.
 	return &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 	}
 }

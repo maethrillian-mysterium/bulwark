@@ -3,11 +3,15 @@ package notifier
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -154,5 +158,185 @@ func TestTitleFor_VariesByRiskAndAction(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestEvent_IsFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		e    Event
+		want bool
+	}{
+		{"rolled back", Event{Action: types.ActionRolledBack, Risk: types.RiskSafe}, true},
+		{"apply failed", Event{Action: types.ActionFailed, Risk: types.RiskSafe}, true},
+		{"trust-gate blocked SAFE", Event{Action: types.ActionBlocked, Risk: types.RiskSafe}, true},
+		{"trust-gate blocked REVIEW", Event{Action: types.ActionBlocked, Risk: types.RiskReview}, true},
+		{"BREAKING classification is not a failure", Event{Action: types.ActionBlocked, Risk: types.RiskBreaking}, false},
+		{"auto-updated", Event{Action: types.ActionAutoUpdated, Risk: types.RiskSafe}, false},
+		{"needs review", Event{Action: types.ActionNeedsReview, Risk: types.RiskSafe}, false},
+		{"stack skipped", Event{Action: types.ActionStackSkipped, Risk: types.RiskSafe}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.e.IsFailure(); got != tc.want {
+			t.Errorf("%s: IsFailure() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDispatcher_FailureBypassesMinLevel(t *testing.T) {
+	n := &fakeNotifier{name: "review-only", min: types.RiskReview}
+	d := NewDispatcher([]Notifier{n}, nil, 0)
+	events := []Event{
+		{Container: "failed", Risk: types.RiskSafe, Action: types.ActionFailed},
+		{Container: "rolledback", Risk: types.RiskSafe, Action: types.ActionRolledBack},
+		{Container: "gate", Risk: types.RiskSafe, Action: types.ActionBlocked},
+		{Container: "routine", Risk: types.RiskSafe, Action: types.ActionAutoUpdated},
+	}
+	res := d.Dispatch(context.Background(), events)
+	if res[0].Sent != 3 || res[0].Skipped != 1 {
+		t.Fatalf("sent=%d skipped=%d, want 3/1 (routine SAFE must still be filtered)", res[0].Sent, res[0].Skipped)
+	}
+	for _, e := range n.gotEvts {
+		if e.Container == "routine" {
+			t.Errorf("routine SAFE success leaked past min_level")
+		}
+	}
+}
+
+func TestTitleFor_TrustGateBlockNotCalledBreaking(t *testing.T) {
+	got := titleFor(Event{Container: "web", Risk: types.RiskSafe, Action: types.ActionBlocked})
+	if strings.Contains(got, "BREAKING") {
+		t.Errorf("trust-gate block title %q must not say BREAKING", got)
+	}
+	if !strings.Contains(got, "held, not applied") {
+		t.Errorf("title %q should say the update was held and not applied", got)
+	}
+	if f := titleFor(Event{Container: "web", Risk: types.RiskSafe, Action: types.ActionFailed}); !strings.Contains(f, "FAILED") {
+		t.Errorf("failed title %q", f)
+	}
+}
+
+func TestFailureReason_ScrubsAndTruncates(t *testing.T) {
+	if FailureReason(nil) != "" {
+		t.Error("nil error should give empty reason")
+	}
+	err := errors.New("pull: GET https://u:hunter2@example.com/v2/x?token=abc123&x=1 failed\npassword=s3cret")
+	got := FailureReason(err)
+	for _, bad := range []string{"hunter2", "abc123", "s3cret", "\n"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("reason %q leaks/contains %q", got, bad)
+		}
+	}
+	long := FailureReason(errors.New(strings.Repeat("x", 1000)))
+	if len(long) > 320 {
+		t.Errorf("reason not truncated: %d", len(long))
+	}
+}
+
+func TestFailureReason_MasksSecretForms(t *testing.T) {
+	cases := []struct {
+		name, in string
+		leaks    []string
+	}{
+		{"access_token", "denied access_token=SECRETVAL1 now", []string{"SECRETVAL1"}},
+		{"client_secret", "client_secret=SECRETVAL2", []string{"SECRETVAL2"}},
+		{"env password", "REGISTRY_PASSWORD=SECRETVAL3 bad", []string{"SECRETVAL3"}},
+		{"bearer", "Authorization: Bearer SECRETVAL4", []string{"SECRETVAL4"}},
+		{"basic", "Authorization: Basic SECRETVAL5", []string{"SECRETVAL5"}},
+		{"json password", `body {"password":"SECRETVAL6","user":"x"}`, []string{"SECRETVAL6"}},
+		{"x-api-key", "x-api-key: SECRETVAL7", []string{"SECRETVAL7"}},
+		{"amz signature", "X-Amz-Signature=SECRETVAL8", []string{"SECRETVAL8"}},
+		{"userinfo with at", "GET https://user:p" + "@ss" + "@registry.example.com/v2/ failed", []string{"p" + "@ss", "ss" + "@", "user:"}},
+		{"token scheme", "Authorization: Token SECRETVAL10", []string{"SECRETVAL10"}},
+		{"proxy digest", `Proxy-Authorization: Digest username="u", response="SECRETVAL11"`, []string{"SECRETVAL11"}},
+		{"single quoted", "token='SECRETVAL12' failed", []string{"SECRETVAL12"}},
+		{"cookie", "Cookie: session=SECRETVAL13; other=SECRETVAL13b", []string{"SECRETVAL13", "SECRETVAL13b"}},
+		{"set-cookie", "Set-Cookie: sid=SECRETVAL14; Path=/", []string{"SECRETVAL14"}},
+		{"x-registry-auth", "X-Registry-Auth: SECRETVAL14b", []string{"SECRETVAL14b"}},
+		{"docker -p", "docker login -u u -p SECRETVAL15 registry.example.com", []string{"SECRETVAL15"}},
+		{"--password", "docker login --password SECRETVAL16", []string{"SECRETVAL16"}},
+		{"password space", "login failed password SECRETVAL17", []string{"SECRETVAL17"}},
+		{"refresh_token", "refresh_token=SECRETVAL18", []string{"SECRETVAL18"}},
+		{"api_key", "api_key=" + "SECRETVAL19 apikey=" + "SECRETVAL20", []string{"SECRETVAL19", "SECRETVAL20"}},
+		{"env token", "GITHUB_TOKEN=SECRETVAL21", []string{"SECRETVAL21"}},
+		{"query token", "GET https://registry.example.com/v2/?token=SECRETVAL9&foo=bar", []string{"SECRETVAL9"}},
+		{"identitytoken json", `{"identitytoken":"SECRETVAL22"}`, []string{"SECRETVAL22"}},
+		{"passphrase", "cosign passphrase=SECRETVAL23", []string{"SECRETVAL23"}},
+		{"sas sig", "GET https://blob.example.com/x?sv=1&sig=SECRETVAL24&se=2", []string{"SECRETVAL24"}},
+	}
+	for _, c := range cases {
+		got := FailureReason(errors.New(c.in))
+		for _, l := range c.leaks {
+			if strings.Contains(got, l) {
+				t.Errorf("%s: %q leaks %q", c.name, got, l)
+			}
+		}
+	}
+	if got := FailureReason(errors.New("GET https://registry.example.com/v2/?token=ZZ&foo=bar")); !strings.Contains(got, "foo=bar") || !strings.Contains(got, "registry.example.com") {
+		t.Errorf("non-secret query text lost: %q", got)
+	}
+	for _, keep := range []string{"pull registry.example.com/app:1.2 failed", "context deadline exceeded",
+		"unauthorized: authentication required",
+		"unauthorized: incorrect username or password",
+		"failed to authorize: failed to fetch oauth token: unexpected status: 401 Unauthorized",
+		"health check failed: monkey: exit 1",
+		"verify: key: /etc/bulwark/cosign.pub not found",
+		"tests passed: 3",
+		"denied: requested access to the resource is denied",
+		"manifest unknown"} {
+		if got := FailureReason(errors.New(keep)); got != keep {
+			t.Errorf("benign text altered: %q -> %q", keep, got)
+		}
+	}
+}
+
+func TestFailureStyling_AllChannels(t *testing.T) {
+	for _, e := range []Event{
+		{Container: "web", Risk: types.RiskSafe, Action: types.ActionFailed},
+		{Container: "web", Risk: types.RiskSafe, Action: types.ActionRolledBack},
+		{Container: "web", Risk: types.RiskSafe, Action: types.ActionBlocked},
+	} {
+		if p := ntfyPriorityFor(e); p < 4 {
+			t.Errorf("ntfy priority %d for %v", p, e.Action)
+		}
+		if tg := ntfyTagsFor(e); len(tg) != 1 || (tg[0] != "warning" && tg[0] != "rotating_light") {
+			t.Errorf("ntfy tags %v for %v", tg, e.Action)
+		}
+		if embedFor(e)["color"] != colorBreaking {
+			t.Errorf("discord colour for %v", e.Action)
+		}
+		if got := fmt.Sprint(teamsAttachment(e)); !strings.Contains(got, "attention") || strings.Contains(got, "good") {
+			t.Errorf("teams attachment styling for %v: %s", e.Action, got)
+		}
+		cap := &capturedMail{}
+		sn, err := NewSMTP(config.SMTPConfig{Host: "smtp.example.com", Port: 587, From: "b@example.com", To: []string{"a@example.com"}}, types.RiskSafe, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sn.Send = captureSend(cap)
+		if err := sn.Notify(context.Background(), []Event{e}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(cap.Message, "#c0392b") {
+			t.Errorf("smtp message for %v lacks alert colour", e.Action)
+		}
+		sl, err := NewSlack("https://hooks.example.com/x", "", types.RiskSafe, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprint(sl.payload([]Event{e})); strings.Contains(got, "SAFE") || !strings.Contains(got, "BREAKING") {
+			t.Errorf("slack badge for %v: %s", e.Action, got)
+		}
+	}
+	ok := Event{Risk: types.RiskSafe, Action: types.ActionAutoUpdated}
+	if embedFor(ok)["color"] != colorSafe {
+		t.Error("routine success must keep risk colour")
+	}
+}
+
+func TestFailureReason_TruncatesOnRuneBoundary(t *testing.T) {
+	got := FailureReason(errors.New(strings.Repeat("a", 299) + strings.Repeat("é", 10)))
+	if !utf8.ValidString(got) {
+		t.Errorf("truncated reason is not valid UTF-8: %q", got)
 	}
 }

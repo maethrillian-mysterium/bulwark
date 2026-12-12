@@ -166,7 +166,7 @@ func ntfyBodyFor(e Event) string {
 // was REVIEW.
 func ntfyPriorityFor(e Event) int {
 	switch e.Action {
-	case types.ActionRolledBack, types.ActionBlocked:
+	case types.ActionRolledBack, types.ActionBlocked, types.ActionFailed:
 		return 5
 	case types.ActionStackSkipped, types.ActionNeedsReview:
 		return 4
@@ -194,7 +194,7 @@ func ntfyTagsFor(e Event) []string {
 		return []string{"rotating_light"}
 	case types.ActionStackSkipped:
 		return []string{"warning"}
-	case types.ActionBlocked:
+	case types.ActionBlocked, types.ActionFailed:
 		return []string{"rotating_light"}
 	}
 	switch e.Risk {

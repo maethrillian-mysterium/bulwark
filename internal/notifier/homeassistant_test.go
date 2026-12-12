@@ -227,3 +227,72 @@ func TestHomeAssistant_NonOKReturnsError(t *testing.T) {
 		t.Errorf("err missing status %q", err)
 	}
 }
+
+func TestHomeAssistant_FailureDeliveredEvenWhenRollbackCategoryAllOff(t *testing.T) {
+	srv, calls, mu := newHAServer(t, 200)
+	n, err := NewHomeAssistant(config.HAConfig{
+		URL: srv.URL, Token: "tok",
+		Review:   config.HANotifyLevel{Push: true},
+		Rollback: config.HANotifyLevel{}, // user turned the rollback category fully off
+	}, "ha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := []Event{
+		{Container: "a", Risk: types.RiskSafe, Action: types.ActionRolledBack},
+		{Container: "b", Risk: types.RiskSafe, Action: types.ActionFailed},
+		{Container: "c", Risk: types.RiskSafe, Action: types.ActionBlocked},
+	}
+	if err := n.Notify(context.Background(), events); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*calls) != 3 {
+		t.Fatalf("calls = %d, want 3 (one persistent_notification per failure)", len(*calls))
+	}
+	for _, c := range *calls {
+		if c.Service != "persistent_notification" {
+			t.Errorf("fallback service = %q, want persistent_notification", c.Service)
+		}
+	}
+}
+
+func TestHomeAssistant_FailedApplyUsesRollbackCategory(t *testing.T) {
+	srv, calls, mu := newHAServer(t, 200)
+	n, err := NewHomeAssistant(config.HAConfig{
+		URL: srv.URL, Token: "tok",
+		Safe:     config.HANotifyLevel{Persistent: true},
+		Rollback: config.HANotifyLevel{Push: true, Critical: true},
+	}, "ha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Notify(context.Background(), []Event{{Container: "b", Risk: types.RiskSafe, Action: types.ActionFailed}}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*calls) != 1 || (*calls)[0].Service != "notify" {
+		t.Fatalf("calls = %+v, want a single push via the Rollback category", *calls)
+	}
+}
+
+func TestHomeAssistant_RoutineSafeStillRespectsCategory(t *testing.T) {
+	srv, calls, mu := newHAServer(t, 200)
+	n, err := NewHomeAssistant(config.HAConfig{
+		URL: srv.URL, Token: "tok",
+		Rollback: config.HANotifyLevel{Push: true},
+	}, "ha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Notify(context.Background(), []Event{{Container: "a", Risk: types.RiskSafe, Action: types.ActionAutoUpdated}}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*calls) != 0 {
+		t.Fatalf("routine SAFE with Safe category off must stay silent; calls = %d", len(*calls))
+	}
+}

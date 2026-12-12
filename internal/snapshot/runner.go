@@ -2,7 +2,6 @@ package snapshot
 
 import (
 	"context"
-	"fmt"
 	"os/exec"
 	"strings"
 	"sync"
@@ -20,19 +19,18 @@ type Runner interface {
 type ExecRunner struct{}
 
 // Run invokes name with args and returns combined stdout. On non-zero exit,
-// the error message includes both the underlying error and stderr.
+// the error message includes the command line and stderr, both with
+// credentials redacted (see redactArgs). The stdout returned alongside an
+// error is NOT scrubbed: callers must not log or surface it.
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	// #nosec G204 -- every production caller passes a constant program name
+	// (zfs, btrfs, mkdir, mv, ls, restic; see the backends in this package),
+	// and exec passes args as argv with no shell, so there is no command
+	// injection. name is a parameter only so FakeRunner can stand in.
 	cmd := exec.CommandContext(ctx, name, args...)
 	out, err := cmd.Output()
 	if err != nil {
-		var stderr string
-		if ee, ok := err.(*exec.ExitError); ok {
-			stderr = strings.TrimSpace(string(ee.Stderr))
-		}
-		if stderr != "" {
-			return out, fmt.Errorf("%s %s: %w — %s", name, strings.Join(args, " "), err, stderr)
-		}
-		return out, fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+		return out, redactedRunError(name, args, err)
 	}
 	return out, nil
 }

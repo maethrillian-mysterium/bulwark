@@ -97,7 +97,7 @@ func (d *DiscordNotifier) send(ctx context.Context, events []Event) error {
 func embedFor(e Event) map[string]any {
 	embed := map[string]any{
 		"title": titleFor(e),
-		"color": colorFor(e.Risk),
+		"color": colorFor(e.alertRisk()),
 	}
 	if e.ReleaseURL != "" {
 		embed["url"] = e.ReleaseURL

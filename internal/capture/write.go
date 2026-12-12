@@ -68,10 +68,21 @@ func (s *ComposeSource) backup(path string, data []byte) (string, error) {
 		dir = filepath.Join(filepath.Dir(path), ".bulwark-pin-backups")
 	}
 	bdir := filepath.Join(dir, stackName(path))
+	// Fail closed if the per-stack directory escapes the backup root. stackName
+	// is the compose file's parent directory name, which is ".." for a relative
+	// path such as "../docker-compose.yml"; joining that would write the backup
+	// beside, not inside, BackupDir.
+	if rel, err := filepath.Rel(dir, bdir); err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("capture: refusing backup of %s: stack dir %q escapes backup root %s", path, stackName(path), dir)
+	}
 	if err := os.MkdirAll(bdir, 0o750); err != nil {
 		return "", fmt.Errorf("capture: backup dir %s: %w", bdir, err)
 	}
 	bpath := filepath.Join(bdir, time.Now().UTC().Format("20060102T150405Z")+"-"+filepath.Base(path))
+	// #nosec G703 -- bpath is confined above: bdir is checked (lexically) to
+	// sit strictly inside the backup root (BackupDir, or the directory beside
+	// the operator-configured compose file), and the file name is a timestamp
+	// plus filepath.Base of the compose path (one component, no separators).
 	if err := os.WriteFile(bpath, data, 0o600); err != nil {
 		return "", fmt.Errorf("capture: write backup %s: %w", bpath, err)
 	}

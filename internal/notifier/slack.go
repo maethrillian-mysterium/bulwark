@@ -110,7 +110,7 @@ func (s *SlackNotifier) payload(events []Event) map[string]any {
 		}
 		fields = append(fields, map[string]any{
 			"type": "mrkdwn",
-			"text": fmt.Sprintf("*Risk:*\n%s (%s)", riskBadge(e.Risk), e.Kind),
+			"text": fmt.Sprintf("*Risk:*\n%s (%s)", riskBadge(e.alertRisk()), e.Kind),
 		})
 		blocks = append(blocks, map[string]any{
 			"type":   "section",

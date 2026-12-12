@@ -191,3 +191,22 @@ func TestCronSchedule_NilSafe(t *testing.T) {
 		t.Error("nil Next should return zero time")
 	}
 }
+
+// TestParseCron_FieldBoundaries pins the highest value of every field after
+// the bitmask fields were widened to uint64 (gosec G115 triage): each bound
+// must still match, and one past it must still be rejected.
+func TestParseCron_FieldBoundaries(t *testing.T) {
+	c, err := ParseCron("59 23 31 12 6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2022-12-31 23:59 UTC is a Saturday (weekday 6).
+	if !c.Match(time.Date(2022, 12, 31, 23, 59, 0, 0, time.UTC)) {
+		t.Error("59 23 31 12 6 should match Sat 2022-12-31 23:59")
+	}
+	for _, bad := range []string{"60 * * * *", "* 24 * * *", "* * 32 * *", "* * * 13 *", "* * * * 7"} {
+		if _, err := ParseCron(bad); err == nil {
+			t.Errorf("ParseCron(%q) succeeded; want out-of-range error", bad)
+		}
+	}
+}

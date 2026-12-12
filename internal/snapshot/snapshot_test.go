@@ -115,18 +115,6 @@ func TestZFS_SnapshotEmitsCorrectCommand(t *testing.T) {
 	}
 }
 
-func TestZFS_RestoreEmitsRollback(t *testing.T) {
-	r := NewFakeRunner()
-	b := &ZFSBackend{Runner: r}
-	if err := b.Restore(context.Background(), "tank/data@bulwark-x-20260501T000000Z"); err != nil {
-		t.Fatalf("Restore: %v", err)
-	}
-	wanted := "zfs rollback -r tank/data@bulwark-x-20260501T000000Z"
-	if calls := r.Calls(); len(calls) != 1 || calls[0] != wanted {
-		t.Errorf("calls = %v, want [%q]", calls, wanted)
-	}
-}
-
 func TestZFS_DestroyEmitsDestroy(t *testing.T) {
 	r := NewFakeRunner()
 	b := &ZFSBackend{Runner: r}

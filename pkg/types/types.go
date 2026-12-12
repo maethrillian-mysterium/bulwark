@@ -391,6 +391,9 @@ const (
 	ActionRolledBack
 	ActionSkipped
 	ActionStackSkipped
+	// ActionFailed: an apply attempt failed and was NOT rolled back.
+	// Appended last so the iota values of the constants above never change.
+	ActionFailed
 )
 
 func (a UpdateAction) String() string {
@@ -407,6 +410,8 @@ func (a UpdateAction) String() string {
 		return "skipped"
 	case ActionStackSkipped:
 		return "stack-skipped"
+	case ActionFailed:
+		return "failed"
 	default:
 		return "unknown"
 	}

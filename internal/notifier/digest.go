@@ -67,8 +67,9 @@ func (b *DigestBuffer) Len() int {
 //
 //   - BREAKING risk: operators expect to know about manual-intervention
 //     items in real time; rolling them into a digest defeats the purpose.
-//   - Action == ActionRolledBack: a rollback means an apply attempt
-//     went sideways — needs eyes now.
+//   - Failure-class events (Event.IsFailure: rolled back, apply failed,
+//     trust-gate blocked): an apply attempt went sideways — needs eyes
+//     now, so these are never deferred into a digest.
 //   - Action == ActionStackSkipped: knock-on consequence of a
 //     stack-mate failure; same urgency as a rollback.
 //   - Synthetic: `bulwark notify-test` events bypass digest queueing
@@ -81,7 +82,7 @@ func IsUrgent(e Event) bool {
 	if e.Risk == types.RiskBreaking {
 		return true
 	}
-	if e.Action == types.ActionRolledBack || e.Action == types.ActionStackSkipped {
+	if e.IsFailure() || e.Action == types.ActionStackSkipped {
 		return true
 	}
 	return false
