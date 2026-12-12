@@ -857,6 +857,10 @@ Bulwark never updates its own container, with or without the
 would cut the update off half way. It finds its own container from
 `/proc/self/mountinfo` (or the cgroup, or a short-ID hostname) and holds
 any update for it, so you still hear that a new version exists.
+If you keep the label, record it once
+(`docker exec bulwark bulwark labels trust --data-dir /data bulwark bulwark.enable=false`),
+or bulwark reports it as an unrecorded trust label on every scan; see
+[label-provenance.md](label-provenance.md).
 
 ## Interrupted updates
 

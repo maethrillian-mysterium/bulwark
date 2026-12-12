@@ -72,6 +72,13 @@ type Scanner struct {
 	// Logger receives one Warn per container per scan for unusable bulwark.*
 	// labels. Optional; defaults to slog.Default().
 	Logger *slog.Logger
+
+	// TrustedLabels returns the operator's record of trust labels for a
+	// container name (configstore.Store.TrustedLabels). A trust label
+	// (docker.IsTrustLabel) is honoured only while its value matches this
+	// record. nil means nothing is recorded: every trust label is ignored
+	// and the container held (fail closed).
+	TrustedLabels func(name string) map[string]string
 }
 
 // Result is the per-container outcome of a scan.
@@ -175,7 +182,8 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	// labels its publisher baked in are dropped before anything reads them.
 	// Every downstream consumer (opt-out, risk, hooks, snapshot, the verify
 	// gate's break-glass) reads r.Container.Labels, so they only ever see
-	// operator-set values.
+	// operator-set values. A trust label must then also match the operator's
+	// record (TrustedLabels) below.
 	var insp *docker.ImageInspect
 	if c.ImageID != "" {
 		if got, err := s.Docker.InspectImage(ctx, c.ImageID); err == nil {
@@ -213,6 +221,22 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			c.Labels = kept
 		}
 	}
+	// Label provenance (U10l): a trust label that survived the image check
+	// may still have been copied from an EARLIER image by another tool, so
+	// it is honoured only when it matches the operator's record.
+	var recorded map[string]string
+	if s.TrustedLabels != nil {
+		recorded = s.TrustedLabels(c.Name)
+	}
+	enableUnrecorded, enableUnrecordedTrue := false, false
+	if rec := docker.RecordedLabels(c.Labels, recorded); len(rec.Removed) > 0 {
+		enableUnrecorded = slices.Contains(rec.Removed, "bulwark.enable")
+		enableUnrecordedTrue = enableUnrecorded && docker.EnablesTrue(c.Labels["bulwark.enable"])
+		c.Labels = rec.Labels
+		labelSourceProblems = append(labelSourceProblems, rec.Problems...)
+		s.logger().Warn("scan: ignoring trust label(s) not recorded as operator-set; record them with \"bulwark labels trust\"",
+			"container", c.Name, "labels", strings.Join(rec.Removed, ","))
+	}
 	r := Result{Container: c, ImageBakedLabels: imageBaked}
 
 	overrides := docker.ParseLabels(c.Labels)
@@ -242,12 +266,31 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			overrides.Problems = append(overrides.Problems, "opt-in mode: bulwark.enable could not be verified as operator-set (running image could not be inspected)")
 		case hasEnableProblem(overrides.Problems):
 			// ParseLabels already reported the bad value; hold it.
+		case enableUnrecorded && !enableUnrecordedTrue:
+			// An unrecorded enable that is not a plain opt-in (a typo, or
+			// "false") holds, like every other dropped trust label: the
+			// operator sees it rather than the container vanishing. The
+			// problem is stated here too, so the hold does not depend on
+			// RecordedLabels having reported it.
+			overrides.Problems = append(overrides.Problems, "opt-in mode: bulwark.enable is not recorded as operator-set, so the container is not opted in")
 		default:
 			r.Skipped = true
 			r.SkipReason = "opt-in mode: container lacks an operator-set bulwark.enable=true"
-			if slices.Contains(imageBaked, "bulwark.enable") {
-				r.SkipReason += " (the image bakes one in, which is ignored; set a different spelling such as \"yes\" on the container)"
+			switch {
+			case slices.Contains(imageBaked, "bulwark.enable"):
+				r.SkipReason += " (the image bakes one in, which is ignored; set a different spelling such as \"yes\" on the container and record it with \"bulwark labels trust\")"
+			case enableUnrecorded:
+				// An opt-in another tool may have copied from an earlier
+				// image must not manage the container (U10l).
+				r.SkipReason += " (bulwark.enable is set but not recorded as operator-set; if you set it, record it with \"bulwark labels trust --data-dir <dir> <container> bulwark.enable=<value>\")"
 			}
+			return r
+		}
+		// Invariant: in opt-in mode a container that did not opt in is
+		// either skipped above or held here; it is never managed.
+		if len(overrides.Problems) == 0 {
+			r.Skipped = true
+			r.SkipReason = "opt-in mode: container lacks an operator-set bulwark.enable=true"
 			return r
 		}
 	}

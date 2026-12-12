@@ -353,6 +353,9 @@ Flags:`)
 		if dockerClient == nil {
 			return nil
 		}
+		// Re-read the config store first, so this cycle sees the current
+		// trust-label record and any settings another process saved.
+		trusted := daemonTrustedLabels(configStore, logger)
 		// Build the effective config for this scan by layering the
 		// UI-managed settings overrides on top of the yaml-loaded base.
 		// Read from the configstore here (rather than caching the merged
@@ -378,15 +381,16 @@ Flags:`)
 			}
 		}
 		scn := &scanner.Scanner{
-			Logger:       logger,
-			Docker:       dockerClient,
-			Registry:     regClient,
-			Notes:        notesFetcher,
-			Classifier:   classifier.New(effectiveClassifier),
-			Config:       effective,
-			Concurrency:  *concurrency,
-			CVE:          cveSource,
-			CVEThreshold: cveThreshold,
+			Logger:        logger,
+			Docker:        dockerClient,
+			Registry:      regClient,
+			Notes:         notesFetcher,
+			Classifier:    classifier.New(effectiveClassifier),
+			Config:        effective,
+			Concurrency:   *concurrency,
+			CVE:           cveSource,
+			CVEThreshold:  cveThreshold,
+			TrustedLabels: trusted,
 		}
 		// snapshotOverrides lets the apply pipeline read per-container
 		// UI overrides from the configstore. A nil configstore yields

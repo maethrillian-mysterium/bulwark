@@ -82,6 +82,9 @@ type Runner interface {
 // ErrHookOutsideRoot. This is the defense against a compromised compose file
 // injecting a malicious path via the `bulwark.hook.*` labels: the operator
 // decides up-front where hooks live and label-supplied paths can't escape it.
+// Which hook runs at all is decided before the runner: a bulwark.hook.* label
+// reaches it only when the image did not bake it in and the operator recorded
+// it ("bulwark labels trust"; see docker.RecordedLabels).
 //
 // An empty HooksRoot means DefaultHooksRoot. There is no "any path" mode: a
 // hook can never name an arbitrary executable inside bulwark's container.

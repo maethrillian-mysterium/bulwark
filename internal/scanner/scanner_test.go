@@ -167,6 +167,7 @@ func TestScan_LabelEnableFalse_Skipped(t *testing.T) {
 	}
 	fr := &fakeRegistry{}
 	s := newScanner(t, fd, fr, nil)
+	s.TrustedLabels = func(string) map[string]string { return map[string]string{"bulwark.enable": "false"} }
 	results, _ := s.Scan(context.Background(), false)
 	if !results[0].Skipped || !contains(results[0].SkipReason, "bulwark.enable") {
 		t.Errorf("expected skip with bulwark.enable reason, got %+v", results[0])
@@ -492,5 +493,52 @@ func TestScan_ExcludedContainer_NoLabelWarning(t *testing.T) {
 	}
 	if contains(logs.String(), "unusable bulwark label") {
 		t.Errorf("excluded container warned: %q", logs.String())
+	}
+}
+
+// U10l: with no trust-label record (nil lookup), a hook label that the image
+// did not bake in is still ignored and the container held; with a matching
+// record it is honoured.
+func TestScan_TrustLabelNeedsRecord(t *testing.T) {
+	mk := func() *fakeDocker {
+		return &fakeDocker{
+			containers: []docker.Container{{
+				ID: "c1", Name: "db", Image: "ghcr.io/owner/db:1.2.3", ImageID: "sha256:local",
+				Labels: map[string]string{"bulwark.hook.pre-update": "/hooks/dump.sh"},
+			}},
+			images: map[string]*docker.ImageInspect{
+				"sha256:local": {RepoDigests: []string{"ghcr.io/owner/db@sha256:old"}},
+			},
+		}
+	}
+	fr := &fakeRegistry{digests: map[string]string{"ghcr.io/owner/db:1.2.3": "sha256:new"}}
+
+	s := newScanner(t, mk(), fr, nil)
+	results, err := s.Scan(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := results[0]
+	if _, kept := r.Container.Labels["bulwark.hook.pre-update"]; kept {
+		t.Fatal("an unrecorded hook label must be dropped")
+	}
+	if len(r.LabelProblems) != 1 || r.Assessment == nil || r.Assessment.Level < types.RiskReview {
+		t.Fatalf("an unrecorded hook must hold the container; problems=%v assessment=%+v", r.LabelProblems, r.Assessment)
+	}
+
+	s = newScanner(t, mk(), fr, nil)
+	s.TrustedLabels = func(name string) map[string]string {
+		if name != "db" {
+			return nil
+		}
+		return map[string]string{"bulwark.hook.pre-update": "/hooks/dump.sh"}
+	}
+	results, err = s.Scan(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = results[0]
+	if r.Container.Labels["bulwark.hook.pre-update"] != "/hooks/dump.sh" || len(r.LabelProblems) != 0 {
+		t.Fatalf("a recorded hook label must be honoured; labels=%v problems=%v", r.Container.Labels, r.LabelProblems)
 	}
 }

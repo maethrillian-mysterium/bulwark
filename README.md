@@ -305,6 +305,7 @@ volume mount; rootless Docker and Podman remap container uids and may need no
 | `check`           | Resolve registry digests, fetch release notes, and classify one update. |
 | `classify`        | Classify a hypothetical update offline (semver only, no network).       |
 | `queue`           | Inspect / approve / reject pending REVIEW updates.                      |
+| `labels`          | Record, list or revoke trust labels (hooks, snapshot, opt-out, break-glass); see [docs/label-provenance.md](docs/label-provenance.md). |
 | `history`         | Inspect and manage persistent scan history & dedup state.              |
 | `audit`           | Tail the append-only audit log of decisions, applies, and rollbacks.   |
 | `snapshot`        | List / restore / prune filesystem snapshots.                           |
