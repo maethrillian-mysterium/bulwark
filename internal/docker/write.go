@@ -334,6 +334,13 @@ func NewCreateConfigFromInspect(insp *ContainerInspect, oldImage *ImageInspect, 
 	if err := subtractImageDefaults(cfg, imgCfg, hostCfg); err != nil {
 		return CreateContainerConfig{}, err
 	}
+	if usesContainerNetwork(hostCfg) {
+		// The engine refuses these on a container that joins another's
+		// network namespace; inspect fills Hostname with the parent's id.
+		for _, k := range []string{"Hostname", "Domainname", "ExposedPorts", "MacAddress"} {
+			delete(cfg, k)
+		}
+	}
 	imgBytes, err := json.Marshal(newImage)
 	if err != nil {
 		return CreateContainerConfig{}, fmt.Errorf("docker: encode image: %w", err)
@@ -883,4 +890,14 @@ func (c *Client) expectNoBody(ctx context.Context, method, path string, expected
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 	return fmt.Errorf("docker: %s %s: %s — %s", method, path, resp.Status, strings.TrimSpace(string(body)))
+}
+
+// usesContainerNetwork reports whether HostConfig.NetworkMode joins another
+// container's network namespace ("container:<id or name>").
+func usesContainerNetwork(hostCfg map[string]json.RawMessage) bool {
+	var mode string
+	if raw, ok := hostCfg["NetworkMode"]; ok {
+		_ = json.Unmarshal(raw, &mode)
+	}
+	return strings.HasPrefix(mode, "container:")
 }
