@@ -139,6 +139,9 @@ func TestTryRunFilteredSharesTheCycleLock(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- scans.TryRunFiltered(context.Background(), f) }()
 	<-started
+	if !scans.Running() {
+		t.Fatal("Running must report the held cycle lock")
+	}
 	if err := scans.TryRun(context.Background()); err != errScanRunning {
 		t.Fatalf("a manual trigger during a filtered cycle must be refused, got %v", err)
 	}
@@ -148,6 +151,9 @@ func TestTryRunFilteredSharesTheCycleLock(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+	if scans.Running() {
+		t.Fatal("Running must be false once the cycle ends")
 	}
 	if got == nil || len(got.Selectors) != 1 {
 		t.Fatalf("filter not threaded to the job: %+v", got)

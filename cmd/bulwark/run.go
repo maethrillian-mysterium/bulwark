@@ -588,6 +588,7 @@ Flags:`)
 		TriggerScan:      scans.TryRun, // POST /api/v1/scans queue-jumps the next periodic firing; skipped while a scan runs
 		// POST /api/v1/scans?image=...: same cycle, apply limited to matching containers.
 		TriggerScanFiltered: scans.TryRunFiltered,
+		ScanRunning:         scans.Running,
 		Dispatcher:          dispatcher,
 		Registry:            notifierRegistry,
 		LoadedConfig:        loaded,
@@ -1035,6 +1036,10 @@ func (s *serializedScans) Run(ctx context.Context) error {
 	defer func() { <-s.sem }()
 	return s.job(ctx, nil)
 }
+
+// Running reports whether a cycle holds the lock right now (a probe: the
+// answer can be stale by the time the caller acts on it).
+func (s *serializedScans) Running() bool { return len(s.sem) == cap(s.sem) }
 
 // TryRun runs a cycle only when none is running (a manual trigger): the
 // running cycle is already current, and queueing triggers behind it would

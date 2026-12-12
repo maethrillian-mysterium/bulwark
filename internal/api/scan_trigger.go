@@ -116,6 +116,12 @@ func (h *StateHandler) postScanFiltered(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusNotImplemented, errEnvelope(errors.New("per-image scan trigger not configured")))
 		return
 	}
+	if h.ScanRunning != nil && h.ScanRunning() {
+		// The shared cycle lock is held: the trigger would be skipped, so say
+		// so instead of promising a scan that will not happen.
+		writeJSON(w, http.StatusConflict, errEnvelope(errors.New("scan already running")))
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()

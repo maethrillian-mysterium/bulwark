@@ -200,3 +200,29 @@ func TestPostScanFilteredWithoutHandlerNeverAppliesEverything(t *testing.T) {
 		t.Fatalf("status = %d, want 501", resp.StatusCode)
 	}
 }
+
+// Review L1: a per-image trigger while a cycle runs is refused with 409, not
+// promised with 202.
+func TestPostScanFilteredWhileRunningIs409(t *testing.T) {
+	srv := scanTriggerServer(t, &StateHandler{
+		TriggerScan: func(context.Context) error { return nil },
+		TriggerScanFiltered: func(context.Context, ScanFilter) error {
+			t.Error("must not start while a cycle is running")
+			return nil
+		},
+		ScanRunning: func() bool { return true },
+	})
+	resp, err := http.Post(srv.URL+"/api/v1/scans?image=nginx", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", resp.StatusCode)
+	}
+	var body map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	if body["error"] != "scan already running" {
+		t.Fatalf("body = %v", body)
+	}
+}

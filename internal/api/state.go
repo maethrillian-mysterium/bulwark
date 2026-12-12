@@ -61,6 +61,10 @@ type StateHandler struct {
 	// filter matches (see scan_trigger.go). Without it an ?image= request is
 	// refused rather than applying everything.
 	TriggerScanFiltered func(ctx context.Context, filter ScanFilter) error
+	// ScanRunning, when set, reports whether a scan cycle is running now. A
+	// per-image trigger probes it synchronously and answers 409 instead of
+	// 202 when a cycle is already running (the trigger would be skipped).
+	ScanRunning func() bool
 
 	// Sessions, when non-nil, enables HTTP-only session cookie auth so
 	// the dashboard can authenticate without a token-in-localStorage
