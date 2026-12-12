@@ -129,7 +129,7 @@ func TestSoakLedger_Verdicts(t *testing.T) {
 	})
 
 	t.Run("detail is scrubbed of secrets", func(t *testing.T) {
-		leaky := `{"time":"2026-12-10T11:00:00Z","action":"apply.rolled_back","container":"k","detail":"pull failed: Get \"https://user:hunter2@reg.example.com/v2/?token=qs-secret&x=1\": Bearer eyJtok.en-value password=pw-secret key=key-secret secret=s3 TOKEN=t0k"}`
+		leaky := `{"time":"2026-12-10T11:00:00Z","action":"apply.rolled_back","container":"k","detail":"pull failed: Get \"https://user:hunter2@example.com/v2/?token=qs-secret&x=1\": Bearer eyJtok.en-value password=pw-secret key=key-secret secret=s3 TOKEN=t0k"}`
 		out, code := runLedger(t, script, "--no-docker", "--data-dir", writeAudit(t, leaky))
 		if code != 0 {
 			t.Fatalf("exit %d\n%s", code, out)
@@ -139,7 +139,7 @@ func TestSoakLedger_Verdicts(t *testing.T) {
 				t.Errorf("secret %q leaked into the ledger:\n%s", secret, out)
 			}
 		}
-		for _, kept := range []string{"https://REDACTED@reg.example.com/v2/?REDACTED", "Bearer REDACTED", "password=REDACTED"} {
+		for _, kept := range []string{"https://REDACTED@example.com/v2/?REDACTED", "Bearer REDACTED", "password=REDACTED"} {
 			if !strings.Contains(out, kept) {
 				t.Errorf("%q missing from the scrubbed detail:\n%s", kept, out)
 			}
