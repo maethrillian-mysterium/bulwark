@@ -561,9 +561,7 @@ Flags:`)
 			if schedulerSetCron == nil || configStore == nil {
 				return
 			}
-			reloadSchedule(&schedMu, func() *config.Config {
-				return withDashboardSettings(loaded, configStore)
-			}, schedFlags, &activeSched, schedulerSetCron, logger)
+			reloadDashboardSchedule(&schedMu, loaded, configStore, schedFlags, &activeSched, schedulerSetCron, logger)
 		},
 	}
 	srv := api.NewServer(*listen, diun, state, api.DefaultRateLimiter(), metrics, logger)
@@ -808,7 +806,9 @@ func withDashboardSettings(loaded *config.Config, cs *configstore.Store) *config
 	return base.WithUISettings(cs.Settings().ToUISettings())
 }
 
-// dashboardSections names the settings sections the dashboard overrides.
+// dashboardSections names the settings sections the dashboard overrides
+// that a daemon without --config used to ignore (logging was always
+// applied, by newLoggerWithOverrides).
 func dashboardSections(o configstore.SettingsOverride) []string {
 	var out []string
 	if o.Schedule != nil {
@@ -819,9 +819,6 @@ func dashboardSections(o configstore.SettingsOverride) []string {
 	}
 	if o.Health != nil {
 		out = append(out, "health")
-	}
-	if o.Logging != nil {
-		out = append(out, "logging")
 	}
 	if o.Snapshots != nil {
 		out = append(out, "snapshots")
@@ -852,6 +849,13 @@ type activeSchedule struct {
 //
 // mu is held across read-settings -> resolve -> SetCron so concurrent reloads
 // (net/http handlers) neither race on active nor apply a stale snapshot last.
+// reloadDashboardSchedule re-resolves the schedule after a dashboard edit,
+// from the config file (or the built-in defaults without one) merged with
+// the configstore.
+func reloadDashboardSchedule(mu *sync.Mutex, loaded *config.Config, cs *configstore.Store, f scheduleFlags, active *activeSchedule, setCron func(*scheduler.CronSchedule), logger *slog.Logger) {
+	reloadSchedule(mu, func() *config.Config { return withDashboardSettings(loaded, cs) }, f, active, setCron, logger)
+}
+
 func reloadSchedule(mu *sync.Mutex, effective func() *config.Config, f scheduleFlags, active *activeSchedule, setCron func(*scheduler.CronSchedule), logger *slog.Logger) {
 	mu.Lock()
 	defer mu.Unlock()

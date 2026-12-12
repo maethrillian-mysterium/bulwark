@@ -137,17 +137,27 @@ func stripRedactedProxmoxToken(raw []byte) ([]byte, error) {
 	return out, nil
 }
 
-func (h *StateHandler) getEffectiveConfig(w http.ResponseWriter, _ *http.Request) {
+// effectiveConfig is what the daemon runs with: the config file (or the
+// built-in defaults without one) with the dashboard overrides applied.
+// nil when there is neither a config file nor a configstore.
+func (h *StateHandler) effectiveConfig() *config.Config {
 	if h.ConfigStore == nil {
-		writeJSON(w, http.StatusServiceUnavailable, errEnvelope(errors.New("config not exposed")))
-		return
+		return h.LoadedConfig
 	}
 	base := h.LoadedConfig
 	if base == nil {
 		base = config.Defaults()
 	}
+	return base.WithUISettings(h.ConfigStore.Settings().ToUISettings())
+}
+
+func (h *StateHandler) getEffectiveConfig(w http.ResponseWriter, _ *http.Request) {
+	merged := h.effectiveConfig()
+	if h.ConfigStore == nil || merged == nil {
+		writeJSON(w, http.StatusServiceUnavailable, errEnvelope(errors.New("config not exposed")))
+		return
+	}
 	settings := h.ConfigStore.Settings()
-	merged := base.WithUISettings(settings.ToUISettings())
 
 	// Round-trip through yaml + redact secrets so the dashboard renders
 	// snake_case keys (matching the operator's yaml) and never sees a

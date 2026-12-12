@@ -789,11 +789,11 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 				fail("old container is running under %s, not %s", preservedName, originalName)
 			}
 		} else if errors.Is(restoreRefused, detect.ErrSharedTarget) {
-			// Telling the operator to "restore by hand" here would point
-			// them at the very restore that was refused.
-			fail("restore snapshot refused: %w; old container left stopped as %s with its data unrestored: stop every container that shares the dataset before restoring snapshot %q, or the restore reverts their data too", restoreRefused, runningAs, snapshotID)
+			// Never "restore by hand" here, nor "stop the sharers first":
+			// a restore reverts the whole dataset, sharers' writes included.
+			fail("restore snapshot refused: %w; old container left stopped as %s with its data unrestored: restoring snapshot %q rolls back the whole dataset, including everything the containers sharing it wrote since the snapshot; either accept that loss (stop them, restore, restart them) or copy %s's data out of the snapshot and leave the dataset as it is", restoreRefused, runningAs, snapshotID, originalName)
 		} else if restoreRefused != nil {
-			fail("restore snapshot refused: could not re-check that no other container shares the dataset: %w; old container left stopped as %s with its data unrestored: confirm no other running container uses the dataset before restoring snapshot %q", restoreRefused, runningAs, snapshotID)
+			fail("restore snapshot refused: the shared-dataset re-check refused or could not run: %w; old container left stopped as %s with its data unrestored: confirm no other container has written to the dataset since the snapshot before restoring snapshot %q", restoreRefused, runningAs, snapshotID)
 		} else {
 			fail("old container left stopped as %s: its data could not be restored; restore snapshot %q by hand before starting it", runningAs, snapshotID)
 		}

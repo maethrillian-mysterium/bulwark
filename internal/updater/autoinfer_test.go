@@ -366,7 +366,7 @@ func assertLeftStopped(t *testing.T, res Result, fd *fakeDocker, snap *fakeSnaps
 	if slices.Contains(fd.ops, "start:s-id") {
 		t.Fatalf("old container started on unrestored data: %v", fd.ops)
 	}
-	if strings.Contains(res.Err.Error(), "by hand before starting it") {
+	if strings.Contains(res.Err.Error(), "by hand before starting it") || strings.Contains(res.Err.Error(), "stop every container") {
 		t.Fatalf("err tells the operator to restore unconditionally: %v", res.Err)
 	}
 }
@@ -383,7 +383,7 @@ func TestAutoInfer_RecheckBeforeRestore(t *testing.T) {
 	res := applyInferred(t, u, "s-id", "example.com/sonarr:1.1", "sonarr")
 	assertLeftStopped(t, res, fd, snap)
 	if !errors.Is(res.Err, detect.ErrSharedTarget) || !strings.Contains(res.Err.Error(), "radarr") ||
-		!strings.Contains(res.Err.Error(), "stop every container that shares the dataset") {
+		!strings.Contains(res.Err.Error(), "rolls back the whole dataset") {
 		t.Fatalf("err = %v, want the shared-dataset refusal naming radarr", res.Err)
 	}
 }
@@ -396,7 +396,7 @@ func TestAutoInfer_RecheckBeforeRestore_ListFails(t *testing.T) {
 	})
 	res := applyInferred(t, u, "s-id", "example.com/sonarr:1.1", "sonarr")
 	assertLeftStopped(t, res, fd, snap)
-	if !strings.Contains(res.Err.Error(), "could not re-check") || !strings.Contains(res.Err.Error(), "daemon unavailable") {
+	if !strings.Contains(res.Err.Error(), "re-check refused or could not run") || !strings.Contains(res.Err.Error(), "daemon unavailable") {
 		t.Fatalf("err = %v, want the could-not-check refusal", res.Err)
 	}
 }
