@@ -267,7 +267,7 @@ func TestNetDeps_CrashLoopingDependentHoldsTheParent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
-	if !res.DependentsBlocked || !errors.Is(res.Err, updater.ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "crash-looping") {
+	if !res.DependentsBlocked || !errors.Is(res.Err, updater.ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "restart policy") {
 		t.Fatalf("want a crash-loop hold, got outcome=%s blocked=%v err=%v", res.Outcome, res.DependentsBlocked, res.Err)
 	}
 	if got := dockerCLI(t, "inspect", "-f", "{{.Id}} {{.State.Running}}", parent); got != pid+" true" {

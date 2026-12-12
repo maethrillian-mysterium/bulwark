@@ -468,6 +468,24 @@ func TestNetDeps_DependentRestartedSincePreflightBlocksUntouched(t *testing.T) {
 	}
 }
 
+// A dependent removed between the pre-stop re-list and its re-inspect (the
+// list is stale, the inspect 404s) holds the update with nothing touched.
+func TestNetDeps_DependentGoneAtPreStopInspectBlocksUntouched(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			delete(fd.containers, "d-id")
+		}
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "left the network") {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "stop:p-id") >= 0 {
+		t.Errorf("parent stopped: %v", fd.ops)
+	}
+}
+
 // A restart long ago is not a crash loop: the update proceeds.
 func TestNetDeps_OldPolicyRestartIsNotACrashLoop(t *testing.T) {
 	u, fd := ndFixture(true)
@@ -848,8 +866,9 @@ func TestNetDeps_JoinerOfNewParentFailsRollback(t *testing.T) {
 func TestNetDeps_UntouchedDependentUninspectableIsRollbackFailed(t *testing.T) {
 	u, fd := ndFixture(true)
 	fd.healthByID = map[string]docker.HealthStatus{"new-app": docker.HealthUnhealthy}
+	// gone after the parent stop (the pre-stop re-check would hold it earlier)
 	fd.hook = func(op string) {
-		if op == "list" && fd.listCalls == 2 {
+		if op == "start:new-app" {
 			delete(fd.containers, "d-id")
 		}
 	}

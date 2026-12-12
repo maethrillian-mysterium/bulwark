@@ -257,7 +257,7 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	// alone misses it most of the time: a restart-policy restart within the
 	// stability window counts too (the same window the health wait uses).
 	if crashLooping(insp, u.stabilityWindow()) {
-		return nil, errors.New("dependent is crash-looping (restarted by its restart policy within the stability window); fix it before the parent can be updated")
+		return nil, errors.New("dependent is restarting or was restarted by its restart policy within the stability window (crash loop?); the update waits until it is stable")
 	}
 	// Never move a dependent to a different image as a side effect: the
 	// reference it was created from must still resolve to the image it runs.
@@ -412,7 +412,10 @@ func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.Containe
 			if err != nil {
 				return fmt.Errorf("%w: %s: re-inspect before stopping: %w", ErrDependentsUnverifiable, d.name, err)
 			}
-			if c.State == "restarting" || (live != nil && (live.Restarting || live.RestartCount > d.restartCount)) {
+			if live == nil {
+				return fmt.Errorf("%w: %s left the network of %s since the pre-flight", ErrDependentsUnverifiable, d.name, parent.NameWithoutSlash())
+			}
+			if c.State == "restarting" || live.Restarting || live.RestartCount > d.restartCount {
 				return fmt.Errorf("%w: %s: dependent is crash-looping (restarted since the pre-flight); fix it before the parent can be updated", ErrDependentsUnverifiable, d.name)
 			}
 			d.wasRunning = d.wasRunning || c.State == "running"
