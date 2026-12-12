@@ -10,6 +10,7 @@ import (
 
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/ranklancer/bulwark/internal/cve"
 	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/internal/scanner"
@@ -72,8 +73,9 @@ func TestApplyEligibleUpdates_HeldPeerHoldsComposeStack(t *testing.T) {
 	st := openStore(t)
 	// A snapshot request with no backend active is a snapshot hold.
 	results, stub := stackFixture(map[string]string{"bulwark.snapshot.dataset": "tank/app"})
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
 	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 
 	if oc := out["app"]; !oc.Blocked || !strings.HasPrefix(oc.HoldReason, "snapshot hold: ") {
 		t.Fatalf("app must be held, got %+v", oc)
@@ -100,8 +102,9 @@ func TestApplyEligibleUpdates_LabelProblemHoldsComposeStack(t *testing.T) {
 	st := openStore(t)
 	results, stub := stackFixture(nil)
 	results[0].LabelProblems = []string{"bulwark.risk: unknown value"}
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
 	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	if oc := out["app"]; !oc.Blocked || !strings.Contains(oc.HoldReason, "unusable bulwark.* labels") {
 		t.Fatalf("app with label problems must be reported held, got %+v", oc)
 	}
@@ -125,8 +128,9 @@ func TestApplyEligibleUpdates_HoldStaysInItsStack(t *testing.T) {
 		Assessment:     &types.RiskAssessment{Level: types.RiskSafe},
 	})
 	stub.containers["solo-id"] = sampleUpdaterInspect("solo-id", "solo", "example.com/solo:1")
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
 	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	if oc := out["solo"]; !oc.Success {
 		t.Fatalf("standalone container must still apply, got %+v", oc)
 	}
@@ -137,8 +141,9 @@ func TestApplyEligibleUpdates_HoldStaysInItsStack(t *testing.T) {
 func TestApplyEligibleDryRun_ReportsHoldsNotWouldApply(t *testing.T) {
 	st := openStore(t)
 	results, stub := stackFixture(map[string]string{"bulwark.snapshot.dataset": "tank/app"})
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
 	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
-	out := applyEligibleDryRun(context.Background(), results, upd, st, slog.Default(), nil, nil)
+	out := applyEligibleDryRun(context.Background(), results, upd, st, slog.Default(), scanGate(), nil)
 	if oc := out["app"]; oc.Success || !oc.Blocked {
 		t.Fatalf("dry-run must report app held, got %+v", oc)
 	}
@@ -156,6 +161,9 @@ func TestApplyEligibleDryRun_ReportsHoldsNotWouldApply(t *testing.T) {
 		t.Fatal("dry-run holds must be audited")
 	}
 	for _, e := range events {
+		if e.Action == store.ActionDecisionRecorded {
+			continue // the test's own pins
+		}
 		if !strings.HasPrefix(e.Detail, "dry-run") {
 			t.Errorf("dry-run audit not marked: %+v", e)
 		}
@@ -170,14 +178,15 @@ func TestApplyEligibleDryRun_ReportsHoldsNotWouldApply(t *testing.T) {
 func TestApplyEligibleDryRun_AutoSnapshotInference(t *testing.T) {
 	st := openStore(t)
 	results, stub, upd, fr := autoFixture(t)
-	out := applyEligibleDryRun(context.Background(), results, upd, st, slog.Default(), nil, nil)
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
+	out := applyEligibleDryRun(context.Background(), results, upd, st, slog.Default(), scanGate(), nil)
 	if oc := out["sonarr"]; !oc.Success {
 		t.Fatalf("exclusive dataset: dry-run must report would-apply, got %+v", oc)
 	}
 	stub.containers["radarr-id"] = sampleUpdaterInspect("radarr-id", "radarr", "example.com/radarr:1")
 	stub.containers["radarr-id"].HostConfig = []byte(`{"Binds":["/mnt/tank/apps/radarr:/config"]}`)
 	stub.running = append(stub.running, docker.Container{ID: "radarr-id", Name: "radarr"})
-	out = applyEligibleDryRun(context.Background(), results, upd, st, slog.Default(), nil, nil)
+	out = applyEligibleDryRun(context.Background(), results, upd, st, slog.Default(), scanGate(), nil)
 	if oc := out["sonarr"]; oc.Success || !oc.Blocked || !strings.Contains(oc.HoldReason, detect.ErrSharedTarget.Error()) {
 		t.Fatalf("shared dataset: dry-run must report held, got %+v", oc)
 	}
@@ -229,8 +238,28 @@ func sigGate(mode verify.Mode, bad string) *verify.Gate {
 		Policy: verify.Policy{
 			Enabled:   true,
 			Signature: verify.SignaturePolicy{Mode: mode, Identities: []verify.Identity{{SANRegexp: ".*"}}},
+			Vuln:      verify.VulnPolicy{Mode: verify.ModeBlock, BlockThreshold: cve.SeverityHigh},
 		},
 		Signature: refSigVerifier{bad: bad},
+		Vulns:     &faultyVulnSource{},
+	}
+}
+
+// refVulnSource reports a HIGH vulnerability only for refs containing bad.
+type refVulnSource struct{ bad string }
+
+func (v refVulnSource) Vulns(_ context.Context, ref string) ([]cve.Vuln, error) {
+	if strings.Contains(ref, v.bad) {
+		return []cve.Vuln{{ID: "CVE-2026-0002", Severity: cve.SeverityHigh}}, nil
+	}
+	return nil, nil
+}
+
+// vulnGate blocks refs containing bad on the vulnerability axis.
+func vulnGate(bad string) *verify.Gate {
+	return &verify.Gate{
+		Policy: verify.Policy{Enabled: true, Vuln: verify.VulnPolicy{Mode: verify.ModeBlock, BlockThreshold: cve.SeverityHigh}},
+		Vulns:  refVulnSource{bad: bad},
 	}
 }
 
@@ -239,8 +268,9 @@ func sigGate(mode verify.Mode, bad string) *verify.Gate {
 func TestApplyEligibleUpdates_TrustGateBlockHoldsComposeStack(t *testing.T) {
 	st := openStore(t)
 	results, stub := stackFixture(nil)
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
 	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), sigGate(verify.ModeBlock, "app"), api.NewMetrics(), nil)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), vulnGate("app"), api.NewMetrics(), nil)
 	if oc := out["app"]; !oc.Blocked {
 		t.Fatalf("app must be blocked by the gate, got %+v", oc)
 	}
@@ -264,8 +294,9 @@ func TestApplyEligibleUpdates_RefusedDatasetHoldsComposeStack(t *testing.T) {
 		}
 		return configstore.ContainerOverride{}
 	}
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
 	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), lookup)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), lookup)
 	if oc := out["app"]; !oc.Blocked || !strings.Contains(oc.HoldReason, "snapshot target refused") {
 		t.Fatalf("app must be held, got %+v", oc)
 	}
@@ -282,6 +313,7 @@ func TestApplyEligibleUpdates_RefusedDatasetHoldsComposeStack(t *testing.T) {
 func TestApplyEligibleUpdates_ProceedingRecordsOnlyWhenAttempted(t *testing.T) {
 	st := openStore(t)
 	results, stub := stackFixture(map[string]string{"bulwark.snapshot.dataset": "tank/app"})
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
 	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
 	applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), sigGate(verify.ModeWarn, "db"), api.NewMetrics(), nil)
 	events, err := st.ReadAudit(20)
@@ -296,6 +328,7 @@ func TestApplyEligibleUpdates_ProceedingRecordsOnlyWhenAttempted(t *testing.T) {
 	// Without the hold, db is attempted and its would-block is recorded.
 	st2 := openStore(t)
 	results, stub = stackFixture(nil)
+	pinResults(t, st2, results)
 	upd = &updater.Updater{Docker: stub, Logger: slog.Default()}
 	applyEligibleUpdates(context.Background(), results, upd, st2, nil, slog.Default(), sigGate(verify.ModeWarn, "db"), api.NewMetrics(), nil)
 	events, _ = st2.ReadAudit(20)
@@ -315,8 +348,9 @@ func TestApplyEligibleUpdates_LabelProblemHoldIsAudited(t *testing.T) {
 	st := openStore(t)
 	results, stub := stackFixture(nil)
 	results[0].LabelProblems = []string{"bulwark.risk: unknown value"}
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
 	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
-	applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	events, _ := st.ReadAudit(20)
 	for _, e := range events {
 		if e.Container == "app" && e.Action == store.ActionApplyBlocked && strings.Contains(e.Detail, "unusable bulwark.* labels") {
@@ -332,15 +366,40 @@ func TestApplyEligibleUpdates_LabelProblemHoldIsAudited(t *testing.T) {
 func TestApplyEligibleUpdates_InferredTargetRecheckedBeforeSnapshot(t *testing.T) {
 	st := openStore(t)
 	results, stub, upd, fr := autoFixture(t)
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
 	stub.containers["radarr-id"] = sampleUpdaterInspect("radarr-id", "radarr", "example.com/radarr:1")
 	stub.containers["radarr-id"].HostConfig = []byte(`{"Binds":["/mnt/tank/apps/radarr:/config"]}`)
 	stub.runningAfterPull = []docker.Container{{ID: "radarr-id", Name: "radarr"}}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	oc := out["sonarr"]
 	if oc.Success || !errors.Is(oc.Err, detect.ErrSharedTarget) {
 		t.Fatalf("re-check must refuse the shared dataset, got %+v", oc)
 	}
 	if len(fr.Calls()) != 0 || stub.stops != 0 {
 		t.Fatalf("no snapshot or stop after refusal: zfs=%v stops=%d", fr.Calls(), stub.stops)
+	}
+}
+
+// An unsigned, unpinned SAFE update stays REVIEW even with a label problem:
+// it is not a hold, so its pinned compose peer still applies (U10m: a label
+// problem holds only an update that would otherwise auto-apply).
+func TestApplyEligibleUpdates_UnsignedLabelProblemIsNotAHold(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	results[0].LabelProblems = []string{"bulwark.risk: unknown value"}
+	pinResults(t, st, results[1:]) // db pinned; app only SAFE
+	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), signingGate(false), api.NewMetrics(), nil)
+	if oc, ok := out["app"]; ok {
+		t.Fatalf("unsigned unpinned app must stay REVIEW with no outcome, got %+v", oc)
+	}
+	if oc := out["db"]; !oc.Success {
+		t.Fatalf("pinned db must apply when its peer only waits for review, got %+v", oc)
+	}
+	events, _ := st.ReadAudit(20)
+	for _, e := range events {
+		if e.Action == store.ActionApplyBlocked {
+			t.Fatalf("no hold may be recorded: %+v", e)
+		}
 	}
 }

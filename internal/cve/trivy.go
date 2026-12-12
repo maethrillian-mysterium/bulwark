@@ -66,7 +66,7 @@ type TrivyDirSource struct {
 }
 
 // Vulns scans the report directory for a report describing ref and returns its
-// vulnerabilities. No matching report yields (nil, nil) — "none/unknown".
+// vulnerabilities. No matching report yields ErrNoReport: the image was not scanned.
 func (t TrivyDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, error) {
 	if t.Dir == "" {
 		return nil, fmt.Errorf("cve: trivy report_dir is empty")
@@ -94,7 +94,7 @@ func (t TrivyDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, error) {
 			return vulnsFromReport(rep), nil
 		}
 	}
-	return nil, nil
+	return nil, noReport(ref)
 }
 
 // matchArtifact reports whether ref refers to the same image a report

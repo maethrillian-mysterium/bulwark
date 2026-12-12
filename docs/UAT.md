@@ -214,11 +214,16 @@ For cron-style schedules:
 > a test container you don't care about, ideally one with a HEALTHCHECK so
 > rollback semantics work.
 
-Pick a SAFE update — a `:latest` tag or LSIO rebuild on a non-critical
-container — and run:
+Prerequisites (decision C, see docs/verify-gate.md §3.5): a config with a
+blocking vulnerability scan (`verify.vuln.block_threshold`, `security.enabled`
+and a `security.cve_source` report_dir holding a report for the candidate
+digest), and either approve the update first (`bulwark queue approve`) or
+configure a trusted signing identity. Without these nothing auto-applies.
+
+Pick an update on a non-critical container, approve it, and run:
 
 ```sh
-./bulwark scan --apply --data-dir ./data --no-color
+./bulwark scan --config ./bulwark.yaml --apply --data-dir ./data --no-color
 ```
 
 **Pass criteria:**
@@ -234,6 +239,9 @@ fails before running `--apply`. Bulwark should:
 3. Detect Unhealthy.
 4. Stop and remove the new container.
 5. Rename the old container back; restart it.
+
+The next `scan --apply` must NOT retry that digest: it stays held as "needs
+review" until you approve it again.
 
 ---
 

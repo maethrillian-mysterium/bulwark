@@ -62,15 +62,58 @@ Evaluation yields one verdict per candidate image:
 The gate is fail-closed. In block mode, an axis that cannot be evaluated — a
 verifier or source error, a missing `cosign` binary, or a missing dependency —
 is treated as a failure, not a pass. When `verify.enabled` is false the gate is
-inert and apply behaviour is unchanged.
+inert.
+
+### 3.5 What auto-applies (scan, then pin)
+
+With `--apply`, an update auto-applies only when **all** of these hold:
+
+0. The gate runs a blocking vulnerability scan on it (`verify.vuln.block_threshold`
+   plus `security.enabled: true` and a `security.cve_source` report_dir).
+   Without one, nothing auto-applies, approved or not, and `--apply` only
+   notifies; the daemon says so at startup. A digest with no scan report yet
+   is unscanned, not clean: it is blocked until a report for it appears.
+   Reports must name the scanned image with its digest: a docker-scout or
+   registry-advisory report identified only by its filename never matches a
+   digest, so those images stay blocked (and get no security urgency).
+1. It is SAFE or REVIEW (BREAKING never auto-applies), its `bulwark.*` labels
+   are usable, and it has a registry digest.
+2. Either a human approved (pinned) that exact digest with `bulwark queue
+   approve` (or the dashboard), **or** it is SAFE and the gate verified its
+   signature against a trusted identity or key with the signature axis in
+   `block` mode. A break-glass label does not stand in for a pin. It can still
+   override a blocking verdict (including a known vulnerability) on an update
+   that is pinned or signed, but never for a digest that was not scanned.
+3. The gate passes it. For a pinned digest the signature axis is evaluated in
+   `warn` (the pin stands in for the publisher's signature, and a missing
+   signature is still reported as would-block); the vulnerability and
+   provenance axes enforce as configured.
+4. No human rejected the digest.
+5. That digest has not failed or rolled back before, or a human approved it
+   again after the failure. Failures are remembered in
+   `<data-dir>/failed-applies.json` (keyed by container name and digest, never
+   pruned, writes serialised within one process only); an
+   unreadable file holds every update, and a failure that cannot be written is
+   held in memory until restart. Any failure counts, including a pull or
+   pre-update hook failure that never touched the container, so a transient
+   registry error also needs a re-approval; a shutdown that interrupts an
+   update before any rollback is not counted. Until re-approved, a held update
+   keeps notifying as "needs review", even if it was approved before.
+
+Everything else stays REVIEW and is reported as "needs review". `--apply`
+without a data dir applies nothing, because nothing can be pinned or
+remembered.
 
 ## 4. Configuration reference
 
 The `verify:` block (see `configs/bulwark.example.yaml`):
 
-- `enabled` (bool) — master switch. `false` (default) is a no-op.
-- `signature.mode` (`off`|`warn`|`block`) — defaults to `block` when `enabled`
-  and left unset.
+- `enabled` (bool) — master switch. Unset: on with `--apply`, off otherwise.
+  An explicit `false` with `--apply` scans nothing, so nothing auto-applies;
+  the daemon logs a loud startup warning.
+- `signature.mode` (`off`|`warn`|`block`) — defaults to `block`. `block` with
+  no identity and no key is valid: no publisher is trusted, so every update
+  waits for a human pin (a startup advisory says so).
 - `signature.identities[]` — allowed keyless signers, each `{ san, issuer }`.
   `san` is a regular expression matched against the certificate SAN. Any single
   match trusts the image.
@@ -83,10 +126,10 @@ The `verify:` block (see `configs/bulwark.example.yaml`):
 - `signature.cosign.binary` — path to the cosign executable (default: resolve
   `cosign` on `PATH`).
 - `signature.cosign.version` — expected `cosign version` token (e.g. `2.4.1`).
-  Required when the signature axis is active.
+  Required when the signature axis is in `block` with an identity or key.
 - `signature.cosign.digest` — expected SHA-256 of the cosign binary (bare hex or
-  `sha256:`-prefixed). Required when the signature axis is active; a public,
-  non-secret integrity value.
+  `sha256:`-prefixed). Required when the signature axis is in `block` with an
+  identity or key; a public, non-secret integrity value.
 - `vuln.mode` (`off`|`warn`|`block`) — defaults to `block` when a threshold is
   set.
 - `vuln.block_threshold` (`off`|`high`|`critical`) — the lowest severity that
@@ -222,42 +265,38 @@ Every verdict is surfaced through existing channels:
 
 ## 10. Limitations and planned work
 
-- The gate enforces on both apply paths (`bulwark run --apply` and the
-  one-shot `bulwark scan --apply`). With `--dry-run` the verdict is
-  evaluated and reported (a block shows as held, and holds its compose
-  stack) without anything being pulled.
+- The gate and the eligibility rule (§3.5) enforce on both apply paths
+  (`bulwark run --apply` and the one-shot `bulwark scan --apply`). With
+  `--dry-run` the verdict is evaluated and reported (a block shows as held,
+  and holds its compose stack) without anything being pulled.
 - P1: SLSA provenance via `cosign verify-attestation`, an external
   `GET /verify?image=...@digest` admission API for pre-reconcile checks, and a
   signed "verified digest" artifact.
 
-## 11. Progressive enforcement: the warn → block runbook (the design notes)
+## 11. Progressive enforcement: from pinned-only to signed
 
-Per [the design notes](the design notes-progressive-enforcement-signature-gate.md), a freshly
-enabled signature axis with an **unset** `verify.signature.mode` resolves to
-**`warn`**, not `block`. `verify.enabled` defaults to `false`, so this default is
-only ever reached once an operator turns the gate on; an explicit
-`mode: block` is honoured unchanged.
+An **unset** `verify.signature.mode` resolves to **`block`** (maintainer
+decision C, which replaced the earlier warn-first default). With no
+`identities[]` and no `key`, block trusts no publisher: nothing auto-applies
+until a human pins it. No signature is checked in that state, so each pinned
+apply is audited as `apply.would_block` with `verifier_unavailable`.
 
-Warn is an observe-only state: the gate performs real verification (when a
-cosign pin is available) and, for every image that *would* block, records a
-`apply.would_block` audit entry and an `apply.would_block` bus event carrying a
-remediation code (`signature_untrusted`, `verifier_unavailable`, or
-`vulnerable`) — then lets the apply proceed. Nothing is held.
+`warn` is still available as an explicit observe-only setting, but under
+decision C it never lets an unpinned update through: only a verified signature
+in `block` mode does.
 
 Recommended rollout:
 
-1. **Enable in warn.** Set `verify.enabled: true` and leave
-   `verify.signature.mode` unset (or `warn`). Optionally leave `identities[]`
-   empty and the cosign pin unset — warn validates without them.
-2. **Observe.** Over a representative window, review the `apply.would_block`
-   telemetry: the set of images that would block and, for keyless signers you
-   already trust, their observed SAN/OIDC issuer.
-3. **Populate `identities[]`.** Add the intended signers (and/or a `key`) and
+1. **Start pinned-only.** Run `--apply` with the default verify block and a
+   blocking vulnerability axis (required for any auto-apply). Approve updates
+   as they arrive.
+   To learn which publishers sign (and their SAN/OIDC issuer), run
+   `cosign verify` by hand or set `signature.mode: warn` with candidate
+   identities and a pinned cosign, then read the `apply.would_block` telemetry.
+2. **Populate `identities[]`.** Add the intended signers (and/or a `key`) and
    pin cosign (`version` + `digest`). Signers are only ever *suggested* from
    telemetry; Bulwark never auto-writes them into the trusted set.
-4. **Flip to `block`.** Set `verify.signature.mode: block` once the would-block
-   set has converged to only genuinely untrusted images. Fail-closed
-   enforcement resumes; `block` requires a trust anchor and a pinned verifier.
+3. **Let signed SAFE updates flow.** From then on a SAFE update with a verified
+   trusted signature auto-applies without a pin; everything else still waits
+   for one.
 
-The immediate opt-out at any point is an explicit `verify.signature.mode: block`
-(or `off`) — no code change required.

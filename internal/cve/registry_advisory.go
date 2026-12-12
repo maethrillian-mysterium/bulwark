@@ -124,7 +124,7 @@ type RegistryAdvisoryDirSource struct {
 }
 
 // Vulns scans the report directory for an advisory result describing ref. No
-// matching report yields (nil, nil). A matching but structurally-empty (`{}`,
+// matching report yields ErrNoReport (unscanned, not clean). A matching but structurally-empty (`{}`,
 // no results key) report yields an ERROR so the gate fails closed.
 func (a RegistryAdvisoryDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, error) {
 	if a.Dir == "" {
@@ -156,5 +156,5 @@ func (a RegistryAdvisoryDirSource) Vulns(ctx context.Context, ref string) ([]Vul
 			return vulns, nil
 		}
 	}
-	return nil, nil
+	return nil, noReport(ref)
 }
