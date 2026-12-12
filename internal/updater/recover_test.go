@@ -632,3 +632,28 @@ func TestApply_HealthyWriteFails_EntryClearedSnapshotDestroyed(t *testing.T) {
 		t.Fatalf("leftover: action %s journaled %v ops %v", r.Action, r.Journaled, d.ops)
 	}
 }
+
+// Review round 7: a healthy update whose journal delete fails leaves a
+// "healthy" entry without the snapshot ID it already destroyed, so recovery
+// neither reports a phantom snapshot nor rolls anything back.
+func TestApply_DeleteFailsAfterHealthy_EntryHealthyWithoutSnapshot(t *testing.T) {
+	d := newPolicyDocker("always")
+	d.healthTimeline = healthyTimeline
+	j := newRecordingJournal()
+	j.failDel = true
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Journal = j
+	u.Snapshots = snap
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{SnapshotTarget: "tank/app"})
+	assertOutcome(t, res, OutcomeApplied)
+	e := j.entries["old-id"]
+	if e.Phase != PhaseHealthy || e.SnapshotID != "" || len(snap.destroyed) != 1 {
+		t.Fatalf("entry %+v destroyed %v", e, snap.destroyed)
+	}
+	d.containers[res.NewContainerID].Running = true
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryCompleted || r.Note == "" || strings.Contains(r.Note, "snapshot") {
+		t.Fatalf("action %s err %v note %q", r.Action, r.Err, r.Note)
+	}
+}
