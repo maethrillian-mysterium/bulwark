@@ -143,11 +143,12 @@ jobs:
         run: |
           set -euo pipefail
           data_dir="$(cat "${BULWARK_DRILL_OUT}")"
-          out="$(bash scripts/soak-ledger.sh --data-dir "${data_dir}" --ledger "${GITHUB_WORKSPACE}/.drill-out/ledger.md")"
+          # The drill test has already run the ledger against the live engine
+          # (and asserted "[verified]"); its containers are removed by now, so
+          # this run reads the persisted audit log alone and must say so.
+          out="$(bash scripts/soak-ledger.sh --no-docker --data-dir "${data_dir}" --ledger "${GITHUB_WORKSPACE}/.drill-out/ledger.md")"
           echo "${out}"
-          echo "${out}" | grep -Fx 'VERDICT: rollback exercised, good'
-          # Docker is reachable, so the rollback must be verified, not just claimed.
-          grep -F '[verified]' "${GITHUB_WORKSPACE}/.drill-out/ledger.md"
+          echo "${out}" | grep -Fx 'VERDICT: rollback exercised, good (unverified: docker not used or not reachable)'
           cat "${GITHUB_WORKSPACE}/.drill-out/ledger.md" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Collect diagnostics
