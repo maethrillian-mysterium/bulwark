@@ -56,10 +56,14 @@ type PinReview struct {
 	Scan            string `json:"scan"`                       // one of ReviewScan*
 	BlockingVulns   int    `json:"blocking_vulns,omitempty"`
 	HighestSeverity string `json:"highest_severity,omitempty"`
-	Changelog       string `json:"changelog,omitempty"`      // release URL (http/https only)
-	ChangelogText   string `json:"changelog_text,omitempty"` // short excerpt
-	Decision        string `json:"decision,omitempty"`       // gate decision: allow|warn|break-glass
-	GatedAt         string `json:"gated_at,omitempty"`       // RFC 3339
+	// BlockThreshold is the severity the scan was judged against ("clean"
+	// means none at or above it); BelowThreshold counts findings under it.
+	BlockThreshold string `json:"block_threshold,omitempty"`
+	BelowThreshold int    `json:"below_threshold,omitempty"`
+	Changelog      string `json:"changelog,omitempty"`      // release URL (http/https only)
+	ChangelogText  string `json:"changelog_text,omitempty"` // short excerpt
+	Decision       string `json:"decision,omitempty"`       // gate decision: allow|warn|break-glass
+	GatedAt        string `json:"gated_at,omitempty"`       // RFC 3339
 }
 
 // ReviewOrDefault returns the pin's review with every empty field made
@@ -80,6 +84,25 @@ func (p PinRecord) ReviewOrDefault() PinReview {
 		r.Changelog = ReviewChangelogNone
 	}
 	return r
+}
+
+// ScanDisplay renders the scan result for people: a clean scan reads
+// "passed (none at or above <threshold>)" so it cannot be mistaken for "no
+// vulnerabilities at all", and counts below the threshold are kept visible.
+func (r PinReview) ScanDisplay() string {
+	switch r.Scan {
+	case ReviewScanClean:
+		thr := r.BlockThreshold
+		if thr == "" {
+			thr = "the block threshold"
+		}
+		out := "passed (none at or above " + thr + ")"
+		if r.BelowThreshold > 0 {
+			out += fmt.Sprintf("; %d below it", r.BelowThreshold)
+		}
+		return out
+	}
+	return r.Scan
 }
 
 type pinsFile struct {

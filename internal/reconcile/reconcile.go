@@ -253,6 +253,8 @@ func BuildReview(v verify.Verdict, u Update, at time.Time) *store.PinReview {
 		rv.HighestSeverity = v.Vuln.Highest.String()
 	default:
 		rv.Scan = store.ReviewScanClean
+		rv.BlockThreshold = v.Vuln.Threshold.String()
+		rv.BelowThreshold = v.Vuln.BelowThreshold
 	}
 	if url := strings.TrimSpace(u.ReleaseURL); strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") {
 		rv.Changelog = url

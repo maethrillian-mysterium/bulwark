@@ -250,7 +250,7 @@ func writePinReview(w io.Writer, p store.PinRecord) {
 	if r.SignatureDetail != "" {
 		sig += " (" + r.SignatureDetail + ")"
 	}
-	scan := r.Scan
+	scan := r.ScanDisplay()
 	if r.BlockingVulns > 0 {
 		scan = fmt.Sprintf("%s (%d blocking, highest %s)", r.Scan, r.BlockingVulns, r.HighestSeverity)
 	}

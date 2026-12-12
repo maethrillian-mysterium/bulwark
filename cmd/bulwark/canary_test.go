@@ -137,3 +137,17 @@ func TestCanaryStatusShowsReview(t *testing.T) {
 		t.Errorf("promoted pin must not print a review:\n%s", s)
 	}
 }
+
+func TestCanaryStatusCleanScanNamesItsThreshold(t *testing.T) {
+	dir := t.TempDir()
+	ps := store.OpenPinStore(dir)
+	_ = ps.Set("web/new", store.PinRecord{Ref: "registry.example.com/acme/app:1.2.4", IndexDigest: "sha256:aaa", CanaryState: store.CanaryCandidate,
+		Review: &store.PinReview{Signature: store.ReviewSignatureVerified, Scan: store.ReviewScanClean, BlockThreshold: "critical"}})
+	var out, eb bytes.Buffer
+	if err := cmdCanary([]string{"status", "--data-dir", dir}, &out, &eb); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "scan: passed (none at or above critical)") {
+		t.Fatalf("status output:\n%s", out.String())
+	}
+}

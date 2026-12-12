@@ -130,3 +130,19 @@ func TestPinRecordReviewBackwardCompatible(t *testing.T) {
 		t.Fatalf("partial review scan = %q", part.Scan)
 	}
 }
+
+func TestPinReview_ScanDisplay(t *testing.T) {
+	cases := map[string]PinReview{
+		"passed (none at or above critical)":            {Scan: ReviewScanClean, BlockThreshold: "critical"},
+		"passed (none at or above the block threshold)": {Scan: ReviewScanClean},
+		"passed (none at or above high); 3 below it":    {Scan: ReviewScanClean, BlockThreshold: "high", BelowThreshold: 3},
+		"vulnerable":  {Scan: ReviewScanVulnerable, BlockingVulns: 2, HighestSeverity: "high"},
+		"not scanned": {Scan: ReviewScanNotScanned},
+		"unknown":     {Scan: ReviewScanUnknown},
+	}
+	for want, r := range cases {
+		if got := r.ScanDisplay(); got != want {
+			t.Errorf("ScanDisplay(%+v) = %q, want %q", r, got, want)
+		}
+	}
+}

@@ -87,3 +87,13 @@ func TestBuildReview_ChangelogSanitised(t *testing.T) {
 		t.Errorf("changelog excerpt not truncated: %d runes", n)
 	}
 }
+
+func TestBuildReview_CleanRecordsTheThreshold(t *testing.T) {
+	rv := BuildReview(verify.Verdict{Decision: verify.DecisionAllow, Vuln: verify.VulnResult{Evaluated: true, Threshold: cve.SeverityCritical, BelowThreshold: 2}}, Update{}, time.Unix(0, 0))
+	if rv.Scan != store.ReviewScanClean || rv.BlockThreshold != "critical" || rv.BelowThreshold != 2 {
+		t.Fatalf("review = %+v", rv)
+	}
+	if got := rv.ScanDisplay(); got != "passed (none at or above critical); 2 below it" {
+		t.Fatalf("display = %q", got)
+	}
+}

@@ -40,7 +40,7 @@ func reviewView(p store.PinRecord) candidateReview {
 	r := p.ReviewOrDefault()
 	return candidateReview{
 		Signature: r.Signature, SignatureDetail: r.SignatureDetail,
-		Scan: r.Scan, BlockingVulns: r.BlockingVulns, HighestSeverity: r.HighestSeverity,
+		Scan: r.ScanDisplay(), BlockingVulns: r.BlockingVulns, HighestSeverity: r.HighestSeverity,
 		Changelog: r.Changelog, ChangelogText: r.ChangelogText,
 		Decision: r.Decision, GatedAt: r.GatedAt,
 	}

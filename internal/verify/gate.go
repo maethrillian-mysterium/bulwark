@@ -111,7 +111,7 @@ func (g Gate) Evaluate(ctx context.Context, in Input) Verdict {
 
 	// --- vulnerability axis ---
 	if vp := g.Policy.Vuln; vp.enabled() {
-		vr := VulnResult{Evaluated: true}
+		vr := VulnResult{Evaluated: true, Threshold: vp.BlockThreshold}
 		if g.Vulns == nil {
 			vr.Err = fmt.Errorf("no vulnerability source configured")
 		} else if vulns, err := g.Vulns.Vulns(ctx, in.PinnedRef); err != nil {
@@ -127,6 +127,8 @@ func (g Gate) Evaluate(ctx context.Context, in Input) Verdict {
 					if vu.Severity > vr.Highest {
 						vr.Highest = vu.Severity
 					}
+				} else {
+					vr.BelowThreshold++
 				}
 			}
 		}

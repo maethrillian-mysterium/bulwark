@@ -111,3 +111,28 @@ func TestListCandidates_ReviewPrefilled(t *testing.T) {
 		t.Errorf("unscanned candidate must say so, got %v", old)
 	}
 }
+
+func TestListCandidates_CleanScanNamesItsThreshold(t *testing.T) {
+	ps := store.OpenPinStore(t.TempDir())
+	if err := ps.Set("web/app", store.PinRecord{Ref: "registry.example.com/acme/app:1.2.4", IndexDigest: "sha256:abc", CanaryState: store.CanaryCandidate,
+		Review: &store.PinReview{Signature: store.ReviewSignatureVerified, Scan: store.ReviewScanClean, BlockThreshold: "critical", BelowThreshold: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newStateServer(t, &StateHandler{Store: st, Pins: ps})
+	resp, err := http.Get(srv.URL + "/api/v1/candidates")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var raw []map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil || len(raw) != 1 {
+		t.Fatalf("decode: %v (%d)", err, len(raw))
+	}
+	if got := raw[0]["review"].(map[string]any)["scan"]; got != "passed (none at or above critical); 4 below it" {
+		t.Fatalf("scan = %v", got)
+	}
+}

@@ -271,3 +271,18 @@ func TestEvaluate_PureUngradableBlock_ReasonReadsUngradable(t *testing.T) {
 		t.Fatalf("pure-ungradable reason must not report a severity band, got %q", vulnReason)
 	}
 }
+
+// Review M4: the verdict keeps the threshold and the count under it.
+func TestEvaluate_VulnBelowThresholdIsCountedNotClean(t *testing.T) {
+	g := Gate{
+		Policy: Policy{Enabled: true, Vuln: VulnPolicy{Mode: ModeBlock, BlockThreshold: cve.SeverityCritical}},
+		Vulns: fakeSource{vulns: []cve.Vuln{
+			{ID: "CVE-2024-1", Severity: cve.SeverityLow},
+			{ID: "CVE-2024-2", Severity: cve.SeverityHigh},
+		}},
+	}
+	v := g.Evaluate(context.Background(), Input{PinnedRef: "repo@sha256:abc"})
+	if v.Vuln.Threshold != cve.SeverityCritical || v.Vuln.BelowThreshold != 2 || len(v.Vuln.Blocking) != 0 {
+		t.Fatalf("threshold/below = %s/%d blocking=%d", v.Vuln.Threshold, v.Vuln.BelowThreshold, len(v.Vuln.Blocking))
+	}
+}
