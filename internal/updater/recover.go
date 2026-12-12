@@ -115,10 +115,13 @@ func (u *Updater) Recover(ctx context.Context, lister ContainerLister) ([]Recove
 		if err := u.Journal.Delete(e.OldID); err != nil {
 			// Reported, not retried: the next start sees the same entry and
 			// re-runs a recovery that is safe to repeat.
-			r.Err = errors.Join(r.Err, fmt.Errorf("clear journal entry: %w", err))
-			if r.Action != RecoveryNeedsHuman {
-				r.Action = RecoveryFailed
+			// The action stands: what was done to the containers is still
+			// true. The stale entry is only a note for the operator.
+			note := fmt.Sprintf("its journal entry could not be cleared (%s), so the next start will look at it again", err)
+			if r.Note != "" {
+				note = r.Note + "; " + note
 			}
+			r.Note = note
 		}
 		out = append(out, r)
 	}
@@ -170,6 +173,11 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 				kept += fmt.Sprintf(", and snapshot %s", e.SnapshotID)
 			}
 			return needsHuman("the new %s had passed its health check but is %s now; %s", e.Container, newC.State, kept)
+		}
+		if oldExists && old.State == "running" {
+			// Somebody started the old container again; removing it would
+			// kill a running service.
+			return needsHuman("the new %s had passed its health check, but the old container %s is running again; nothing was changed", e.Container, old.Name)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
 		defer cancel()
@@ -289,6 +297,14 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 	case PhaseStarted:
 		if foreign {
 			return needsHuman("bulwark stopped mid-update after starting the new %s; container %s holds the name and is not the one bulwark created", e.Container, holder.ID)
+		}
+		if newExists && newC.State == "running" && (e.SnapshotID == "" || u.Snapshots == nil) {
+			// The new container is up under its own name, and there is no
+			// snapshot to put the data back. It may even have passed health
+			// (a failed "healthy" write leaves "started" behind); starting
+			// the old image on data the new one may have migrated is not
+			// safe, and the service is not down, so a human decides.
+			return needsHuman("bulwark stopped mid-update after starting the new %s, which is running; with no snapshot to restore, the old container %s was kept stopped rather than started on data the new image may have changed", e.Container, preserved)
 		}
 		newID := e.NewID
 		if !newExists {

@@ -602,7 +602,10 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		return res
 	}
 
-	_ = advance(PhaseHealthy) // a stale "started" makes recovery roll back: safe, if wasteful
+	// Best effort. If this write fails, the entry says "started": recovery
+	// then rolls back only when a snapshot can restore the data, and leaves
+	// a running new container to a human otherwise.
+	_ = advance(PhaseHealthy)
 
 	// --- 8. Cleanup: remove the preserved old container + snapshot --------
 	if err := u.Docker.RemoveContainer(ctx, insp.ID, true); err != nil {

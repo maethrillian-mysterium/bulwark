@@ -879,6 +879,10 @@ and sends a "Startup recovery" notification for each container:
 
 - the new container had passed its health check and is running: the update
   is completed (if it is not running, everything is kept for a human);
+- the new container had started and is still running, but there is no
+  snapshot to restore: both containers are kept as they are (the new one
+  keeps serving) and the update is reported for a human, because the new
+  image may already have changed the data;
 - otherwise the new container is removed, the snapshot restored if the new
   container had started, and the old container renamed back and started;
 - a `<name>-bulwark-old` container with no journal entry (an older bulwark,

@@ -100,6 +100,7 @@ type recordingJournal struct {
 	entries map[string]JournalEntry
 	phases  []string
 	failPut bool
+	failDel bool
 	deleted []string
 }
 
@@ -125,6 +126,9 @@ func (j *recordingJournal) Put(e JournalEntry) error {
 func (j *recordingJournal) Delete(id string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.failDel {
+		return errors.New("read-only file system")
+	}
 	delete(j.entries, id)
 	j.deleted = append(j.deleted, id)
 	return nil

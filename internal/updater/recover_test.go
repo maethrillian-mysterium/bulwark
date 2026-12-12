@@ -494,3 +494,94 @@ func TestRecover_KeptHealthyEntry_NewRunning_Completed(t *testing.T) {
 		t.Fatalf("action %s err %v ops %v", r.Action, r.Err, d.ops)
 	}
 }
+
+// Review round 5 (M1): with no snapshot backend, a failed "healthy" write
+// plus a failed old-container removal and a failed journal delete leave a
+// stale "started" entry behind a healthy update. Recovery must not remove
+// the running new container and start the old image on unrestored data.
+func TestRecover_StaleStartedEntry_NoSnapshot_NewKeptRunning(t *testing.T) {
+	d := newPolicyDocker("always")
+	d.healthTimeline = healthyTimeline
+	d.failNth["remove"] = 1
+	j := &failOnPhase{recordingJournal: newRecordingJournal(), phase: PhaseHealthy}
+	j.failDel = true
+	u := fastUpdater(d)
+	u.Journal = j
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeApplied)
+	if e := j.entries["old-id"]; e.Phase != PhaseStarted {
+		t.Fatalf("setup: want a stale started entry, got %+v", e)
+	}
+	d.containers[res.NewContainerID].Running = true
+	d.ops = nil
+
+	got, err := u.Recover(context.Background(), d)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("Recover: %v %+v", err, got)
+	}
+	r := got[0]
+	if r.Action != RecoveryNeedsHuman {
+		t.Fatalf("action %s err %v ops %v", r.Action, r.Err, d.ops)
+	}
+	for _, op := range d.ops {
+		if strings.HasPrefix(op, "stop:") || strings.HasPrefix(op, "remove:") || strings.HasPrefix(op, "start:") || strings.HasPrefix(op, "rename:") {
+			t.Fatalf("recovery changed containers: %v", d.ops)
+		}
+	}
+	if !strings.Contains(r.Note, "journal entry could not be cleared") {
+		t.Errorf("note = %q, want the failed delete reported", r.Note)
+	}
+}
+
+// A snapshot recorded but no backend configured now is the same case: there
+// is nothing that can restore the data.
+func TestRecover_StartedPhase_NewRunning_NoBackend_NeedsHuman(t *testing.T) {
+	d := crashState(t, boolp(true))
+	u := fastUpdater(d)
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStarted, NewID: "new-app", SnapshotID: "tank/app@s"})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryNeedsHuman || containsOp(d.ops, "remove:new-app") || d.old().Running {
+		t.Fatalf("action %s err %v ops %v", r.Action, r.Err, d.ops)
+	}
+}
+
+// A new container that is not running (crashed, or killed with bulwark)
+// is no service to keep: without a snapshot the old one comes back, as an
+// in-process health rollback would do.
+func TestRecover_StartedPhase_NewStopped_NoSnapshot_RollsBack(t *testing.T) {
+	d := crashState(t, boolp(false))
+	u := fastUpdater(d)
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStarted, NewID: "new-app"})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryRolledBack {
+		t.Fatalf("action %s err %v ops %v", r.Action, r.Err, d.ops)
+	}
+	assertOldBack(t, d, "always")
+}
+
+// Review round 5 (L3): a healthy entry whose old container was started
+// again by hand is left alone, not force-removed.
+func TestRecover_HealthyPhase_OldRunning_NotRemoved(t *testing.T) {
+	d := crashState(t, boolp(true))
+	d.old().Running = true
+	u := fastUpdater(d)
+	u.Journal = journalWith(JournalEntry{Phase: PhaseHealthy, NewID: "new-app"})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryNeedsHuman || containsOp(d.ops, "remove:old-id") {
+		t.Fatalf("action %s err %v ops %v", r.Action, r.Err, d.ops)
+	}
+}
+
+// Review round 5 (L1): a recovery that worked stays reported as worked
+// when only its journal entry cannot be deleted.
+func TestRecover_DeleteFailure_KeepsAction(t *testing.T) {
+	d := crashState(t, boolp(true))
+	u := fastUpdater(d)
+	j := journalWith(JournalEntry{Phase: PhaseHealthy, NewID: "new-app"})
+	j.failDel = true
+	u.Journal = j
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryCompleted || r.Err != nil || !strings.Contains(r.Note, "could not be cleared") {
+		t.Fatalf("action %s err %v note %q", r.Action, r.Err, r.Note)
+	}
+}
