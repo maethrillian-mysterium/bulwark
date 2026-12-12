@@ -645,6 +645,15 @@ Flags:`)
 	)
 
 	if dockerClient != nil && (cronSchedule != nil || *scanInterval > 0) {
+		// schedule.jitter delays scheduled cycles only; the API trigger runs
+		// scans.TryRun directly and is never delayed.
+		jitter, jerr := loaded.JitterDuration() // nil-safe: no config file means no jitter
+		if jerr == nil && cronSchedule == nil && jitter > 0 && *scanInterval > 0 && jitter >= *scanInterval {
+			jerr = fmt.Errorf("schedule.jitter %s must be shorter than the scan interval %s", jitter, *scanInterval)
+		}
+		if jerr != nil {
+			return fmt.Errorf("run: %w", jerr)
+		}
 		sch := &scheduler.Scheduler{
 			Interval:       *scanInterval,
 			Cron:           cronSchedule,
@@ -652,6 +661,7 @@ Flags:`)
 			Job:            scanJob,
 			Logger:         logger,
 			Name:           "run/scheduler",
+			Jitter:         jitter,
 		}
 		// Expose SetCron to ReloadConfig so PATCH /api/v1/config/schedule
 		// updates the running cron expression without restart.

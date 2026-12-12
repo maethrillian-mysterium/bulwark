@@ -33,6 +33,15 @@ func (c *Config) validateSchedule() error {
 			return fmt.Errorf("schedule.scan_interval %q must not be negative", s.ScanInterval)
 		}
 	}
+	jitter, err := c.JitterDuration()
+	if err != nil {
+		return err
+	}
+	if jitter > 0 && s.ScanInterval != "" {
+		if iv, perr := time.ParseDuration(s.ScanInterval); perr == nil && iv > 0 && jitter >= iv {
+			return fmt.Errorf("schedule.jitter %q must be shorter than schedule.scan_interval %q", s.Jitter, s.ScanInterval)
+		}
+	}
 	for i, mw := range s.MaintenanceWindows {
 		if _, err := scheduler.ParseWindow(mw.Start, mw.End, mw.Days); err != nil {
 			return fmt.Errorf("schedule.maintenance_windows[%d]: %w", i, err)
@@ -49,6 +58,29 @@ func (c *Config) validateSchedule() error {
 		}
 	}
 	return nil
+}
+
+// MaxJitter bounds schedule.jitter: a longer random delay would make "scan
+// every N hours" meaningless for any sane interval.
+const MaxJitter = time.Hour
+
+// JitterDuration parses schedule.jitter. Empty is zero (no jitter). A
+// negative, unparseable or over-MaxJitter value is an error.
+func (c *Config) JitterDuration() (time.Duration, error) {
+	if c == nil || strings.TrimSpace(c.Schedule.Jitter) == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(c.Schedule.Jitter))
+	if err != nil {
+		return 0, fmt.Errorf("schedule.jitter %q: %w", c.Schedule.Jitter, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("schedule.jitter %q must not be negative", c.Schedule.Jitter)
+	}
+	if d > MaxJitter {
+		return 0, fmt.Errorf("schedule.jitter %q must not exceed %s", c.Schedule.Jitter, MaxJitter)
+	}
+	return d, nil
 }
 
 // HealthSettings is the parsed form of the health block. A zero field means

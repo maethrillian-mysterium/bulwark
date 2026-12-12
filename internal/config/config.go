@@ -113,8 +113,12 @@ type DockerConfig struct {
 }
 
 type ScheduleConfig struct {
-	Check              string              `yaml:"check"`
-	ScanInterval       string              `yaml:"scan_interval"`
+	Check        string `yaml:"check"`
+	ScanInterval string `yaml:"scan_interval"`
+	// Jitter, when set, delays each SCHEDULED cycle by a random duration in
+	// [0, jitter] so a fleet of instances does not hit registries in lockstep.
+	// Empty means no delay. API and manual triggers are never delayed.
+	Jitter             string              `yaml:"jitter"`
 	MaintenanceWindows []MaintenanceWindow `yaml:"maintenance_windows"`
 }
 

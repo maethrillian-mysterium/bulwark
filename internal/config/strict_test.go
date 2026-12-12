@@ -73,6 +73,7 @@ var dispositions = []disposition{
 	{"docker.tls", "", ""},
 	{"schedule.check", "cmd/bulwark/run.go", "Schedule.Check"},
 	{"schedule.scan_interval", "cmd/bulwark/run.go", "Schedule.ScanInterval"},
+	{"schedule.jitter", "cmd/bulwark/run.go", "JitterDuration"},
 	{"schedule.maintenance_windows", "cmd/bulwark/auth.go", "MaintenanceWindows"},
 	{"classification", "internal/config/config.go", "func (c *Config) ClassifierConfig"},
 	{"snapshots.backend", "cmd/bulwark/scan.go", "Snapshots.Backend"},
@@ -360,6 +361,40 @@ func TestExampleConfigLoads(t *testing.T) {
 		if onNotImplementedList(p) {
 			t.Errorf("example config sets not-implemented key %s uncommented", p)
 		}
+	}
+}
+
+func TestScheduleJitterValidation(t *testing.T) {
+	bad := []string{
+		"schedule:\n  jitter: -5s\n",
+		"schedule:\n  jitter: soon\n",
+		"schedule:\n  jitter: 61m\n",
+		"schedule:\n  scan_interval: 10m\n  jitter: 10m\n",
+		"schedule:\n  scan_interval: 10m\n  jitter: 11m\n",
+	}
+	for _, y := range bad {
+		if _, err := Load(writeTemp(t, y)); err == nil {
+			t.Errorf("Load(%q) must fail", y)
+		}
+	}
+	good := []string{
+		"schedule:\n  jitter: 5m\n",
+		"schedule:\n  jitter: 1h\n",
+		"schedule:\n  scan_interval: 10m\n  jitter: 9m\n",
+		"schedule:\n  check: '0 3 * * *'\n  jitter: 30s\n",
+	}
+	for _, y := range good {
+		if _, err := Load(writeTemp(t, y)); err != nil {
+			t.Errorf("Load(%q): %v", y, err)
+		}
+	}
+	d, _ := Defaults().JitterDuration()
+	if d != 0 {
+		t.Fatalf("default jitter = %s, want 0", d)
+	}
+	var nilCfg *Config
+	if d, err := nilCfg.JitterDuration(); d != 0 || err != nil {
+		t.Fatalf("nil config jitter = %s, %v", d, err)
 	}
 }
 
