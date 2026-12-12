@@ -225,14 +225,14 @@ func TestScanApply_OwnContainerHoldDoesNotHoldItsStack(t *testing.T) {
 	fd := &fakeDocker{
 		containers: []docker.Container{
 			{ID: selfID, Name: "bulwark", Image: "ghcr.io/ranklancer/bulwark:0.9.0", ImageID: "sha256:l1", Labels: compose("bulwark")},
-			{ID: "proxy-id", Name: "socket-proxy", Image: "example.com/proxy:1.0", ImageID: "sha256:l2", Labels: compose("socket-proxy")},
+			{ID: "proxy-id", Name: "socket-proxy", Image: "example.com/proxy:1.0.0", ImageID: "sha256:l2", Labels: compose("socket-proxy")},
 		},
 		images: map[string]*docker.ImageInspect{
 			"sha256:l1": {RepoDigests: []string{"ghcr.io/ranklancer/bulwark@sha256:old"}},
 			"sha256:l2": {RepoDigests: []string{"example.com/proxy@sha256:old"}},
 		},
 	}
-	fr := &fakeRegistry{digests: map[string]string{"ghcr.io/ranklancer/bulwark:0.9.0": "sha256:new", "example.com/proxy:1.0": "sha256:new"}}
+	fr := &fakeRegistry{digests: map[string]string{"ghcr.io/ranklancer/bulwark:0.9.0": "sha256:new", "example.com/proxy:1.0.0": "sha256:new"}}
 	stub := &stubUpdaterDocker{startupHealth: docker.HealthHealthy, containers: map[string]*docker.ContainerInspect{
 		selfID:     {ID: selfID, Name: "/bulwark", Running: true, Config: json.RawMessage(`{"Image":"x"}`)},
 		"proxy-id": {ID: "proxy-id", Name: "/socket-proxy", Image: "sha256:l2", Running: true, Config: json.RawMessage(`{"Image":"x"}`)},
