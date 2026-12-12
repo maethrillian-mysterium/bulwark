@@ -19,6 +19,11 @@ docker:
   host: tcp://socket-proxy:2375
   # Host-local install without a proxy? Use the raw socket instead:
   # host: unix:///var/run/docker.sock
+  # Containers in a crash loop (Docker state "restarting") are listed by Docker
+  # as running. Default false: they are skipped with a clear reason, since a
+  # crash-looping container cannot pass the post-update health verify. Set true
+  # to scan and manage them like any other container.
+  # include_restarting: false
   # TLS to the Docker API is NOT IMPLEMENTED YET. Setting docker.tls is a
   # startup error until it ships; use a docker-socket-proxy on a private
   # network instead.

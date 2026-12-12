@@ -104,6 +104,11 @@ type HooksConfig struct {
 
 type DockerConfig struct {
 	Host string `yaml:"host"`
+	// IncludeRestarting scans and manages containers whose Docker state is
+	// "restarting" (a crash loop). Default false: they are skipped, because a
+	// crash-looping container cannot pass the post-update health verify and an
+	// update is unlikely to be the cause or the cure (Watchtower parity).
+	IncludeRestarting bool `yaml:"include_restarting"`
 	TLS  struct {
 		Enabled bool   `yaml:"enabled"`
 		Cert    string `yaml:"cert"`

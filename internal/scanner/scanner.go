@@ -175,9 +175,24 @@ func (s *Scanner) logger() *slog.Logger {
 	return slog.Default()
 }
 
+// StateRestarting is the Docker container state of a crash-looping container.
+const StateRestarting = "restarting"
+
 // scanOne is the per-container pipeline. Pre-network filtering happens first
 // so excluded containers don't burn network budget.
 func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
+	// Crash-looping containers: Docker's default list (all=false) includes
+	// them because the daemon counts a restarting container as running. Skip
+	// them unless docker.include_restarting is set, before any network or
+	// inspect call.
+	if c.State == StateRestarting && (s.Config == nil || !s.Config.Docker.IncludeRestarting) {
+		return Result{
+			Container: c,
+			Skipped:   true,
+			SkipReason: "container is restarting (crash loop); skipped because docker.include_restarting is false " +
+				"(set it to true to scan and manage restarting containers)",
+		}
+	}
 	// Label trust boundary: inspect the running image first so bulwark.*
 	// labels its publisher baked in are dropped before anything reads them.
 	// Every downstream consumer (opt-out, risk, hooks, snapshot, the verify
