@@ -840,6 +840,13 @@ type activeSchedule struct {
 	interval time.Duration
 }
 
+// reloadDashboardSchedule re-resolves the schedule after a dashboard edit,
+// from the config file (or the built-in defaults without one) merged with
+// the configstore.
+func reloadDashboardSchedule(mu *sync.Mutex, loaded *config.Config, cs *configstore.Store, f scheduleFlags, active *activeSchedule, setCron func(*scheduler.CronSchedule), logger *slog.Logger) {
+	reloadSchedule(mu, func() *config.Config { return withDashboardSettings(loaded, cs) }, f, active, setCron, logger)
+}
+
 // reloadSchedule applies a dashboard/config change to the running scheduler.
 // The schedule goes through resolveSchedule with the startup flag bits, and is
 // only touched when the resolved result differs from what is running. The
@@ -849,13 +856,6 @@ type activeSchedule struct {
 //
 // mu is held across read-settings -> resolve -> SetCron so concurrent reloads
 // (net/http handlers) neither race on active nor apply a stale snapshot last.
-// reloadDashboardSchedule re-resolves the schedule after a dashboard edit,
-// from the config file (or the built-in defaults without one) merged with
-// the configstore.
-func reloadDashboardSchedule(mu *sync.Mutex, loaded *config.Config, cs *configstore.Store, f scheduleFlags, active *activeSchedule, setCron func(*scheduler.CronSchedule), logger *slog.Logger) {
-	reloadSchedule(mu, func() *config.Config { return withDashboardSettings(loaded, cs) }, f, active, setCron, logger)
-}
-
 func reloadSchedule(mu *sync.Mutex, effective func() *config.Config, f scheduleFlags, active *activeSchedule, setCron func(*scheduler.CronSchedule), logger *slog.Logger) {
 	mu.Lock()
 	defer mu.Unlock()

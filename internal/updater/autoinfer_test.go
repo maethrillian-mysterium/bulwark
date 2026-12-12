@@ -383,7 +383,7 @@ func TestAutoInfer_RecheckBeforeRestore(t *testing.T) {
 	res := applyInferred(t, u, "s-id", "example.com/sonarr:1.1", "sonarr")
 	assertLeftStopped(t, res, fd, snap)
 	if !errors.Is(res.Err, detect.ErrSharedTarget) || !strings.Contains(res.Err.Error(), "radarr") ||
-		!strings.Contains(res.Err.Error(), "Do not restore it while other containers use the dataset") {
+		!strings.Contains(res.Err.Error(), "Do not restore it:") {
 		t.Fatalf("err = %v, want the shared-dataset refusal naming radarr", res.Err)
 	}
 }
