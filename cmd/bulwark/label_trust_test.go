@@ -96,7 +96,7 @@ func labelTrustRunRecorded(t *testing.T, containerLabels, imageLabels, recorded 
 		startupHealth: docker.HealthHealthy,
 		containers: map[string]*docker.ContainerInspect{
 			"old-id": {
-				ID: "old-id", Name: "/sonarr", ImageRef: ltImage, Running: true,
+				ID: "old-id", Name: "/sonarr", Image: ltImageID, ImageRef: ltImage, Running: true,
 				Config:          json.RawMessage(`{"Image":"` + ltImage + `"}`),
 				HostConfig:      json.RawMessage(`{}`),
 				NetworkSettings: json.RawMessage(`{"Networks":{}}`),
@@ -312,7 +312,7 @@ func TestLabelTrust_RecreateDropsImageBakedLabels(t *testing.T) {
 	stubDoc := &stubUpdaterDocker{
 		startupHealth: docker.HealthHealthy,
 		containers: map[string]*docker.ContainerInspect{"old-id": {
-			ID: "old-id", Name: "/sonarr", ImageRef: ltImage, Running: true,
+			ID: "old-id", Name: "/sonarr", Image: ltImageID, ImageRef: ltImage, Running: true,
 			Config: cfgJSON, HostConfig: json.RawMessage(`{}`), NetworkSettings: json.RawMessage(`{"Networks":{}}`),
 		}},
 	}
@@ -386,7 +386,7 @@ func TestLabelTrust_HookOutsideRootAbortsApply(t *testing.T) {
 		Assessment:     &types.RiskAssessment{Level: types.RiskSafe},
 	}}
 	stubDoc := &stubUpdaterDocker{containers: map[string]*docker.ContainerInspect{"old-id": {
-		ID: "old-id", Name: "/sonarr", ImageRef: ltImage, Running: true,
+		ID: "old-id", Name: "/sonarr", Image: ltImageID, ImageRef: ltImage, Running: true,
 		Config: json.RawMessage(`{"Image":"` + ltImage + `"}`), HostConfig: json.RawMessage(`{}`),
 	}}}
 	upd := &updater.Updater{Docker: stubDoc, Hooks: hooks.ExecRunner{HooksRoot: t.TempDir()}}
