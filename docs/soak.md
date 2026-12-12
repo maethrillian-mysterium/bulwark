@@ -1,0 +1,346 @@
+# Soak kit
+
+This is the maintainer's runbook for the 28-day soak of the v1 release
+candidate. Everything here runs from your own machine and on your own host.
+Automated agents must not touch the soak host.
+
+## What the soak proves
+
+Section 2C of [the v1 plan](v1-plan.md) defines "proven in production": a
+signed release candidate runs on a real host for 28 consecutive days with no
+manual intervention in bulwark itself, applies real updates, and exercises at
+least one rollback that comes out good. A bad rollback fails the soak.
+
+CI proves the machinery on every engine version it supports
+(`.github/workflows/integration.yml`, including a rollback drill through the
+real CLI). The soak proves it against your real services, your real snapshots
+and your real alert channels over time. The evidence is the **soak ledger**,
+written by `scripts/soak-ledger.sh`.
+
+## Pre-soak checklist
+
+Work through this in order. Do not re-enable bulwark's compose profile until
+every item holds; that moment starts the clock.
+
+1. **Engine and compose versions.**
+   - `docker version --format '{{.Server.Version}} {{.Server.APIVersion}}'`
+     shows the engine you expect (the soak host runs 29.x, API 1.52).
+   - `docker compose version` works.
+   - The release candidate you deploy includes the Engine 29 create fix
+     (U10a). On a 29.x engine without it, every update fails and rolls back.
+2. **Socket proxy in place.** bulwark reaches the engine only through the
+   `socket-proxy` service from `docker-compose.example.yaml`
+   (`tecnativa/docker-socket-proxy`, pinned). It must allow, at least:
+   `VERSION=1`, `PING=1`, `INFO=1`, `CONTAINERS=1`, `IMAGES=1`,
+   `NETWORKS=1`, `VOLUMES=1` and `POST=1` (apply needs POST). Keep
+   `EXEC=0`, `SYSTEM=0`, `BUILD=0` and the rest denied. Then:
+   - `docker.host: tcp://socket-proxy:2375` in the soak config.
+   - The raw `/var/run/docker.sock` mount is gone from the bulwark service
+     (only the proxy mounts it, read-only).
+   - Check from inside: `docker exec bulwark bulwark scan --config /config/bulwark.yaml --data-dir /tmp/check`
+     lists your containers.
+3. **Release candidate image.** `BULWARK_VERSION` in your `.env` is the
+   signed RC tag, not `latest`. Verify the signature and SBOM before pulling
+   (see `docs/release/`).
+4. **ZFS snapshots.** The service needs a working snapshot backend because
+   `--apply` refuses to start without one.
+   - Pass `/dev/zfs` into the container, and bind-mount the host `zfs` and
+     `zpool` binaries read-only (see Step 12 of [DEPLOY.md](DEPLOY.md)).
+   - Delegate to the uid bulwark runs as, on each dataset it snapshots:
+     `zfs allow -u <uid-or-user> snapshot,rollback,destroy,mount <pool>/<dataset>`.
+     These are the subcommands bulwark runs: `zfs snapshot`, `zfs rollback`,
+     `zfs destroy` and `zfs list`.
+   - Prove it before the soak, as that uid: take a snapshot of a scratch
+     dataset, roll back to it, destroy it. On Linux a non-root user may be
+     refused the unmount that a rollback needs; if so, run bulwark as root in
+     its container and accept the wider blast radius, or fix the delegation.
+     Find this out now, not during the drill.
+   - Bind-mount the host's `/mnt` into bulwark at the same path with
+     `rslave` propagation (long form: `type: bind`, `source: /mnt`,
+     `target: /mnt`, `bind: { propagation: rslave }`), so snapshot targets can
+     be inferred from each container's bind mounts.
+5. **Soak config** (next section) is in your deployment repo, not this one,
+   and `bulwark run --config` starts with it (strict validation accepts it).
+6. **Record trust labels** through the operator channel. A trust label that is
+   not recorded is ignored and its container stays held. For bulwark itself:
+   `docker exec bulwark bulwark labels trust --data-dir /data bulwark bulwark.enable=false`.
+   Repeat for every `bulwark.snapshot.*`, `bulwark.hook.*` and
+   `bulwark.enable` label you rely on, then `bulwark labels list --data-dir /data`
+   to confirm. See [label-provenance.md](label-provenance.md).
+7. **Vulnerability scan source.** A directory of `trivy image --format json`
+   reports, mounted into bulwark, named by `security.cve_source.trivy.report_dir`.
+   Nothing auto-applies without a report for the target digest.
+8. **Alert channels.** Send a test through each channel from the running
+   container and confirm you received it on your phone or in your inbox
+   (`docker exec bulwark bulwark notify-test --config /config/bulwark.yaml`).
+9. **Dead-man ping.** The dead-man URL is pinged after every cycle by an
+   external monitor you own (healthchecks.io style); when pings stop, that
+   service alerts you. This lands with U17 (PR 98). Do not start the clock
+   without it, because it is the only thing that tells you bulwark itself died.
+10. **Start the clock.** Re-enable the compose profile, note the UTC time, and
+    write it down as `SOAK_START`. Run the ledger once (below) to get entry
+    zero.
+
+## Soak config
+
+A starting point, for your deployment repo. Hostnames and addresses are
+placeholders.
+
+```yaml
+docker:
+  host: tcp://socket-proxy:2375
+
+label_mode: opt-out
+
+schedule:
+  scan_interval: "6h"
+
+snapshots:
+  backend: zfs
+  allow_apply_without_backend: false
+
+health:
+  timeout: 60s
+  interval: 2s
+  threshold: 2
+  grace_period: 10s
+
+security:
+  enabled: true
+  severity_threshold: high
+  cve_source:
+    type: trivy
+    trivy:
+      report_dir: "${BULWARK_TRIVY_REPORT_DIR}"
+
+verify:
+  signature:
+    mode: block               # with no identities, every update waits for your pin
+  vuln:
+    mode: block
+    block_threshold: high
+
+notifications:
+  ntfy:
+    enabled: true
+    server_url: "https://ntfy.example.com"
+    topic: "bulwark-soak"
+    token: "${BULWARK_NTFY_TOKEN}"
+    min_level: safe
+  smtp:
+    enabled: true
+    host: "smtp.example.com"
+    port: 587
+    username: "bulwark@example.com"
+    password: "${BULWARK_SMTP_PASSWORD}"
+    from: "bulwark@example.com"
+    to: ["you@example.com"]
+    tls: true
+  # Dead-man ping, from U17 (PR 98). Key names are as planned; check
+  # configs/bulwark.example.yaml once it merges.
+  deadman:
+    url: "https://hc.example.com/ping/REPLACE_WITH_CHECK_ID"
+    fail_url: "https://hc.example.com/ping/REPLACE_WITH_CHECK_ID/fail"
+  # The shoutrrr URL form (notifications.shoutrrr) arrives with U12. Once it
+  # is merged you can use it for a second or third channel instead of smtp.
+
+logging:
+  level: info
+  format: text
+```
+
+Two channels is the minimum, and they should reach you by different paths
+(push plus email, not two chat rooms on the same service). `min_level: safe`
+so that you also see every applied update.
+
+Secrets come from `${VAR}` or `VAR_FILE`, never inline ([secrets.md](secrets.md)).
+
+## Applying updates during the soak
+
+bulwark applies an update only when a vulnerability scan covers its digest
+and a human approved that digest (or it is SAFE with a verified trusted
+signature, which this config does not enable). So each update is a short
+routine:
+
+1. `docker exec bulwark bulwark queue list --data-dir /data` shows what is
+   waiting and the target digest of each.
+2. Make sure a trivy report for that digest is in the report dir
+   (`trivy image --format json -o <report_dir>/<name>.json <image>@<digest>`).
+3. Approve it: `docker exec bulwark bulwark queue approve <container> --data-dir /data`.
+   Once the release candidate's `queue approve` accepts `--digest`, pass the
+   digest from step 1 so the approval names exactly what you reviewed.
+4. The next cycle applies it. The notification and the audit log say what
+   happened.
+
+Patch updates on a floating tag need the image to carry an
+`org.opencontainers.image.version` label and a tag that pins a version
+prefix (for example `postgres:16`). Images without one stay REVIEW, which is
+expected.
+
+## Rollback drill
+
+You need at least one exercised rollback. A natural one counts; a deliberate
+one is better because you choose the day and can watch it.
+
+### The sacrificial service
+
+A tiny service on its own dataset, with a healthcheck, that you do not care
+about. Version 1.0.0 is healthy and writes a marker file. Version 1.0.1 first
+**overwrites the marker**, then fails its healthcheck. After a good rollback
+the marker must be the original again, which proves the snapshot restore and
+not just the container swap.
+
+```dockerfile
+# Dockerfile.v1  (tag 1.0.0)
+FROM busybox:1.36
+LABEL org.opencontainers.image.version=1.0.0
+HEALTHCHECK --interval=2s --timeout=1s --retries=1 CMD true
+CMD ["sh","-c","[ -f /data/marker ] || echo original > /data/marker; exec sleep 3600"]
+```
+
+```dockerfile
+# Dockerfile.v2  (tag 1.0.1)
+FROM busybox:1.36
+LABEL org.opencontainers.image.version=1.0.1
+HEALTHCHECK --interval=2s --timeout=1s --retries=1 CMD false
+CMD ["sh","-c","echo overwritten-by-bad-update > /data/marker; exec sleep 3600"]
+```
+
+### Staging it in a registry
+
+bulwark talks to registries over HTTPS only. Use a private registry on your
+network with a certificate your host trusts (`registry.example.com`), or a
+`registry:2` with TLS whose CA you give bulwark through `SSL_CERT_FILE` in its
+environment. Then:
+
+1. Build and push v1 as both `1.0.0` and the floating tag `1`:
+   `docker build -f Dockerfile.v1 -t registry.example.com/drill/app:1.0.0 .`,
+   `docker tag registry.example.com/drill/app:1.0.0 registry.example.com/drill/app:1`,
+   push both.
+2. Create the dataset (`zfs create tank/drill`), then run the service on
+   `registry.example.com/drill/app:1` named `drill-app`, with `/data` bind
+   mounted from the dataset and the labels `bulwark.enable=true` and
+   `bulwark.snapshot.dataset=tank/drill`. Record both with
+   `bulwark labels trust --data-dir /data drill-app bulwark.enable=true bulwark.snapshot.dataset=tank/drill`.
+3. Wait until healthy. Check the starting state:
+   `cat /mnt/tank/drill/marker` prints `original`.
+4. Build v2, push it as `1.0.1`, then move the floating tag: `docker tag
+   registry.example.com/drill/app:1.0.1 registry.example.com/drill/app:1` and
+   push `:1`.
+5. Run a scan so the update shows up, put a clean trivy report for the new
+   digest in the report dir (an OS-packages Result with no vulnerabilities, as
+   `trivy image --format json` writes it), and approve it as in the routine
+   above.
+
+### Running and checking it
+
+Let the next cycle run (or `docker exec bulwark bulwark scan --apply --config /config/bulwark.yaml --data-dir /data` for a one-shot).
+A good rollback means all of these:
+
+1. `docker ps -a` shows `drill-app` running, and no `drill-app-bulwark-old`
+   or other leftover.
+2. It runs the old image:
+   `docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' drill-app` prints `1.0.0`.
+3. The data is restored: `cat /mnt/tank/drill/marker` prints `original`, not
+   `overwritten-by-bad-update`.
+4. The audit log has `apply.rolled_back` for `drill-app` and no `apply.failed`
+   containing `rollback failed`.
+5. You received the rolled-back alert on **both** channels.
+6. `scripts/soak-ledger.sh` (below) prints `VERDICT: rollback exercised, good`.
+
+Any step failing means the rollback was bad. That fails the soak: fix it, and
+the clock restarts.
+
+Clean up afterwards: remove `drill-app`, its dataset and its trust records
+(`bulwark labels revoke --data-dir /data drill-app`).
+
+## The ledger
+
+`scripts/soak-ledger.sh` needs bash, jq and coreutils on the host (check
+`jq --version`); the docker CLI is optional but gives you uptime, restarts,
+alert counts and disk summary.
+
+```sh
+scripts/soak-ledger.sh --data-dir /mnt/tank/apps/bulwark/data \
+  --container bulwark --since 2026-01-01T00:00:00Z \
+  --ledger /mnt/tank/apps/bulwark/soak-ledger.md
+```
+
+Flags: `--data-dir` (required), `--container`, `--since` (RFC 3339),
+`--ledger FILE` (append there instead of printing), `--format md|json`.
+
+Each run appends one entry: uptime and restart count, cycles, updates applied,
+rollbacks with time, container and detail (good and bad listed separately),
+other failures, alerts delivered and failed per channel, and disk use. The
+last line of an entry, and the only thing printed to the terminal with
+`--ledger`, is exactly one of:
+
+- `VERDICT: FAIL - bad rollback` (exit code 2)
+- `VERDICT: rollback exercised, good`
+- `VERDICT: no rollback exercised yet`
+
+Notes on the numbers:
+
+- **Cycles** come from the scan history files, and bulwark keeps only the
+  newest 100, so a window longer than about 25 days at a 6 hour interval
+  undercounts. Run the ledger daily with a 24 hour `--since` and add the daily
+  numbers up.
+- **Alerts** come from the container's logs (`notifier dispatched` and
+  `notifier failed`), so they cover only what the container's log driver still
+  holds. With the example compose file's 3 x 10 MB rotation, run it daily.
+- A dry run is never counted as an applied update.
+
+### Daily run
+
+Plain cron on the host (the 24 hour window in the example is GNU `date`):
+
+```cron
+5 6 * * * /opt/bulwark/scripts/soak-ledger.sh --data-dir /mnt/tank/apps/bulwark/data --container bulwark --since "$(date -u -d '24 hours ago' +\%Y-\%m-\%dT\%H:\%M:\%SZ)" --ledger /mnt/tank/apps/bulwark/soak-ledger.md
+```
+
+On TrueNAS use a Cron Job under System Settings with the same command and run
+it as a user that can read the data dir and talk to docker. The script writes
+the ledger file itself with `--ledger`, so the entry is kept whatever the job
+does with output. Leave "Hide Standard Output" off as well, otherwise you will
+not see the verdict line in the job's mail or log.
+
+Once a week, run it without `--ledger` and with `--since` set to `SOAK_START`
+to see the cumulative picture on screen.
+
+## What restarts the clock
+
+Only a change to code that decides or performs an update: classify, verify,
+snapshot, apply, rollback, notify. Documentation, CI, the MCP surface and the
+dashboard do not. An urgent security fix in one of those paths ships
+mid-soak and extends the clock by 7 days instead of restarting it.
+
+Restart the clock (and note the new `SOAK_START`) when:
+
+- a rollback is bad (a service left down, on the wrong image, or with its
+  data not restored to the pre-update snapshot), once it is fixed;
+- you change a deciding or performing path in the release candidate;
+- bulwark itself needed a manual intervention to keep running.
+
+## Pass and fail
+
+The soak **passes** when all of these hold:
+
+1. 28 consecutive days since `SOAK_START` with no manual intervention in
+   bulwark itself (the dead-man monitor shows no gap and restarts are
+   explained).
+2. Real updates were applied (`apply.success` entries for your actual
+   services, not only the drill).
+3. At least one rollback was exercised and came out good, the drill or a
+   natural one.
+4. No bad rollback at any point (the latest ledger verdict is not FAIL, and no
+   earlier entry in the current clock period is either).
+5. Alerts reached you on both channels for the applied updates and for the
+   rollback, with no `failed` counts you cannot explain.
+
+It **fails** on any bad rollback, and the clock restarts after the fix.
+
+## What to send back
+
+The ledger file (`soak-ledger.md`) for the whole period, plus the audit log
+(`audit.jsonl` from the data dir) if anything in it needs explaining. Both are
+already scrubbed of secrets by bulwark, but skim them before sharing.
