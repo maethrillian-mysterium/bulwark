@@ -219,7 +219,9 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	if s.TrustedLabels != nil {
 		recorded = s.TrustedLabels(c.Name)
 	}
+	enableUnrecorded := false
 	if rec := docker.RecordedLabels(c.Labels, recorded); len(rec.Removed) > 0 {
+		enableUnrecorded = slices.Contains(rec.Removed, "bulwark.enable")
 		c.Labels = rec.Labels
 		labelSourceProblems = append(labelSourceProblems, rec.Problems...)
 		s.logger().Warn("scan: ignoring trust label(s) not recorded as operator-set; record them with \"bulwark labels trust\"",
@@ -257,8 +259,13 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		default:
 			r.Skipped = true
 			r.SkipReason = "opt-in mode: container lacks an operator-set bulwark.enable=true"
-			if slices.Contains(imageBaked, "bulwark.enable") {
-				r.SkipReason += " (the image bakes one in, which is ignored; set a different spelling such as \"yes\" on the container)"
+			switch {
+			case slices.Contains(imageBaked, "bulwark.enable"):
+				r.SkipReason += " (the image bakes one in, which is ignored; set a different spelling such as \"yes\" on the container and record it with \"bulwark labels trust\")"
+			case enableUnrecorded:
+				// An opt-in another tool may have copied from an earlier
+				// image must not manage the container (U10l).
+				r.SkipReason += " (bulwark.enable is set but not recorded as operator-set; record it with \"bulwark labels trust --data-dir <dir> <container> bulwark.enable=<value>\")"
 			}
 			return r
 		}

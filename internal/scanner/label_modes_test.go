@@ -28,7 +28,18 @@ func lmScan(t *testing.T, mode string, labels, imageLabels map[string]string, in
 	fr := &fakeRegistry{digests: map[string]string{lmImage: "sha256:new"}}
 	cfg := config.Defaults()
 	cfg.LabelMode = mode
-	s := &Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg}
+	// The operator recorded every trust label on the container (U10l);
+	// these cases are about label modes, not provenance.
+	recorded := map[string]string{}
+	for k, v := range labels {
+		if docker.IsTrustLabel(k) && v != "" {
+			recorded[k] = v
+		}
+	}
+	s := &Scanner{
+		Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg,
+		TrustedLabels: func(string) map[string]string { return recorded },
+	}
 	res, err := s.Scan(context.Background(), false)
 	if err != nil || len(res) != 1 {
 		t.Fatalf("scan: %v %d", err, len(res))
@@ -272,5 +283,26 @@ func TestSortByDependencies_ComposeLabelIgnoresContainerNames(t *testing.T) {
 	got := SortByDependencies([]Result{web, other}, nil)
 	if !equalNames(got, []string{"web", "db"}) {
 		t.Fatalf("order = %v", names(got))
+	}
+}
+
+// U10l: in opt-in mode an enable=true that the operator has not recorded
+// (it may have been copied from an earlier image) does not opt in, and the
+// skip reason says how to record it.
+func TestOptIn_UnrecordedEnableDoesNotOptIn(t *testing.T) {
+	fd := &fakeDocker{
+		containers: []docker.Container{{ID: "c1", Name: "sonarr", Image: lmImage, ImageID: "sha256:img",
+			Labels: map[string]string{"bulwark.enable": "true"}}},
+		images: map[string]*docker.ImageInspect{"sha256:img": {}},
+	}
+	cfg := config.Defaults()
+	cfg.LabelMode = config.LabelModeOptIn
+	s := &Scanner{Docker: fd, Registry: &fakeRegistry{}, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg}
+	res, err := s.Scan(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res[0].Skipped || !contains(res[0].SkipReason, "labels trust") {
+		t.Fatalf("unrecorded opt-in must not manage the container: %+v", res[0])
 	}
 }
