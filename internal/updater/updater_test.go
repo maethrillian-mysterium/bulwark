@@ -81,6 +81,54 @@ type fakeDocker struct {
 
 	// missingImage makes InspectImage report the old image as absent.
 	missingImage bool
+
+	// listed is what ListContainers returns; failurePoints["list"] fails it.
+	listed []docker.Container
+	// imageIDs overrides the ID InspectImage reports for a reference.
+	imageIDs map[string]string
+	// healthByID pins the health reported for one container ID.
+	healthByID map[string]docker.HealthStatus
+	// createCfgs records every create body, in order.
+	createCfgs []docker.CreateContainerConfig
+	// lostAck makes the op ("rename:<id>" or "create:<name>") take effect
+	// and still return an error, like a response lost in transit.
+	lostAck map[string]bool
+	// listFn, when set, replaces the listed result (call is 1-based).
+	listFn     func(call int) []docker.Container
+	listCalls  int
+	stopClears bool // a stop marks the container not running
+	// hook runs on every ListContainers and StartContainer call (op "list" /
+	// "start:<id>"), after it is recorded.
+	hook func(op string)
+	// removed lists the containers whose removal succeeded.
+	removed []string
+	// imageHook runs at the start of every InspectImage call.
+	imageHook func(ref string)
+	// healthUntil reports HealthStarting for a container ID until the time.
+	healthUntil map[string]time.Time
+}
+
+// fail returns the injected error for op, or the per-target "op:target" one.
+func (f *fakeDocker) fail(op, target string) error {
+	if err := f.failurePoints[op+":"+target]; err != nil {
+		return err
+	}
+	return f.failurePoints[op]
+}
+
+func (f *fakeDocker) ListContainers(_ context.Context, _ bool) ([]docker.Container, error) {
+	f.ops = append(f.ops, "list")
+	if err := f.failurePoints["list"]; err != nil {
+		return nil, err
+	}
+	f.listCalls++
+	if f.hook != nil {
+		f.hook("list")
+	}
+	if f.listFn != nil {
+		return f.listFn(f.listCalls), nil
+	}
+	return f.listed, nil
 }
 
 type createRecord struct {
@@ -105,7 +153,28 @@ func (f *fakeDocker) InspectContainer(_ context.Context, id string) (*docker.Con
 	}
 	c, ok := f.containers[id]
 	if !ok {
+		for _, cc := range f.containers {
+			if cc.Name == "/"+id {
+				c, ok = cc, true
+				break
+			}
+		}
+	}
+	if !ok {
 		return nil, nil
+	}
+	if t, ok := f.healthUntil[id]; ok {
+		cp := *c
+		cp.Health = docker.HealthHealthy
+		if time.Now().Before(t) {
+			cp.Health = docker.HealthStarting
+		}
+		return &cp, nil
+	}
+	if h, ok := f.healthByID[id]; ok {
+		cp := *c
+		cp.Health = h
+		return &cp, nil
 	}
 	if f.healthTimeline != nil || f.inspectMutate != nil {
 		// Clone so the timeline doesn't mutate stored state.
@@ -127,22 +196,40 @@ func (f *fakeDocker) InspectContainer(_ context.Context, id string) (*docker.Con
 
 func (f *fakeDocker) InspectImage(_ context.Context, id string) (*docker.ImageInspect, error) {
 	f.ops = append(f.ops, "inspect-image:"+id)
+	if f.imageHook != nil {
+		f.imageHook(id)
+	}
 	if err := f.failurePoints["inspect-image"]; err != nil {
 		return nil, err
 	}
 	if f.missingImage {
 		return nil, nil
 	}
+	if v, ok := f.imageIDs[id]; ok {
+		return &docker.ImageInspect{ID: v, Config: json.RawMessage(`{"Env":["PATH=/usr/bin"]}`)}, nil
+	}
 	return &docker.ImageInspect{ID: id, Config: json.RawMessage(`{"Env":["PATH=/usr/bin"]}`)}, nil
 }
 
 func (f *fakeDocker) StopContainer(_ context.Context, id string, _ int) error {
 	f.ops = append(f.ops, "stop:"+id)
-	return f.failurePoints["stop"]
+	if f.hook != nil {
+		f.hook("stop:" + id)
+	}
+	if err := f.fail("stop", id); err != nil {
+		return err
+	}
+	if c, ok := f.containers[id]; ok && f.stopClears {
+		c.Running = false
+	}
+	return nil
 }
 func (f *fakeDocker) StartContainer(_ context.Context, id string) error {
 	f.ops = append(f.ops, "start:"+id)
-	if err := f.failurePoints["start"]; err != nil {
+	if f.hook != nil {
+		f.hook("start:" + id)
+	}
+	if err := f.fail("start", id); err != nil {
 		return err
 	}
 	if c, ok := f.containers[id]; ok {
@@ -150,24 +237,43 @@ func (f *fakeDocker) StartContainer(_ context.Context, id string) error {
 	}
 	return nil
 }
-func (f *fakeDocker) RemoveContainer(_ context.Context, id string, _ bool) error {
+func (f *fakeDocker) RemoveContainer(ctx context.Context, id string, _ bool) error {
 	f.ops = append(f.ops, "remove:"+id)
-	return f.failurePoints["remove"]
+	if err := f.fail("remove", id); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.removed = append(f.removed, id)
+	return nil
 }
-func (f *fakeDocker) RenameContainer(_ context.Context, id, newName string) error {
+func (f *fakeDocker) RenameContainer(ctx context.Context, id, newName string) error {
 	f.ops = append(f.ops, "rename:"+id+"->"+newName)
-	if err := f.failurePoints["rename"]; err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	lost := f.lostAck["rename:"+id+"->"+newName]
+	if err := f.failurePoints["rename:"+id+"->"+newName]; err != nil {
+		return err
+	}
+	if err := f.fail("rename", id); err != nil && !lost {
 		return err
 	}
 	// Update the indexed entry so subsequent lookups by new name work.
 	if c, ok := f.containers[id]; ok {
 		c.Name = "/" + newName
 	}
+	if lost {
+		return errors.New("rename ack lost")
+	}
 	return nil
 }
-func (f *fakeDocker) CreateContainer(_ context.Context, name string, _ docker.CreateContainerConfig) (string, error) {
+func (f *fakeDocker) CreateContainer(_ context.Context, name string, cfg docker.CreateContainerConfig) (string, error) {
 	f.ops = append(f.ops, "create:"+name)
-	if err := f.failurePoints["create"]; err != nil {
+	f.createCfgs = append(f.createCfgs, cfg)
+	lost := f.lostAck["create:"+name]
+	if err := f.fail("create", name); err != nil && !lost {
 		return "", err
 	}
 	newID := "new-" + name
@@ -179,6 +285,9 @@ func (f *fakeDocker) CreateContainer(_ context.Context, name string, _ docker.Cr
 		Config:  json.RawMessage(`{"Image":"new"}`),
 	}
 	f.created = append(f.created, createRecord{Name: name, Image: "new"})
+	if lost {
+		return "", errors.New("create ack lost")
+	}
 	return newID, nil
 }
 
@@ -237,7 +346,9 @@ func TestApply_HappyPath_NoHealthcheck(t *testing.T) {
 	want := []string{
 		"inspect:old-id",
 		"inspect-image:sha256:old-old-id",
+		"list",
 		"pull:lscr.io/linuxserver/sonarr:4.0.11-ls47",
+		"list", // dependents re-check right before the stop
 		"stop:old-id",
 		"rename:old-id->sonarr-bulwark-old",
 		"create:sonarr",
