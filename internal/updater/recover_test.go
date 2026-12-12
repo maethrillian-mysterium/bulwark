@@ -252,18 +252,39 @@ func TestRecover_ForeignContainerHoldsName_NeedsHumanNothingTouched(t *testing.T
 
 // --- leftovers with no journal entry ---------------------------------------------
 
-func TestRecover_Leftover_NoSnapshots_RestoredAndReported(t *testing.T) {
+// A leftover with no journal entry is never started, even with no
+// snapshot backend: nothing proves its data is the data it ran on.
+func TestRecover_Leftover_NoRecord_NeverStarted(t *testing.T) {
 	d := crashState(t, nil)
 	u := fastUpdater(d)
 	r := recoverOne(t, u, d)
-	if r.Action != RecoveryRolledBack || r.Err != nil {
-		t.Fatalf("action %s err %v", r.Action, r.Err)
+	if r.Action != RecoveryNeedsHuman || r.Journaled {
+		t.Fatalf("action %s journaled %v err %v", r.Action, r.Journaled, r.Err)
 	}
-	if d.old().NameWithoutSlash() != "app" || !d.old().Running {
-		t.Fatalf("leftover not restored: %v", d.ops)
+	if d.old().Running || d.old().NameWithoutSlash() != "app"+PreservedSuffix {
+		t.Fatalf("leftover touched: %v", d.ops)
 	}
-	if !strings.Contains(r.Note, "restart policy") {
-		t.Errorf("note should warn about the unknown restart policy: %q", r.Note)
+}
+
+// Review round 4: a needs-human result must stay needs-human on the next
+// start, after its journal entry is gone.
+func TestRecover_NeedsHumanStaysNeedsHumanOnNextStart(t *testing.T) {
+	d := newPolicyDocker("always")
+	d.healthTimeline = healthyTimeline
+	d.failNth["remove"] = 1
+	u := fastUpdater(d)
+	u.Journal = newRecordingJournal()
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeApplied)
+	delete(d.containers, res.NewContainerID)
+	for i := 0; i < 2; i++ {
+		r := recoverOne(t, u, d)
+		if r.Action != RecoveryNeedsHuman {
+			t.Fatalf("run %d: action %s", i+1, r.Action)
+		}
+	}
+	if d.old().Running {
+		t.Fatalf("old image started on a later run: %v", d.ops)
 	}
 }
 

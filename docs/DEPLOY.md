@@ -881,9 +881,10 @@ and sends a "Startup recovery" notification for each container:
   is completed (if it is not running, everything is kept for a human);
 - otherwise the new container is removed, the snapshot restored if the new
   container had started, and the old container renamed back and started;
-- a `<name>-bulwark-old` container with no journal entry is renamed back and
-  started only when nothing else holds `<name>` and no snapshot backend is
-  configured; anything else is left as found and reported for a human.
+- a `<name>-bulwark-old` container with no journal entry (an older bulwark,
+  no `--data-dir`, a failure already reported) is never started: it is left
+  as found and reported for a human on every start, and while it exists
+  `<name>` is not updated.
 
 While an update is in flight, and whenever bulwark leaves an old container
 stopped on purpose (its data could not be restored), that container's
@@ -892,4 +893,4 @@ beside its replacement or on the wrong data; if the daemon refuses that
 change, the update stops and the old container is restarted. Bulwark puts
 the policy back whenever it starts the container again, and a "needs a
 human" report names the policy it had. Without `--data-dir` there is no
-journal, so only the no-snapshot case above is recovered automatically.
+journal, so nothing is recovered automatically; leftovers are only reported.

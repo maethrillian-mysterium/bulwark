@@ -74,12 +74,11 @@ type Recovery struct {
 //     it is rolled back as for "started".
 //
 // A container named "<name>-bulwark-old" with no journal entry (a crash
-// with no journal, an older bulwark, or a rollback already reported as
-// failed) is restored only when that is provably no worse than the rollback
-// would have been: it is stopped, nothing holds its original name, and no
-// snapshot backend is configured (so there is no data restore to miss).
-// Anything else is reported for a human; a stopped leftover gets restart
-// policy "no" so a reboot cannot start it beside its replacement.
+// with no journal, an older bulwark, a rollback already reported as failed,
+// an update that passed health but whose old container could not be
+// removed) is never started: nothing proves its data is the data it ran
+// on. It is reported for a human every time, and a stopped one gets
+// restart policy "no" so a reboot cannot start it beside its replacement.
 func (u *Updater) Recover(ctx context.Context, lister ContainerLister) ([]Recovery, error) {
 	logger := u.Logger
 	if logger == nil {
@@ -338,24 +337,8 @@ func (u *Updater) recoverLeftover(c docker.Container, byName map[string]docker.C
 	if holder, ok := byName[name]; ok {
 		return needsHuman(fmt.Sprintf("%s is stopped under its preserved name %s; container %s holds the name %s, and bulwark has no record of which one should run", name, c.Name, holder.ID, name))
 	}
-	if u.Snapshots != nil {
-		return needsHuman(fmt.Sprintf("%s is stopped under its preserved name %s with no record of its update; a data snapshot may need restoring before it runs again", name, c.Name))
-	}
-
-	// Same as the end of a rollback with no snapshot: rename back, start.
-	if err := u.Docker.RenameContainer(ctx, c.ID, name); err != nil {
-		r.Action = RecoveryFailed
-		r.Err = fmt.Errorf("rename %s back to %s: %w", c.Name, name, err)
-		return r
-	}
-	if err := u.startAndConfirm(ctx, c.ID); err != nil {
-		r.Action = RecoveryFailed
-		r.Err = err
-		return r
-	}
-	r.Action = RecoveryRolledBack
-	if insp, err := u.Docker.InspectContainer(ctx, c.ID); err == nil && insp != nil && insp.RestartPolicy().IsNone() {
-		r.Note = "its restart policy is \"no\"; if that is not what it had before the update, set it again (docker update --restart)"
-	}
-	return r
+	// Never started without a record: the leftover may be from an update
+	// that passed health (its image may have migrated the data), from a
+	// rollback already reported as failed, or from one a human is handling.
+	return needsHuman(fmt.Sprintf("%s is stopped under its preserved name %s and bulwark has no record of its update, so it was left as found; if %s should run, rename it back and start it", name, c.Name, name))
 }

@@ -30,7 +30,7 @@ func enableCrashSafety(ctx context.Context, u *updater.Updater, dataDir string, 
 		u.Journal = updater.NewFileJournal(dataDir)
 		u.LockPath = filepath.Join(dataDir, updater.LockFileName)
 	} else {
-		logger.Warn("apply: no --data-dir, so updates are not journaled; an update interrupted by a crash or restart is only recovered when no snapshot is involved")
+		logger.Warn("apply: no --data-dir, so updates are not journaled; an update interrupted by a crash or restart is reported at the next start but not recovered automatically")
 	}
 	if lister != nil {
 		id, ambiguous := selfContainerID(ctx, lister, u.Docker)

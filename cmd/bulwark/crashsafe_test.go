@@ -125,8 +125,8 @@ func (l listingStub) ListContainers(_ context.Context, _ bool) ([]docker.Contain
 	return out, nil
 }
 
-// A leftover from an interrupted update is restored before the scan runs,
-// and the operator hears about it.
+// An update interrupted part way (journaled in the data directory) is
+// undone before the scan runs, and the operator hears about it.
 func TestScanApply_StartupRecoveryRestoresLeftoverAndNotifies(t *testing.T) {
 	withProc(t, "", "")
 	dataDir := t.TempDir()
@@ -136,6 +136,12 @@ func TestScanApply_StartupRecoveryRestoresLeftoverAndNotifies(t *testing.T) {
 		"old-id": {ID: "old-id", Name: "/app" + updater.PreservedSuffix, ImageRef: "ghcr.io/owner/app:1.0", Running: false, Config: json.RawMessage(`{"Image":"x"}`)},
 	}}
 	ls := listingStub{stub}
+	if err := updater.NewFileJournal(dataDir).Put(updater.JournalEntry{
+		Container: "app", OldID: "old-id", OldImage: "ghcr.io/owner/app:1.0", NewImage: "ghcr.io/owner/app:2.0",
+		Phase: updater.PhaseRecreating, RestartPolicy: docker.RestartPolicy{Name: "no"},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	upd := &updater.Updater{Docker: ls}
 	deps := scanDeps{Docker: &fakeDocker{}, Registry: &fakeRegistry{}, Notifiers: []notifier.Notifier{rec}, Store: st, Updater: upd}
 	var stdout, stderr bytes.Buffer
