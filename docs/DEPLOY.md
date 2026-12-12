@@ -1066,7 +1066,11 @@ and sends a "Startup recovery" notification for each container:
   keeps serving) and the update is reported for a human, because the new
   image may already have changed the data;
 - otherwise the new container is removed, the snapshot restored if the new
-  container had started, and the old container renamed back and started;
+  container had started, and the old container renamed back and started,
+  followed by the containers sharing its network (`network_mode:
+  service:`/`container:`) that were running before the update;
+- bulwark stopped while re-attaching those containers to the new one: all
+  of them are left as found and reported for a human;
 - a `<name>-bulwark-old` container with no journal entry (an older bulwark,
   no `--data-dir`, a failure already reported) is never started: it is left
   as found and reported for a human on every start, and while it exists

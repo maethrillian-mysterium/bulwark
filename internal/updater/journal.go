@@ -30,6 +30,11 @@ const (
 	// PhaseStarted: the new container NewID has been started and may have
 	// written to the data.
 	PhaseStarted Phase = "started"
+	// PhaseRepointing: the new container passed its health check and its
+	// shared-network dependents (Dependents) are being recreated against
+	// it. Each may be on the old parent, the new one, or between the two,
+	// so recovery leaves this to a human.
+	PhaseRepointing Phase = "repointing"
 	// PhaseHealthy: the new container passed its health check; only the
 	// removal of the old container and the snapshot remain.
 	PhaseHealthy Phase = "healthy"
@@ -53,6 +58,19 @@ type JournalEntry struct {
 	RestartPolicy docker.RestartPolicy `json:"restart_policy"`
 	Phase         Phase                `json:"phase"`
 	Started       time.Time            `json:"started"`
+	// Dependents are the containers sharing the old container's network
+	// namespace (network_mode container:/service:). The update stops them
+	// with it; recovery restarts the ones that were running once the old
+	// container is back, and names them when it leaves the update to a
+	// human.
+	Dependents []JournalDependent `json:"dependents,omitempty"`
+}
+
+// JournalDependent is one shared-network dependent of a journaled update.
+type JournalDependent struct {
+	Name       string `json:"name"`
+	ID         string `json:"id"`
+	WasRunning bool   `json:"was_running,omitempty"`
 }
 
 // Journal stores the in-flight update records that startup recovery

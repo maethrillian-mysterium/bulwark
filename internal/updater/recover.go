@@ -149,6 +149,9 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		if !e.RestartPolicy.IsNone() {
 			r.Err = fmt.Errorf("%w; the old container's restart policy before the update was %q", r.Err, e.RestartPolicy.Name)
 		}
+		if len(e.Dependents) > 0 {
+			r.Err = fmt.Errorf("%w; containers sharing its network (%s) may be stopped or attached to either container", r.Err, dependentNames(e.Dependents))
+		}
 		return r
 	}
 	if e.Container == "" {
@@ -240,8 +243,7 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 			r.Err = fmt.Errorf("%w: %w", ErrRollbackFailed, err)
 			return r
 		}
-		r.Action = RecoveryRolledBack
-		return r
+		return u.restartJournaledDependents(r, e, byID)
 	}
 
 	switch e.Phase {
@@ -270,8 +272,7 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 			r.Err = res.Err
 			return r
 		}
-		r.Action = RecoveryRolledBack
-		return r
+		return u.restartJournaledDependents(r, e, byID)
 
 	case PhaseRecreating:
 		if foreign {
@@ -286,6 +287,9 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 			return rollback(newID, true)
 		}
 		return rollback(newID, false)
+
+	case PhaseRepointing:
+		return needsHuman("bulwark stopped while re-attaching the containers that share the network of the new %s, which had passed its health check; the old container %s was kept stopped", e.Container, preserved)
 
 	case PhaseHealthy:
 		// The new container passed health and is gone now. Its image may
@@ -357,4 +361,45 @@ func (u *Updater) recoverLeftover(c docker.Container, byName map[string]docker.C
 	// that passed health (its image may have migrated the data), from a
 	// rollback already reported as failed, or from one a human is handling.
 	return needsHuman(fmt.Sprintf("%s is stopped under its preserved name %s and bulwark has no record of its update, so it was left as found; if %s should run, rename it back and start it", name, c.Name, name))
+}
+
+// restartJournaledDependents starts the shared-network dependents that were running
+// before the update, once a rollback has put the old container back under
+// the ID they are attached to. The update stopped them with it, and Docker
+// does not restart a container when the one whose network it shares comes
+// back.
+func (u *Updater) restartJournaledDependents(r Recovery, e JournalEntry, byID map[string]docker.Container) Recovery {
+	r.Action = RecoveryRolledBack
+	ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+	defer cancel()
+	var failed []string
+	for _, d := range e.Dependents {
+		if !d.WasRunning {
+			continue
+		}
+		c, ok := byID[d.ID]
+		if !ok {
+			failed = append(failed, d.Name+" (gone)")
+			continue
+		}
+		if c.State == "running" {
+			continue
+		}
+		if err := u.Docker.StartContainer(ctx, d.ID); err != nil {
+			failed = append(failed, fmt.Sprintf("%s (%v)", d.Name, err))
+		}
+	}
+	if len(failed) > 0 {
+		r.Action = RecoveryFailed
+		r.Err = fmt.Errorf("the old %s is back, but these containers sharing its network could not be restarted: %s", e.Container, strings.Join(failed, ", "))
+	}
+	return r
+}
+
+func dependentNames(deps []JournalDependent) string {
+	names := make([]string, 0, len(deps))
+	for _, d := range deps {
+		names = append(names, d.Name)
+	}
+	return strings.Join(names, ", ")
 }

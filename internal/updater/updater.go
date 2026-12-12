@@ -557,6 +557,9 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		Phase:            PhaseStopping,
 		Started:          u.now(),
 	}
+	for _, d := range deps {
+		entry.Dependents = append(entry.Dependents, JournalDependent{Name: d.name, ID: d.oldID, WasRunning: d.wasRunning})
+	}
 	if u.Journal != nil {
 		if err := u.Journal.Put(entry); err != nil {
 			res.Err = fmt.Errorf("journal: %w", err)
@@ -671,6 +674,16 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 
 	// --- 7.5. Re-attach shared-network dependents to the new container ----
 	// Also re-lists right before the old parent is removed (race check).
+	// Fatal journal write, like "started": a crash mid re-point must not be
+	// read as a crash during the health wait and rolled back under
+	// dependents already moved to the new container.
+	if len(deps) > 0 {
+		if err := advance(PhaseRepointing); err != nil {
+			rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+			finishRollback(&res, fmt.Errorf("journal: %w", err), rbErr)
+			return res
+		}
+	}
 	results, late, cause, undoErr := u.repointDependents(ctx, insp, deps, newID, logger)
 	if cause != nil {
 		deps = append(deps, late...) // restarted after the rollback if running

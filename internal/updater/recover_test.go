@@ -657,3 +657,119 @@ func TestApply_DeleteFailsAfterHealthy_EntryHealthyWithoutSnapshot(t *testing.T)
 		t.Fatalf("action %s err %v note %q", r.Action, r.Err, r.Note)
 	}
 }
+
+// --- shared-network dependents (U09) -------------------------------------
+
+// The journal names the dependents and enters "repointing" before they are
+// moved to the new container.
+func TestJournal_DependentsAndRepointingPhase(t *testing.T) {
+	u, fd := ndFixture(true)
+	j := newRecordingJournal()
+	var seen JournalEntry
+	u.Journal = &spyJournal{recordingJournal: j, onPut: func(e JournalEntry) {
+		if e.Phase == PhaseRepointing {
+			seen = e
+		}
+	}}
+	res := ndApply(u)
+	if res.Outcome != OutcomeApplied {
+		t.Fatalf("outcome %s err %v ops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if got := strings.Join(j.phases, ","); !strings.Contains(got, "started+new,repointing+new,healthy+new") {
+		t.Fatalf("phases %s", got)
+	}
+	if len(seen.Dependents) != 1 || seen.Dependents[0].Name != "sidecar" || seen.Dependents[0].ID != "d-id" || !seen.Dependents[0].WasRunning {
+		t.Fatalf("dependents %+v", seen.Dependents)
+	}
+}
+
+// A failed "repointing" write rolls back before any dependent is touched.
+func TestJournal_RepointingWriteFails_RollsBack(t *testing.T) {
+	u, fd := ndFixture(true)
+	u.Journal = &failOnPhase{recordingJournal: newRecordingJournal(), phase: PhaseRepointing}
+	res := ndApply(u)
+	if res.Outcome != OutcomeRolledBack {
+		t.Fatalf("outcome %s err %v ops %v", res.Outcome, res.Err, fd.ops)
+	}
+	for _, op := range fd.ops {
+		if strings.HasPrefix(op, "create:sidecar") {
+			t.Fatalf("dependent recreated after the journal failed: %v", fd.ops)
+		}
+	}
+}
+
+func crashStateWithDependent(t *testing.T, newRunning *bool) *policyDocker {
+	d := crashState(t, newRunning)
+	d.containers["dep-id"] = &docker.ContainerInspect{ID: "dep-id", Name: "/sidecar", Running: false,
+		Config: json.RawMessage(`{"Image":"ghcr.io/owner/side:1.0.0"}`), HostConfig: json.RawMessage(`{"NetworkMode":"container:old-id"}`)}
+	return d
+}
+
+// After a crash mid re-point both containers and the dependents are left
+// for a human, and the report names the dependents.
+func TestRecover_RepointingPhase_NeedsHumanNamesDependents(t *testing.T) {
+	d := crashStateWithDependent(t, boolp(true))
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	u.Journal = journalWith(JournalEntry{Phase: PhaseRepointing, NewID: "new-app", SnapshotID: "tank/app@s",
+		Dependents: []JournalDependent{{Name: "sidecar", ID: "dep-id", WasRunning: true}}})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryNeedsHuman || !strings.Contains(r.Err.Error(), "sidecar") {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	for _, op := range d.ops {
+		if strings.HasPrefix(op, "stop:") || strings.HasPrefix(op, "remove:") || strings.HasPrefix(op, "start:") || strings.HasPrefix(op, "rename:") {
+			t.Fatalf("recovery changed containers: %v", d.ops)
+		}
+	}
+	if len(snap.restored)+len(snap.destroyed) != 0 {
+		t.Fatalf("snapshot touched: %v %v", snap.restored, snap.destroyed)
+	}
+}
+
+// A rollback restarts the dependents that were running, after the old
+// container is back; ones that were stopped stay stopped.
+func TestRecover_RollbackRestartsRunningDependents(t *testing.T) {
+	d := crashStateWithDependent(t, boolp(true))
+	d.containers["idle-id"] = &docker.ContainerInspect{ID: "idle-id", Name: "/idle", Config: json.RawMessage(`{"Image":"x"}`)}
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStarted, NewID: "new-app", SnapshotID: "tank/app@s",
+		Dependents: []JournalDependent{{Name: "sidecar", ID: "dep-id", WasRunning: true}, {Name: "idle", ID: "idle-id"}}})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryRolledBack {
+		t.Fatalf("action %s err %v ops %v", r.Action, r.Err, d.ops)
+	}
+	old, dep := indexOf(d.ops, "start:old-id"), indexOf(d.ops, "start:dep-id")
+	if dep < 0 || dep < old {
+		t.Fatalf("dependent not restarted after the old container: %v", d.ops)
+	}
+	if containsOp(d.ops, "start:idle-id") {
+		t.Fatalf("a stopped dependent was started: %v", d.ops)
+	}
+}
+
+// A dependent that cannot be restarted makes the recovery a failure.
+func TestRecover_DependentGone_Failed(t *testing.T) {
+	d := crashState(t, nil)
+	u := fastUpdater(d)
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStopping,
+		Dependents: []JournalDependent{{Name: "sidecar", ID: "dep-id", WasRunning: true}}})
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryFailed || !strings.Contains(r.Err.Error(), "sidecar") {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	assertOldBack(t, d, "always")
+}
+
+type spyJournal struct {
+	*recordingJournal
+	onPut func(JournalEntry)
+}
+
+func (s *spyJournal) Put(e JournalEntry) error {
+	s.onPut(e)
+	return s.recordingJournal.Put(e)
+}
