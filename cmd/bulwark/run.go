@@ -684,6 +684,7 @@ Flags:`)
 		if jerr != nil {
 			return fmt.Errorf("run: %w", jerr)
 		}
+		warnJitterPastWindow(logger, cronSchedule, jitter, parseMaintenanceWindows(loaded, logger), time.Now())
 		sch := &scheduler.Scheduler{
 			Interval:       *scanInterval,
 			Cron:           cronSchedule,
@@ -1109,4 +1110,20 @@ func pinnedSettings(f scheduleFlags, healthTimeoutSet, verboseSet bool) []api.Pi
 		out = append(out, api.PinnedSetting{Field: "logging.level", Flag: "-v"})
 	}
 	return out
+}
+
+// warnJitterPastWindow logs a startup WARN (never an error) when a cron fire
+// inside a maintenance window plus schedule.jitter can land after that
+// window's end: the window is checked after the jitter delay, so such a cycle
+// does not apply. Fire the cron at the window start.
+func warnJitterPastWindow(logger *slog.Logger, cron *scheduler.CronSchedule, jitter time.Duration, windows []scheduler.Window, from time.Time) {
+	if logger == nil {
+		return
+	}
+	esc := scheduler.JitterEscapes(cron, windows, jitter, from)
+	if len(esc) == 0 {
+		return
+	}
+	logger.Warn("run: schedule.jitter can push a cron-fired cycle past its maintenance window, so it would not apply; fire the cron at the window start",
+		"cron", cron.String(), "jitter", jitter.String(), "affected_fires_next_7d", len(esc), "first", esc[0].Format(time.RFC3339))
 }

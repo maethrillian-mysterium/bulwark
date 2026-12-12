@@ -44,6 +44,9 @@ schedule:
   #                             # be shorter than scan_interval and than every maintenance
   #                             # window (the window is checked after the delay). Never delays API/manual
   #                             # triggers or the startup scan. Default: off.
+  #                             # With `check:` fire the cron at the window START: a cycle whose
+  #                             # jittered start falls outside the window does not apply (a
+  #                             # startup WARN flags a cron fire + jitter that can pass the end).
   maintenance_windows:
     - start: "02:00"
       end:   "06:00"

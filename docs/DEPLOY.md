@@ -246,8 +246,9 @@ project or `bulwark.depends-on` set (either direction) is failed-held,
 restarting, or has an update a full cycle might apply: the trust gate, labels
 and snapshot target of an unselected container are not evaluated, so Bulwark
 cannot know that it would not hold. Select the whole stack, or let the next
-full cycle handle it. A POST without `image` is unchanged. Same auth and CSRF
-rules as a plain trigger.
+full cycle handle it. A POST with no query is unchanged. Any query parameter
+other than `image` (a typo such as `?images=` or `?Image=`) is a 400: it never
+silently runs a full cycle. Same auth and CSRF rules as a plain trigger.
 
 Then walk the [UAT smoke-test playbook](UAT.md) — sections 1 through 9 are
 read-only; sections 10–12 are destructive (`--apply`) and should be run
@@ -386,10 +387,18 @@ is one action. Anything never recorded reads `unknown`, `not scanned` or
 `none recorded`; a passing scan reads `passed (none at or above <threshold>)`,
 never plain "clean". A new tag is assessed at most REVIEW ("new tag: review
 until pinned"), never SAFE. It never overwrites an existing pin for that
-stack/service whose state is captured, `promoted` or an active `canary`: it is
-held (audit `reconcile.held`) until you promote or clear the current pin; it
-only creates a record or replaces another candidate. A `candidate` record is
-a proposal, not a pin: `bulwark admit` still reports that image as unpinned.
+stack/service whose state is captured (`capture --apply`), `promoted` or an
+active `canary`: it is held (audit `reconcile.held`) until you promote or clear
+the current pin; it only creates a record or replaces another reconcile
+proposal. An active canary is held for every update, new tag or not. The hold
+is re-checked under a cross-process lock (`pins.json.lock`) right before the
+write, so a canary started meanwhile by the CLI is never overwritten. A
+reconcile record carries `"proposed": true` and is a proposal, not a pin:
+`bulwark admit` reports that image as unpinned. A captured pin (also recorded as
+`candidate`, but written into the compose file) and a legacy `pins.json`
+without the field both count as pinned. A proposal does not inherit the backup
+path of the record it replaces (its digest was never written to compose), so
+`canary rollback` cannot restore a stale file.
 
 > The DIUN webhook uses its own `api.diun.token` (machine-to-machine
 > bearer), not `api.auth`. Server-to-server callers don't have a human
@@ -891,6 +900,10 @@ All are off by default; see `configs/bulwark.example.yaml` for the keys.
   scan are never delayed. The delay comes first and a maintenance window is
   checked after it, so `jitter` must be shorter than every
   `schedule.maintenance_windows` entry (a longer one is rejected at startup).
+  Fire the cron (`schedule.check`) at the window start: a cycle whose jittered
+  start lands outside the window does not apply. At startup a WARN is logged
+  when, over the next week, a cron fire inside a window plus `jitter` can pass
+  that window's end (a warning only, never an error).
 - **`notifications.deadman.url` / `fail_url`**: healthchecks.io / Uptime Kuma
   push style. After each scan cycle Bulwark GETs `url` when the cycle is
   healthy and `fail_url` when it is not (nothing if unset, so the missing ping
@@ -911,13 +924,18 @@ All are off by default; see `configs/bulwark.example.yaml` for the keys.
   are skipped (reason shown in the scan) unless this is `true`. A skipped
   restarting container still holds its compose project and the containers that
   name it in `bulwark.depends-on`: they are stack-skipped, not applied around it.
+  Only the restarting skip holds: a restarting container that is excluded,
+  opted out (`bulwark.enable=false`) or not opted in (opt-in mode) is skipped
+  for that reason and holds nothing.
 - **`registries.plain_http` / `registries.insecure_tls`**: name each registry
   explicitly (`host[:port]`, exact match, no wildcards, never Docker Hub).
   Each is logged at WARN on startup. The Docker daemon needs its own
   `insecure-registries` entry to actually pull from such a registry. The
   `reconcile`, `capture` and `check` CLI commands do not honour these two
   lists yet: against such a registry they fail closed (`bulwark run`, `serve`
-  and `scan` do honour them).
+  and `scan` do honour them). A registry's bearer-token realm must be `https://`
+  (credentials are sent to it); an `http://` realm is refused unless its
+  `host[:port]` is itself listed in `plain_http`, and any other scheme is refused.
 
 ---
 
