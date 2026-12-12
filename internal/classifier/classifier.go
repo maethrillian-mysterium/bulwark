@@ -128,7 +128,20 @@ func New(cfg Config) *Classifier {
 // medium-confidence verdicts based on semver alone.
 //
 // The returned RiskAssessment is never nil unless err is non-nil.
-func (c *Classifier) Classify(_ context.Context, current, available types.ImageInfo, notes *ReleaseNotes) (*types.RiskAssessment, error) {
+//
+// Classify has no version evidence, so a digest change on a floating tag
+// (see IsFloatingTag) is REVIEW. Callers that can read the image version of
+// both digests use ClassifyWithEvidence.
+func (c *Classifier) Classify(ctx context.Context, current, available types.ImageInfo, notes *ReleaseNotes) (*types.RiskAssessment, error) {
+	return c.ClassifyWithEvidence(ctx, current, available, notes, nil)
+}
+
+// ClassifyWithEvidence is Classify plus the image versions the two digests
+// claim (ev may be nil). The evidence is consulted only for a digest change on
+// a floating tag: such a change is SAFE (per policy) only when ev shows a
+// rebuild of the same version or a patch-only bump; otherwise it is at least
+// REVIEW. A tag that is patch-precise ("1.2.3") ignores ev.
+func (c *Classifier) ClassifyWithEvidence(_ context.Context, current, available types.ImageInfo, notes *ReleaseNotes, ev *VersionEvidence) (*types.RiskAssessment, error) {
 	if current.Repository != available.Repository && current.Repository != "" && available.Repository != "" {
 		return nil, fmt.Errorf("classifier: repository mismatch: current=%q available=%q", current.Repository, available.Repository)
 	}
@@ -142,13 +155,23 @@ func (c *Classifier) Classify(_ context.Context, current, available types.ImageI
 	if repo == "" {
 		repo = current.Repository
 	}
-	if isTrustedRebuilder(repo, c.cfg.TrustedRebuilders) && delta.Kind == types.ChangeDigest {
+	//
+	// A floating tag ("16", "stable") is the exception: the same tag can move
+	// to a new upstream release, so a digest change there is judged on the
+	// version evidence instead (H4; see docs/design/decision-floating-tags.md).
+	floating := delta.Kind == types.ChangeDigest && IsFloatingTag(available.Tag)
+	if !floating && isTrustedRebuilder(repo, c.cfg.TrustedRebuilders) && delta.Kind == types.ChangeDigest {
 		delta.Kind = types.ChangeLSIORebuild
 	}
 
 	level := c.cfg.Policy.levelFor(delta.Kind)
 	confidence := types.ConfidenceMedium
 	rationale := baseRationale(delta.Kind, current, available)
+	if floating {
+		var why string
+		level, confidence, why = c.applyFloating(&delta, available.Tag, repo, ev)
+		rationale = why
+	}
 
 	switch delta.Kind {
 	case types.ChangeNone:
@@ -165,8 +188,12 @@ func (c *Classifier) Classify(_ context.Context, current, available types.ImageI
 			Delta:      delta,
 			Confidence: types.ConfidenceLow,
 		}, nil
-	case types.ChangeLatest, types.ChangeDigest:
+	case types.ChangeLatest:
 		confidence = types.ConfidenceLow
+	case types.ChangeDigest:
+		if !floating {
+			confidence = types.ConfidenceLow
+		}
 	}
 
 	var matched []KeywordMatch

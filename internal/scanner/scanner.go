@@ -39,6 +39,15 @@ type DigestResolver interface {
 	Resolve(ctx context.Context, ref registry.Reference) (string, error)
 }
 
+// VersionReader is optionally implemented by the DigestResolver (the
+// production *registry.Client does). It reads the image version label of a
+// digest, which the classifier needs to judge a digest change on a floating
+// tag such as "16" or "stable". A resolver without it, or a read that fails,
+// leaves the evidence empty and the classifier fails closed to REVIEW.
+type VersionReader interface {
+	ImageVersion(ctx context.Context, ref registry.Reference, digest string) (string, error)
+}
+
 // NotesFetcher is the subset of the releasenotes package the scanner depends on.
 // Optional — pass nil to skip the release-notes step.
 type NotesFetcher interface {
@@ -315,7 +324,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		// Note fetch failures are intentionally non-fatal — we want the verdict.
 	}
 
-	assessment, err := s.Classifier.Classify(ctx, current, available, notes)
+	assessment, err := s.Classifier.ClassifyWithEvidence(ctx, current, available, notes, s.versionEvidence(ctx, r))
 	if err != nil {
 		r.Err = fmt.Errorf("classify: %w", err)
 		return r
@@ -365,6 +374,28 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	}
 	r.Assessment = assessment
 	return r
+}
+
+// versionEvidence reads the image version of the running and the candidate
+// digest when the tag floats and there is an update to judge. It returns nil
+// when no evidence is needed or the resolver cannot read versions; a failed
+// read leaves that side empty. Either way the classifier fails closed.
+func (s *Scanner) versionEvidence(ctx context.Context, r Result) *classifier.VersionEvidence {
+	if !r.HasUpdate() || !classifier.IsFloatingTag(r.Reference.Tag) {
+		return nil
+	}
+	vr, ok := s.Registry.(VersionReader)
+	if !ok {
+		return nil
+	}
+	ev := &classifier.VersionEvidence{}
+	if v, err := vr.ImageVersion(ctx, r.Reference, r.LocalDigest); err == nil {
+		ev.Current = v
+	}
+	if v, err := vr.ImageVersion(ctx, r.Reference, r.RegistryDigest); err == nil {
+		ev.Available = v
+	}
+	return ev
 }
 
 func hasEnableProblem(problems []string) bool {

@@ -565,9 +565,9 @@ func TestScanApply_ComposeStack_AppliesDepsBeforeDependents(t *testing.T) {
 
 	fd, fr, stubDoc := buildComposeFixture(t, []composeSpec{
 		{name: "web", project: "demo", dependsOn: "db:service_started:true",
-			imageRef: "ghcr.io/owner/web:1.0", imageID: "sha256:l-web"},
+			imageRef: "ghcr.io/owner/web:1.0.0", imageID: "sha256:l-web"},
 		{name: "db", project: "demo", dependsOn: "",
-			imageRef: "ghcr.io/owner/db:1.0", imageID: "sha256:l-db"},
+			imageRef: "ghcr.io/owner/db:1.0.0", imageID: "sha256:l-db"},
 	}, docker.HealthHealthy)
 
 	upd := &updater.Updater{
@@ -598,7 +598,7 @@ func TestScanApply_ComposeStack_AppliesDepsBeforeDependents(t *testing.T) {
 	if len(order) != 2 {
 		t.Fatalf("pull order = %v, want 2 entries", order)
 	}
-	if order[0] != "ghcr.io/owner/db:1.0@sha256:new-db" || order[1] != "ghcr.io/owner/web:1.0@sha256:new-web" {
+	if order[0] != "ghcr.io/owner/db:1.0.0@sha256:new-db" || order[1] != "ghcr.io/owner/web:1.0.0@sha256:new-web" {
 		t.Errorf("dependency-first violated: pull order = %v", order)
 	}
 }
@@ -612,9 +612,9 @@ func TestScanApply_ComposeStack_StopsOnFailure_PeerStackSkipped(t *testing.T) {
 
 	fd, fr, stubDoc := buildComposeFixture(t, []composeSpec{
 		{name: "db", project: "demo", dependsOn: "",
-			imageRef: "ghcr.io/owner/db:1.0", imageID: "sha256:l-db"},
+			imageRef: "ghcr.io/owner/db:1.0.0", imageID: "sha256:l-db"},
 		{name: "web", project: "demo", dependsOn: "db:service_started:true",
-			imageRef: "ghcr.io/owner/web:1.0", imageID: "sha256:l-web"},
+			imageRef: "ghcr.io/owner/web:1.0.0", imageID: "sha256:l-web"},
 	}, docker.HealthUnhealthy)
 
 	upd := &updater.Updater{
@@ -763,11 +763,11 @@ func TestScanApply_ComposeStack_FailureDoesNotBlockOtherStacks(t *testing.T) {
 
 	fd, fr, stubDoc := buildComposeFixture(t, []composeSpec{
 		{name: "db", project: "demo", dependsOn: "",
-			imageRef: "ghcr.io/owner/db:1.0", imageID: "sha256:l-db"},
+			imageRef: "ghcr.io/owner/db:1.0.0", imageID: "sha256:l-db"},
 		{name: "web", project: "demo", dependsOn: "db:service_started:true",
-			imageRef: "ghcr.io/owner/web:1.0", imageID: "sha256:l-web"},
+			imageRef: "ghcr.io/owner/web:1.0.0", imageID: "sha256:l-web"},
 		{name: "queue", project: "other", dependsOn: "",
-			imageRef: "ghcr.io/owner/queue:1.0", imageID: "sha256:l-queue"},
+			imageRef: "ghcr.io/owner/queue:1.0.0", imageID: "sha256:l-queue"},
 	}, docker.HealthUnhealthy)
 
 	upd := &updater.Updater{
@@ -800,7 +800,7 @@ func TestScanApply_ComposeStack_FailureDoesNotBlockOtherStacks(t *testing.T) {
 	pulled := append([]string(nil), stubDoc.pullOrder...)
 	stubDoc.pullMu.Unlock()
 	for _, ref := range pulled {
-		if ref == "ghcr.io/owner/web:1.0" {
+		if ref == "ghcr.io/owner/web:1.0.0" {
 			t.Errorf("web should have been stack-skipped; pulled %v", pulled)
 		}
 	}

@@ -170,11 +170,15 @@ func TestClassify_RepositoryMismatchIsError(t *testing.T) {
 }
 
 func TestClassify_TrustedRebuilderUpgradesDigestToLSIORebuild(t *testing.T) {
+	// "4" floats, so the rebuild promotion needs version evidence that the
+	// upstream release is unchanged (H4). Without it the verdict is REVIEW;
+	// see TestClassifyFloating_TrustedRebuilderWithoutEvidence.
 	c := New(DefaultConfig())
-	got, err := c.Classify(context.Background(),
-		types.ImageInfo{Repository: "lscr.io/linuxserver/sonarr", Tag: "stable", Digest: "sha256:aaa"},
-		types.ImageInfo{Repository: "lscr.io/linuxserver/sonarr", Tag: "stable", Digest: "sha256:bbb"},
+	got, err := c.ClassifyWithEvidence(context.Background(),
+		types.ImageInfo{Repository: "lscr.io/linuxserver/sonarr", Tag: "4", Digest: "sha256:aaa"},
+		types.ImageInfo{Repository: "lscr.io/linuxserver/sonarr", Tag: "4", Digest: "sha256:bbb"},
 		nil,
+		&VersionEvidence{Current: "4.0.10.2544-ls45", Available: "4.0.10.2544-ls46"},
 	)
 	if err != nil {
 		t.Fatalf("Classify error: %v", err)
