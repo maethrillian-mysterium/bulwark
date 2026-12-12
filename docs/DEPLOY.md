@@ -899,11 +899,14 @@ All are off by default; see `configs/bulwark.example.yaml` for the keys.
   `rollback_failed` or `stop_failed_restored`; or the scan could not be
   recorded to the store. Some containers erroring (one flaky private registry)
   and a good rollback are healthy; they are logged and notified separately.
-  Use `https://` URLs (the token travels in the URL). 10s timeout, http/https only, redirects not followed.
+  Use `https://` URLs (the token travels in the URL). 10s timeout, http/https only,
+  redirects not followed. A WARN at startup flags an `http://` URL (host only).
   The URL is a secret: keep it in `${VAR}` / `VAR_FILE`; it is never logged
   (only the host) and the dashboard shows it as `***`.
 - **`docker.include_restarting`**: containers Docker reports as `restarting`
-  are skipped (reason shown in the scan) unless this is `true`.
+  are skipped (reason shown in the scan) unless this is `true`. A skipped
+  restarting container still holds its compose project and the containers that
+  name it in `bulwark.depends-on`: they are stack-skipped, not applied around it.
 - **`registries.plain_http` / `registries.insecure_tls`**: name each registry
   explicitly (`host[:port]`, exact match, no wildcards, never Docker Hub).
   Each is logged at WARN on startup. The Docker daemon needs its own
