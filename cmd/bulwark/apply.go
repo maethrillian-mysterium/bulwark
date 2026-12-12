@@ -149,6 +149,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		if !levelEligible(r, rec.st) {
 			continue // waiting for review or BREAKING: not a hold
 		}
+		if r.MonitorOnly {
+			continue // bulwark.monitor-only: scanned and notified, never applied, not a hold
+		}
 		if len(r.LabelProblems) > 0 {
 			// An update that would otherwise auto-apply but carries
 			// unusable bulwark.* labels is held, and like any hold it
@@ -172,6 +175,22 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		r := c.r
 		if c.held != nil {
 			out[r.Container.Name] = *c.held
+			continue
+		}
+		// bulwark.depends-on: never apply on top of a dependency that did not
+		// apply cleanly this cycle (failed, rolled back, held or skipped).
+		depSkipped := false
+		for _, dep := range r.Dependencies {
+			if doc, ok := out[dep]; ok && !doc.Success {
+				out[r.Container.Name] = applyOutcome{StackSkipped: true, StackPeer: dep, OldImage: r.Container.Image, NewImage: r.Reference.String()}
+				detail := fmt.Sprintf("bulwark.depends-on: dependency %q did not apply cleanly earlier in this cycle", dep)
+				logger.Warn("apply: stack-skipped", "container", r.Container.Name, "peer", dep, "reason", detail, "dry_run", rec.dryRun)
+				rec.record(r, store.ActionStackSkipped, api.EventApplyStackSkipped, detail)
+				depSkipped = true
+				break
+			}
+		}
+		if depSkipped {
 			continue
 		}
 		if c.project != "" {
