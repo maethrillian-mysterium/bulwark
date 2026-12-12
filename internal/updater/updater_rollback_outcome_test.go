@@ -705,8 +705,9 @@ func TestOutcome_BackendRefusesRestore_RollbackFailedSentinelKept(t *testing.T) 
 // container and the context of the forced remove that follows it.
 type slowStopDocker struct {
 	*outcomeDocker
-	stopCtx   context.Context
-	removeCtx context.Context
+	stopCtx       context.Context
+	removeCtx     context.Context
+	removeCtxLive bool
 }
 
 func (s *slowStopDocker) StopContainer(ctx context.Context, id string, t int) error {
@@ -722,6 +723,7 @@ func (s *slowStopDocker) StopContainer(ctx context.Context, id string, t int) er
 func (s *slowStopDocker) RemoveContainer(ctx context.Context, id string, force bool) error {
 	if strings.HasPrefix(id, "new-") {
 		s.removeCtx = ctx
+		s.removeCtxLive = ctx.Err() == nil
 	}
 	return s.outcomeDocker.RemoveContainer(ctx, id, force)
 }
@@ -740,7 +742,61 @@ func TestOutcome_RollbackRemoveNewHasItsOwnDeadline(t *testing.T) {
 	if d.removeCtx == d.stopCtx {
 		t.Fatal("forced remove reused the stop's context; a stop that used up its deadline would strand the new container")
 	}
+	if !d.removeCtxLive {
+		t.Error("forced remove ran on an expired context")
+	}
 	if d.stopCtx.Err() == nil {
 		t.Error("stop context not released")
+	}
+}
+
+// The new container inherits the old one's stop_grace_period. The
+// rollback's stop of it must get at least that long: cut short, the forced
+// remove SIGKILLs a database partway through a clean shutdown.
+func TestOutcome_RollbackStopNewCoversContainerGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config string
+		want   time.Duration
+	}{
+		{"stop_grace_period 90s", `{"Image":"new","StopTimeout":90}`, 90 * time.Second},
+		{"wait forever is bounded", `{"Image":"new","StopTimeout":-1}`, docker.MaxStopGrace},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &slowStopDocker{outcomeDocker: newOutcomeDocker()}
+			d.healthTimeline = unhealthyAfterStart
+			cd := &configKeepingDocker{slowStopDocker: d, config: []byte(tc.config)}
+			res := fastUpdater(cd).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+			assertOutcome(t, res, OutcomeRolledBack)
+			dl, ok := d.stopCtx.Deadline()
+			if !ok {
+				t.Fatal("rollback stop has no deadline")
+			}
+			if left := time.Until(dl); left < tc.want {
+				t.Errorf("rollback stop deadline %s away, want at least %s", left, tc.want)
+			}
+		})
+	}
+}
+
+// configKeepingDocker gives the created container a chosen Config.
+type configKeepingDocker struct {
+	*slowStopDocker
+	config []byte
+}
+
+func (c *configKeepingDocker) CreateContainer(ctx context.Context, name string, cfg docker.CreateContainerConfig) (string, error) {
+	id, err := c.slowStopDocker.CreateContainer(ctx, name, cfg)
+	if err == nil {
+		c.containers[id].Config = c.config
+	}
+	return id, err
+}
+
+func TestStopSettleWindow_WaitForeverIsBounded(t *testing.T) {
+	insp := sampleInspect("old-id", "app", "x:1")
+	insp.Config = []byte(`{"Image":"x:1","StopTimeout":-1}`)
+	if got, want := (&Updater{}).stopSettleWindow(insp), docker.MaxStopGrace+15*time.Second; got != want {
+		t.Errorf("window = %s, want %s (same bound the docker client uses)", got, want)
 	}
 }

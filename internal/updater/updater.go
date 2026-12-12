@@ -604,18 +604,23 @@ func (u *Updater) stopSettleWindow(old *docker.ContainerInspect) time.Duration {
 	if u.stopSettle > 0 {
 		return u.stopSettle
 	}
-	grace := 10
-	if u.StopTimeoutSec > grace {
-		grace = u.StopTimeoutSec
+	return u.stopGrace(old) + 15*time.Second
+}
+
+// stopGrace is the longest the engine may take to stop c: the larger of
+// the configured stop timeout and the grace the container itself asks for
+// (docker.StopGrace: its StopTimeout, else the engine default, with
+// wait-forever bounded). c may be nil.
+func (u *Updater) stopGrace(c *docker.ContainerInspect) time.Duration {
+	var cfg json.RawMessage
+	if c != nil {
+		cfg = c.Config
 	}
-	var cfg struct {
-		StopTimeout *int `json:"StopTimeout"`
+	grace := docker.StopGrace(cfg, 0)
+	if configured := docker.StopGrace(nil, u.StopTimeoutSec); u.StopTimeoutSec > 0 && configured > grace {
+		grace = configured
 	}
-	if old != nil && len(old.Config) > 0 && json.Unmarshal(old.Config, &cfg) == nil &&
-		cfg.StopTimeout != nil && *cfg.StopTimeout > grace {
-		grace = *cfg.StopTimeout
-	}
-	return time.Duration(grace)*time.Second + 15*time.Second
+	return grace
 }
 
 // ensureName renames the container back to name when the daemon applied a
@@ -651,9 +656,9 @@ func (u *Updater) startAndConfirm(ctx context.Context, id string) error {
 	return nil
 }
 
-// recoveryTimeout is the per-phase bound for recovery container steps. It
-// covers the stop grace period on top of the fixed budget, so a stop of
-// the new container is not cut short by its own deadline.
+// recoveryTimeout is the per-phase bound for recovery container steps: the
+// fixed budget plus the configured stop timeout. The rollback's stop of the
+// new container sizes its own context from the container's grace period.
 func (u *Updater) recoveryTimeout() time.Duration {
 	if u.StopTimeoutSec > 0 {
 		return recoveryTimeout + time.Duration(u.StopTimeoutSec)*time.Second
@@ -734,7 +739,17 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 	newGone := true
 	destroyUnused := false
 	if newID != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+		// The new container inherited the old one's stop_grace_period; a
+		// stop cut short of it is a SIGKILL partway through a clean
+		// shutdown (a database), so the context covers that grace.
+		ctx, cancel := context.WithTimeout(context.Background(), recoveryTimeout)
+		newInsp, err := u.Docker.InspectContainer(ctx, newID)
+		cancel()
+		grace := u.stopGrace(newInsp)
+		if err != nil {
+			grace = docker.MaxStopGrace // grace unknown: do not cut a clean shutdown short
+		}
+		ctx, cancel = context.WithTimeout(context.Background(), recoveryTimeout+grace)
 		if err := u.Docker.StopContainer(ctx, newID, u.StopTimeoutSec); err != nil {
 			// Not fatal on its own: a forced remove kills it anyway.
 			logger.Warn("updater: rollback: stop new failed; forcing removal", "new_id", newID, "err", err)

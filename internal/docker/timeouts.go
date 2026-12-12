@@ -33,14 +33,14 @@ const (
 	// legitimately take a long time.
 	DefaultPullIdleTimeout = 3 * time.Minute
 
-	// engineDefaultStopGrace is the grace period the engine uses for a
-	// container with no StopTimeout of its own.
-	engineDefaultStopGrace = 10 * time.Second
-	// unknownStopGrace is assumed when the container's grace period cannot
+	// engineDefaultStopGraceSec is the grace period, in seconds, the
+	// engine uses for a container with no StopTimeout of its own.
+	engineDefaultStopGraceSec = 10
+	// MaxStopGrace is assumed when the container's grace period cannot
 	// be read, or it asks to wait forever (a negative StopTimeout). It is
 	// long so a slow, legitimate stop is not cut short, but bounded so an
 	// unattended update cannot hang on a stop for good.
-	unknownStopGrace = 10 * time.Minute
+	MaxStopGrace = 10 * time.Minute
 )
 
 // ErrPullStalled reports a pull whose progress stream went quiet for
@@ -76,44 +76,62 @@ func (c *Client) pullIdleTimeout() time.Duration {
 }
 
 // stopDeadline is how long a stop call may take: the grace period the
-// engine will wait before it kills the container, plus a margin. An
-// explicit timeoutSec overrides the container's own StopTimeout on the
-// engine side, so it does here too.
+// engine will wait before it kills the container, plus a margin.
 func (c *Client) stopDeadline(ctx context.Context, id string, timeoutSec int) time.Duration {
 	if timeoutSec > 0 {
-		return time.Duration(timeoutSec)*time.Second + c.stopMargin()
+		return StopGrace(nil, timeoutSec) + c.stopMargin()
 	}
-	return c.containerStopGrace(ctx, id) + c.stopMargin()
+	insp, err := c.InspectContainer(ctx, id)
+	switch {
+	case err != nil:
+		return MaxStopGrace + c.stopMargin()
+	case insp == nil:
+		// Gone: the stop itself reports that.
+		return StopGrace(nil, 0) + c.stopMargin()
+	default:
+		return StopGrace(insp.Config, 0) + c.stopMargin()
+	}
 }
 
-// containerStopGrace reads the grace period the engine will use for id
-// when no stop timeout is passed: the container's StopTimeout (compose
-// stop_grace_period), else the engine default.
-func (c *Client) containerStopGrace(ctx context.Context, id string) time.Duration {
-	insp, err := c.InspectContainer(ctx, id)
-	if err != nil {
-		return unknownStopGrace
-	}
-	if insp == nil {
-		// Gone: the stop itself reports that.
-		return engineDefaultStopGrace
+// stopGraceUnit is one second of StopTimeout; tests shrink it.
+var stopGraceUnit = time.Second
+
+// StopGrace is how long the engine waits for a container to exit on stop
+// before it kills it. An explicit timeoutSec (the stop call's t) overrides
+// the container's own StopTimeout (compose stop_grace_period), which
+// overrides the engine default of 10s. A config that cannot be read, a
+// StopTimeout that asks to wait forever (negative) and an absurdly large
+// one are all bounded at 10 minutes, so an unattended update cannot hang
+// on a stop for good.
+func StopGrace(config json.RawMessage, timeoutSec int) time.Duration {
+	if timeoutSec > 0 {
+		return graceSeconds(timeoutSec)
 	}
 	var cfg struct {
 		StopTimeout *int `json:"StopTimeout"`
 	}
-	if len(insp.Config) > 0 {
-		if err := json.Unmarshal(insp.Config, &cfg); err != nil {
-			return unknownStopGrace
+	if len(config) > 0 {
+		if err := json.Unmarshal(config, &cfg); err != nil {
+			return MaxStopGrace
 		}
 	}
 	switch {
 	case cfg.StopTimeout == nil:
-		return engineDefaultStopGrace
+		return graceSeconds(engineDefaultStopGraceSec)
 	case *cfg.StopTimeout < 0:
-		return unknownStopGrace
+		return MaxStopGrace
 	default:
-		return time.Duration(*cfg.StopTimeout) * time.Second
+		return graceSeconds(*cfg.StopTimeout)
 	}
+}
+
+// graceSeconds converts n seconds of grace, clamped to MaxStopGrace
+// (which also keeps the multiplication from overflowing).
+func graceSeconds(n int) time.Duration {
+	if int64(n) > int64(MaxStopGrace/stopGraceUnit) {
+		return MaxStopGrace
+	}
+	return time.Duration(n) * stopGraceUnit
 }
 
 // idleWatchdog cancels a call when no data has arrived for its timeout.

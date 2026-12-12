@@ -40,46 +40,74 @@ func TestNew_NoBlanketHTTPTimeout(t *testing.T) {
 	}
 }
 
+// scaleGrace makes one second of stop grace 10ms, so a test can tell a
+// 90s grace (900ms) from the engine's 10s default (100ms) in real time.
+func scaleGrace(t *testing.T, c *Client) {
+	t.Helper()
+	old := stopGraceUnit
+	stopGraceUnit = 10 * time.Millisecond
+	t.Cleanup(func() { stopGraceUnit = old })
+	c.StopMargin = 50 * time.Millisecond
+	shortTimeouts(c)
+}
+
 func TestStop_LongGracePeriodOutlivesShortTimeouts(t *testing.T) {
 	// The daemon answers a stop only after the grace period. A stop with
-	// t=90 must not be bounded by the read/write timeouts.
+	// t=90 (900ms scaled) must not be bounded by the read/write timeouts
+	// or by the engine default grace (100ms scaled).
 	c, srv := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("t") != "90" {
 			t.Errorf("stop t = %q, want 90", r.URL.Query().Get("t"))
 		}
-		hold(r, 300*time.Millisecond)
+		hold(r, 500*time.Millisecond)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
-	shortTimeouts(c)
+	scaleGrace(t, c)
 	if err := c.StopContainer(context.Background(), "db", 90); err != nil {
 		t.Fatalf("StopContainer: %v", err)
 	}
+}
+
+func stopFake(t *testing.T, config string, stopHold time.Duration, stopQuery *string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+			fmt.Fprintf(w, `{"Id":"db","Name":"/db","Config":%s}`, config)
+		case strings.HasSuffix(r.URL.Path, "/stop"):
+			*stopQuery = r.URL.RawQuery
+			hold(r, stopHold)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	})
 }
 
 func TestStop_ContainerStopTimeoutUsedWhenNoneGiven(t *testing.T) {
 	// No t passed: the engine waits the container's own StopTimeout
 	// (compose stop_grace_period: 90s), so the client must too.
 	var stopQuery string
-	c, srv := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
-			fmt.Fprint(w, `{"Id":"db","Name":"/db","Config":{"Image":"postgres:16","StopTimeout":90}}`)
-		case strings.HasSuffix(r.URL.Path, "/stop"):
-			stopQuery = r.URL.RawQuery
-			hold(r, 300*time.Millisecond)
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
-		}
-	}))
+	c, srv := newTestClient(stopFake(t, `{"Image":"postgres:16","StopTimeout":90}`, 500*time.Millisecond, &stopQuery))
 	defer srv.Close()
-	shortTimeouts(c)
+	scaleGrace(t, c)
 	if err := c.StopContainer(context.Background(), "db", 0); err != nil {
 		t.Fatalf("StopContainer: %v", err)
 	}
 	if stopQuery != "" {
 		t.Errorf("stop query = %q, want none (engine picks the container's own grace)", stopQuery)
+	}
+}
+
+func TestStop_EngineDefaultGraceStillBounded(t *testing.T) {
+	// Control for the test above: with no StopTimeout the engine default
+	// (100ms scaled) + margin applies, so the same slow stop times out.
+	var stopQuery string
+	c, srv := newTestClient(stopFake(t, `{"Image":"postgres:16"}`, 2*time.Second, &stopQuery))
+	defer srv.Close()
+	scaleGrace(t, c)
+	if err := c.StopContainer(context.Background(), "db", 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want deadline exceeded", err)
 	}
 }
 
@@ -93,8 +121,10 @@ func TestStopDeadline(t *testing.T) {
 		{"explicit t overrides container", 90, `{"Config":{"StopTimeout":5}}`, 120 * time.Second},
 		{"container StopTimeout", 0, `{"Config":{"StopTimeout":90}}`, 120 * time.Second},
 		{"engine default", 0, `{"Config":{"Image":"x"}}`, 40 * time.Second},
-		{"wait forever is bounded", 0, `{"Config":{"StopTimeout":-1}}`, unknownStopGrace + DefaultStopMargin},
-		{"inspect fails", 0, "", unknownStopGrace + DefaultStopMargin},
+		{"wait forever is bounded", 0, `{"Config":{"StopTimeout":-1}}`, MaxStopGrace + DefaultStopMargin},
+		{"inspect fails", 0, "", MaxStopGrace + DefaultStopMargin},
+		{"huge t is clamped", 1 << 62, "", MaxStopGrace + DefaultStopMargin},
+		{"huge StopTimeout is clamped", 0, `{"Config":{"StopTimeout":9223372036854775807}}`, MaxStopGrace + DefaultStopMargin},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
