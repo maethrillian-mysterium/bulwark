@@ -17,16 +17,22 @@ func TestAttachVerifyGate(t *testing.T) {
 
 	t.Run("enabled wires the gate", func(t *testing.T) {
 		u := &updater.Updater{}
-		if err := attachVerifyGate(u, enabled); err != nil {
+		g, err := attachVerifyGate(u, enabled)
+		if err != nil {
 			t.Fatalf("attachVerifyGate: %v", err)
 		}
 		if u.Verify == nil {
 			t.Fatal("scan --apply must wire verify-before-pull when verification is enabled")
 		}
+		// The same gate must come back for the apply phase's deploy-time
+		// check (holds and dry-run preview).
+		if g == nil || u.Verify != updater.Verifier(g) {
+			t.Fatal("attachVerifyGate must return the gate it wired")
+		}
 	})
 	t.Run("disabled is a no-op", func(t *testing.T) {
 		u := &updater.Updater{}
-		if err := attachVerifyGate(u, disabled); err != nil {
+		if _, err := attachVerifyGate(u, disabled); err != nil {
 			t.Fatalf("attachVerifyGate: %v", err)
 		}
 		if u.Verify != nil {
@@ -35,7 +41,7 @@ func TestAttachVerifyGate(t *testing.T) {
 	})
 	t.Run("nil loaded is a no-op", func(t *testing.T) {
 		u := &updater.Updater{}
-		if err := attachVerifyGate(u, nil); err != nil {
+		if _, err := attachVerifyGate(u, nil); err != nil {
 			t.Fatalf("attachVerifyGate: %v", err)
 		}
 		if u.Verify != nil {
@@ -43,7 +49,7 @@ func TestAttachVerifyGate(t *testing.T) {
 		}
 	})
 	t.Run("nil updater is a safe no-op", func(t *testing.T) {
-		if err := attachVerifyGate(nil, enabled); err != nil {
+		if _, err := attachVerifyGate(nil, enabled); err != nil {
 			t.Fatalf("attachVerifyGate(nil,...): %v", err)
 		}
 	})

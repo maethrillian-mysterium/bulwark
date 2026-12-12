@@ -47,11 +47,13 @@ func TestMonitorOnly_NotifiesNeverApplies(t *testing.T) {
 	if !mon.MonitorOnly || !mon.HasUpdate() {
 		t.Fatalf("monitor-only result: %+v", mon)
 	}
-	if eligibleForApply(mon, nil) {
-		t.Fatal("monitor-only SAFE update must not be eligible")
+	upd := &updater.Updater{Docker: &stubUpdaterDocker{}, HealthTimeout: 50 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+	sd := upd.Docker.(*stubUpdaterDocker)
+	if out := applyEligibleDryRun(context.Background(), []scanner.Result{mon}, upd, nil, slog.Default(), nil, nil); len(out) != 0 {
+		t.Fatalf("monitor-only SAFE update must not be eligible: %v", out)
 	}
-	if !eligibleForApply(normal, nil) {
-		t.Fatal("unlabelled neighbour must stay eligible")
+	if out := applyEligibleDryRun(context.Background(), []scanner.Result{normal}, upd, nil, slog.Default(), nil, nil); !out[normal.Container.Name].Success {
+		t.Fatalf("unlabelled neighbour must stay eligible: %v", out)
 	}
 	// Even an explicit approval cannot make a monitor-only container apply.
 	mon.Assessment.Level = types.RiskReview
@@ -65,15 +67,9 @@ func TestMonitorOnly_NotifiesNeverApplies(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if eligibleForApply(mon, st) {
-		t.Fatal("approval must not override monitor-only")
+	if got := applyEligibleDryRun(context.Background(), []scanner.Result{mon}, upd, st, slog.Default(), nil, nil); len(got) != 0 {
+		t.Fatalf("approval must not override monitor-only (dry-run): %v", got)
 	}
-
-	if got := applyEligibleDryRun([]scanner.Result{mon}, st, slog.Default()); len(got) != 0 {
-		t.Fatalf("dry-run must not list monitor-only: %v", got)
-	}
-	upd := &updater.Updater{Docker: &stubUpdaterDocker{}, HealthTimeout: 50 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
-	sd := upd.Docker.(*stubUpdaterDocker)
 	out := applyEligibleUpdates(context.Background(), []scanner.Result{mon}, upd, st, nil, slog.Default(), nil, nil, nil)
 	if _, ok := out["watched"]; ok || atomic.LoadInt32(&sd.pulls) != 0 {
 		t.Fatalf("monitor-only must never be applied: %v pulls=%d", out, sd.pulls)
