@@ -2,6 +2,7 @@ package cve
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,8 +78,8 @@ func TestTrivyDirSource_MatchesByDigest(t *testing.T) {
 		t.Fatalf("candidate digest: got %d vulns err=%v, want 1", len(cand), err)
 	}
 	none, err := src.Vulns(ctx, "ghcr.io/owner/app:1.2.3@sha256:nope")
-	if err != nil || none != nil {
-		t.Errorf("unknown digest: want (nil,nil), got (%v,%v)", none, err)
+	if !errors.Is(err, ErrNoReport) || none != nil {
+		t.Errorf("unknown digest: want (nil, ErrNoReport): unscanned is not clean, got (%v,%v)", none, err)
 	}
 }
 

@@ -239,7 +239,8 @@ func TestScanApply_OwnContainerHoldDoesNotHoldItsStack(t *testing.T) {
 	}}
 	stub.running = []docker.Container{{ID: selfID, Name: "bulwark", State: "running"}, {ID: "proxy-id", Name: "socket-proxy", State: "running"}}
 	upd := &updater.Updater{Docker: stub, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
-	deps := scanDeps{Docker: fd, Registry: fr, Store: st, Updater: upd}
+	pinAll(t, st, fd, fr) // both pinned: only the self rule may hold bulwark
+	deps := scanDeps{Docker: fd, Registry: fr, Store: st, Updater: upd, Gate: scanGate()}
 	var stdout, stderr bytes.Buffer
 	if err := cmdScanWith(withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--apply"), &stdout, &stderr, deps); err != nil {
 		t.Fatalf("scan: %v\n%s", err, stderr.String())

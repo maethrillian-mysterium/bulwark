@@ -39,6 +39,7 @@ func TestScanApply_TrustGateHoldsBeforePull(t *testing.T) {
 			},
 		}
 		upd := &updater.Updater{Docker: stubDoc, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+		pinAll(t, st, fd, fr) // U10e: only a pinned (or signed) update reaches the gate
 		deps := scanDeps{Docker: fd, Registry: fr, Store: st, Updater: upd, Now: func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) }}
 		cfg := writeSnapshotYAML(t, "snapshots:\n  backend: none\n  allow_apply_without_backend: true\n"+
 			"verify:\n  enabled: true\n  signature:\n    mode: off\n  provenance:\n    mode: off\n  vuln:\n    mode: block\n    block_threshold: critical\n")

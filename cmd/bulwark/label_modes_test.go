@@ -49,10 +49,17 @@ func TestMonitorOnly_NotifiesNeverApplies(t *testing.T) {
 	}
 	upd := &updater.Updater{Docker: &stubUpdaterDocker{}, HealthTimeout: 50 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
 	sd := upd.Docker.(*stubUpdaterDocker)
-	if out := applyEligibleDryRun(context.Background(), []scanner.Result{mon}, upd, nil, slog.Default(), nil, nil); len(out) != 0 {
+	// U10e: both digests pinned and scanned, so only monitor-only keeps
+	// "watched" from applying.
+	st0, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinResults(t, st0, []scanner.Result{mon, normal})
+	if out := applyEligibleDryRun(context.Background(), []scanner.Result{mon}, upd, st0, slog.Default(), scanGate(), nil); len(out) != 0 {
 		t.Fatalf("monitor-only SAFE update must not be eligible: %v", out)
 	}
-	if out := applyEligibleDryRun(context.Background(), []scanner.Result{normal}, upd, nil, slog.Default(), nil, nil); !out[normal.Container.Name].Success {
+	if out := applyEligibleDryRun(context.Background(), []scanner.Result{normal}, upd, st0, slog.Default(), scanGate(), nil); !out[normal.Container.Name].Success {
 		t.Fatalf("unlabelled neighbour must stay eligible: %v", out)
 	}
 	// Even an explicit approval cannot make a monitor-only container apply.
@@ -67,10 +74,10 @@ func TestMonitorOnly_NotifiesNeverApplies(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := applyEligibleDryRun(context.Background(), []scanner.Result{mon}, upd, st, slog.Default(), nil, nil); len(got) != 0 {
+	if got := applyEligibleDryRun(context.Background(), []scanner.Result{mon}, upd, st, slog.Default(), scanGate(), nil); len(got) != 0 {
 		t.Fatalf("approval must not override monitor-only (dry-run): %v", got)
 	}
-	out := applyEligibleUpdates(context.Background(), []scanner.Result{mon}, upd, st, nil, slog.Default(), nil, nil, nil)
+	out := applyEligibleUpdates(context.Background(), []scanner.Result{mon}, upd, st, nil, slog.Default(), scanGate(), nil, nil)
 	if _, ok := out["watched"]; ok || atomic.LoadInt32(&sd.pulls) != 0 {
 		t.Fatalf("monitor-only must never be applied: %v pulls=%d", out, sd.pulls)
 	}
@@ -99,7 +106,7 @@ func TestFilterByApproval_KeepsMonitorOnly(t *testing.T) {
 		{Container: "watched", RegistryDigest: "sha256:new", MonitorOnly: true},
 		{Container: "watched", RegistryDigest: "sha256:new"},
 	}
-	kept, decided := filterByApproval(st, evs, slog.Default())
+	kept, decided := filterByApproval(st, evs, nil, nil, slog.Default())
 	if len(kept) != 1 || !kept[0].MonitorOnly || decided != 1 {
 		t.Fatalf("approval must silence only the non-monitor-only event: kept=%+v decided=%d", kept, decided)
 	}
@@ -122,7 +129,9 @@ func TestApply_FailedDependencySkipsStandaloneDependent(t *testing.T) {
 	}
 	// The updater has no containers to inspect, so every apply fails.
 	upd := &updater.Updater{Docker: &stubUpdaterDocker{}, HealthTimeout: 50 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
-	out := applyEligibleUpdates(context.Background(), []scanner.Result{mk("app", "db"), mk("db")}, upd, st, nil, slog.Default(), nil, nil, nil)
+	results := []scanner.Result{mk("app", "db"), mk("db")}
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), nil, nil)
 	if out["db"].Err == nil {
 		t.Fatalf("db should have failed: %+v", out["db"])
 	}

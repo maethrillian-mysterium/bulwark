@@ -164,13 +164,12 @@ func TestScanApply_MidScanVerifySourceError_FailsClosedPerImage(t *testing.T) {
 	}
 	metrics := api.NewMetrics()
 
-	// The deploy-time trust gate param (arg 7) is intentionally nil here:
-	// cmd/bulwark/scan.go's `bulwark scan --apply` CLI path never wires
-	// applyEligibleUpdates' own `gate` argument (that one is daemon-only,
-	// see cmd/bulwark/cycle.go's cfg.Gate). scan --apply's ONLY trust
-	// enforcement is the verify-before-pull gate wired onto the Updater by
-	// attachVerifyGate, which is exactly what upd.Verify exercises here.
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, metrics, nil)
+	// The deploy-time gate (arg 7) is a clean scanning gate so both pinned
+	// results are eligible (U10e requires a blocking scan); the fault is
+	// injected only into the verify-before-pull gate on the Updater, which is
+	// the layer this test pins.
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), metrics, nil)
 
 	// --- the faulty image: fail closed, no pull, no mutation ---
 	radarrOC, ok := out["radarr"]

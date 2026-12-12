@@ -87,7 +87,8 @@ func TestApplyEligibleUpdates_SnapshotHold(t *testing.T) {
 			}
 			results, stub := holdFixture(tc.labels)
 			upd := &updater.Updater{Docker: stub, Snapshots: tc.snaps, MountTable: tc.mt, Logger: slog.Default()}
-			out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+			pinResults(t, st, results) // U10e: pinned and scanned, so eligible
+			out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 			assertSnapshotHold(t, st, out, stub, tc.reason)
 			if !strings.Contains(strings.Join(auditDetails(t, st), "\n"), tc.advice) {
 				t.Errorf("hold reason should carry advice %q, got %v", tc.advice, auditDetails(t, st))
@@ -132,7 +133,8 @@ func TestApplyEligibleUpdates_SnapshotAutoResolvedPassesExplicitTarget(t *testin
 		t.Fatalf("store.Open: %v", err)
 	}
 	results, _, upd, fr := autoFixture(t)
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	if oc := out["sonarr"]; !oc.Success || oc.Blocked {
 		t.Fatalf("resolved auto target must apply, got %+v", oc)
 	}
@@ -155,10 +157,11 @@ func TestApplyEligibleUpdates_SnapshotAutoSharedDatasetHolds(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	results, stub, upd, fr := autoFixture(t)
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
 	stub.containers["radarr-id"] = sampleUpdaterInspect("radarr-id", "radarr", "example.com/radarr:1")
 	stub.containers["radarr-id"].HostConfig = []byte(`{"Binds":["/mnt/tank/apps/radarr:/config"]}`)
 	stub.running = append(stub.running, docker.Container{ID: "radarr-id", Name: "radarr"})
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	assertSnapshotHold(t, st, out, stub, detect.ErrSharedTarget.Error())
 	if len(fr.Calls()) != 0 {
 		t.Fatalf("no zfs call expected on a hold, got %v", fr.Calls())
@@ -173,8 +176,9 @@ func TestApplyEligibleUpdates_SnapshotAutoWrongBackendHolds(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	results, stub, upd, _ := autoFixture(t)
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
 	upd.Snapshots = namedSnapshotBackend{name: "restic"}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	assertSnapshotHold(t, st, out, stub, "does not support auto-inferred targets")
 }
 
@@ -194,7 +198,8 @@ func TestApplyEligibleUpdates_NoSnapshotLabelsAppliesNormally(t *testing.T) {
 	}
 	results, stub := holdFixture(map[string]string{})
 	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	if oc := out["sonarr"]; !oc.Success || oc.Blocked {
 		t.Fatalf("no snapshot request must apply normally, got %+v", oc)
 	}

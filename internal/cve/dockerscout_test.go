@@ -2,6 +2,7 @@ package cve
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -69,8 +70,8 @@ func TestDockerScoutDirSource_Match(t *testing.T) {
 		t.Fatalf("content match: %d %v", len(v), err)
 	}
 	v, err = src.Vulns(context.Background(), "redis:7")
-	if err != nil || len(v) != 0 {
-		t.Fatalf("non-match should be empty: %d %v", len(v), err)
+	if !errors.Is(err, ErrNoReport) || len(v) != 0 {
+		t.Fatalf("non-match must be ErrNoReport (unscanned is not clean): %d %v", len(v), err)
 	}
 }
 

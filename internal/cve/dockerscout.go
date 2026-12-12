@@ -118,7 +118,7 @@ type DockerScoutDirSource struct {
 }
 
 // Vulns scans the report directory for a docker-scout report describing ref.
-// No matching report yields (nil, nil) — "none/unknown", identical to Trivy. A
+// No matching report yields ErrNoReport (unscanned, not clean), identical to Trivy. A
 // report that matches but is structurally empty (truncated) yields an ERROR, so
 // the trust gate fails closed rather than reading it as a clean image.
 func (d DockerScoutDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, error) {
@@ -151,5 +151,5 @@ func (d DockerScoutDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, er
 			return vulns, nil
 		}
 	}
-	return nil, nil
+	return nil, noReport(ref)
 }

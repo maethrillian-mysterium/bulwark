@@ -2,6 +2,7 @@ package cve
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -58,5 +59,12 @@ func TestGrypeDirSource_AndUrgencyDiff(t *testing.T) {
 	sa := AssessUpgrade(cur, cand, SeverityCritical)
 	if sa.Urgency != types.UrgencyUrgent || sa.CriticalClosed != 1 {
 		t.Errorf("AssessUpgrade via grype = %+v, want urgent/1crit", sa)
+	}
+}
+
+func TestGrypeDirSource_NoReportIsNotClean(t *testing.T) {
+	src := GrypeDirSource{Dir: t.TempDir()}
+	if v, err := src.Vulns(context.Background(), "ghcr.io/owner/app:1@sha256:nope"); !errors.Is(err, ErrNoReport) || v != nil {
+		t.Fatalf("an unscanned image must be ErrNoReport, got %v %v", v, err)
 	}
 }

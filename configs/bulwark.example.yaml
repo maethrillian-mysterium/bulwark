@@ -406,25 +406,31 @@ logging:
   format: text                        # text (default) | json
 
 # ---------------------------------------------------------------------------
-# verify: deploy-time trust gate (opt-in). The trust engine that lets SAFE
-# automation flow with confidence. When enabled, an image must clear the
-# enabled axes before Bulwark applies it: a passing verdict lets the normal
-# SAFE / approved-REVIEW auto-apply proceed, and only a failing block-mode
-# verdict holds the update. Fail-closed by design — an unset signature mode
-# blocks, and an axis that cannot be evaluated blocks rather than passes.
-# Full reference: docs/verify-gate.md
+# verify: deploy-time trust gate. On by default with --apply. An update
+# auto-applies only when a blocking vulnerability scan ran on it, it clears
+# the enabled axes, AND either a human approved
+# (pinned) its digest, or it is SAFE with a verified trusted signature in block
+# mode. Everything else stays REVIEW. A digest that failed or rolled back is
+# not retried until a human approves it again. Fail-closed by design: an unset
+# signature mode blocks, and an axis that cannot be evaluated blocks rather
+# than passes. Full reference: docs/verify-gate.md
 # ---------------------------------------------------------------------------
 verify:
-  enabled: false                 # opt-in; false == zero behavior change
+  # Unset = on with --apply. Setting `enabled: false` turns off every trust
+  # check, so nothing auto-applies, and the daemon logs a loud startup warning.
+  # Auto-apply also needs vuln.block_threshold + security.cve_source below.
+  # enabled: true
   signature:
-    mode: block                  # off | warn | block  (default: block when enabled)
+    mode: block                  # off | warn | block  (default: block; no identity/key = trust no publisher)
     # Signature backend. cosign (default) shells out to a PINNED cosign binary;
     # sigstore-go is experimental and rejected at startup (see docs/the design notes-signature-verifier.md).
     verifier: cosign
     # Keyless (Fulcio/OIDC) allowed signers. Any single match trusts the image.
-    identities:
-      - san: "^https://github.com/your-org/.+$"          # regexp matched against the cert SAN
-        issuer: "https://token.actions.githubusercontent.com"
+    # Empty = trust no publisher: every update waits for a human pin. Listing
+    # an identity requires the pinned cosign below.
+    identities: []
+    #  - san: "^https://github.com/your-org/.+$"          # regexp matched against the cert SAN
+    #    issuer: "https://token.actions.githubusercontent.com"
     # OR key-based verification: a path/ref to a cosign public key. When set,
     # keyed verification is attempted first. Keep key material OUT of this file
     # — mount it as a Docker secret and reference the path via ${VAR}.

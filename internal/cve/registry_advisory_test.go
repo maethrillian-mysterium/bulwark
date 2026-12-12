@@ -2,6 +2,7 @@ package cve
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -73,8 +74,8 @@ func TestRegistryAdvisoryDirSource_Match(t *testing.T) {
 		t.Fatalf("match: %d %v", len(v), err)
 	}
 	v, err = src.Vulns(context.Background(), "other:1")
-	if err != nil || len(v) != 0 {
-		t.Fatalf("non-match: %d %v", len(v), err)
+	if !errors.Is(err, ErrNoReport) || len(v) != 0 {
+		t.Fatalf("non-match must be ErrNoReport: %d %v", len(v), err)
 	}
 }
 
