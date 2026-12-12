@@ -129,6 +129,20 @@ Everything else stays REVIEW and is reported as "needs review". `--apply`
 without a data dir applies nothing, because nothing can be pinned or
 remembered.
 
+A check that cannot run never releases a hold. Every `--apply` cycle (not a
+dry-run) records in `<data-dir>/stack-holds.json` which containers it held
+(trust-gate block, snapshot hold, unusable labels, a failed update,
+crash-looping) and why. In a later cycle where such a container's own scan
+errors, it keeps holding its compose project and its `bulwark.depends-on`
+dependents, whatever changed since (a new approval, a fixed label): only a
+cycle where its scan succeeds and nothing holds it clears the record.
+Recreating or renaming it releases nothing (a record matches by container ID
+or name). An unreadable or damaged file holds every container whose scan
+errors and is never overwritten; restore or delete it after review. A record
+that cannot be written is held in memory until restart. A container that was
+held once and whose registry lookup now always fails therefore keeps its stack
+held until the lookup works again or it leaves the project.
+
 ## 4. Configuration reference
 
 The `verify:` block (see `configs/bulwark.example.yaml`):
@@ -240,6 +254,9 @@ Upgrading:
   `bulwark admit` too.
 - An existing but empty `failed-applies.json` now holds every update (it can
   only be damage); restore or delete it after review.
+- A container whose scan errors now keeps any hold it had at its last
+  evaluation, not only a failed update (`stack-holds.json`, above). The
+  file starts empty, so holds made before the upgrade are not remembered.
 - Break-glass, hook, snapshot and `bulwark.enable` labels must be recorded with
   `bulwark labels trust` before they count; until then their containers are
   held ([label-provenance.md](label-provenance.md)).
