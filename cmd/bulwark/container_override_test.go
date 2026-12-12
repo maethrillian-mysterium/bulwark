@@ -24,7 +24,7 @@ import (
 // U05 acceptance: overrides.containers from the example config, end to end
 // through the real scanner and the real apply pipeline.
 
-const coImage = "ghcr.io/example/db:16.3"
+const coImage = "ghcr.io/example/db:16.3.0" // patch-precise: a floating tag would be REVIEW (U10g)
 
 // orderRunner is a hooks.Runner that records, for every hook call, how many
 // image pulls had happened when it ran, so a test can prove the pre-update
