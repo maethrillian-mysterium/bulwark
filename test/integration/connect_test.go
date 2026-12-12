@@ -26,7 +26,7 @@ func realDocker(t *testing.T) *docker.Client {
 	if v := os.Getenv("BULWARK_IT_DOCKER_API"); v != "" {
 		c.APIVersion = v
 	}
-	t.Logf("docker: %s (%s), engine %s, daemon API %s, using %s", ep.Host, ep.Source, sv.Engine, sv.APIVersion, c.APIVersion)
+	t.Logf("docker: %s (%s), engine %s, daemon API %s, using %s", ep.Redacted(), ep.Source, sv.Engine, sv.APIVersion, c.APIVersion)
 	return c
 }
 

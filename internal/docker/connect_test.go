@@ -201,7 +201,11 @@ func serveUnix(t *testing.T, h http.Handler) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "d.sock")
+	return serveUnixAt(t, filepath.Join(dir, "d.sock"), h)
+}
+
+func serveUnixAt(t *testing.T, sock string, h http.Handler) string {
+	t.Helper()
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
@@ -394,7 +398,7 @@ func TestConnect_TLSDaemonWithoutClientCertFails(t *testing.T) {
 	_, _, _, err := Connect(context.Background(), ConnectOptions{
 		Host: host, TLS: &TLSFiles{CA: p.ca}, Getenv: env(nil),
 	})
-	if err == nil {
+	if !errors.Is(err, ErrEndpointConfig) {
 		t.Fatal("a daemon that requires a client certificate must refuse a client without one")
 	}
 }
@@ -413,8 +417,8 @@ func TestConnect_TLSDaemonWithoutCAFailsVerification(t *testing.T) {
 func TestConnect_PlainClientAgainstTLSDaemonFails(t *testing.T) {
 	p := newTestPKI(t)
 	host := tlsDaemon(t, p)
-	if _, _, _, err := Connect(context.Background(), ConnectOptions{Host: host, Getenv: env(nil)}); err == nil {
-		t.Fatal("plain tcp:// against a TLS daemon should fail")
+	if _, _, _, err := Connect(context.Background(), ConnectOptions{Host: host, Getenv: env(nil)}); !errors.Is(err, ErrEndpointConfig) {
+		t.Fatalf("plain tcp:// against a TLS daemon: err = %v, want ErrEndpointConfig", err)
 	}
 }
 
@@ -428,7 +432,7 @@ func TestLoadTLSConfig_Errors(t *testing.T) {
 		{"cert without key", TLSFiles{Cert: p.cert}, "together"},
 		{"key without cert", TLSFiles{Key: p.key}, "together"},
 		{"missing CA file", TLSFiles{CA: filepath.Join(p.dir, "nope.pem")}, "read TLS CA"},
-		{"CA not PEM", TLSFiles{CA: p.key + ".txt"}, "read TLS CA"},
+		{"CA file unreadable", TLSFiles{CA: p.key + ".txt"}, "read TLS CA"},
 		{"key is not the cert's", TLSFiles{Cert: p.cert, Key: p.ca}, "load TLS client certificate"},
 	}
 	for _, tc := range cases {
@@ -486,7 +490,7 @@ func TestConnect_ErrorsRedactUserinfoPassword(t *testing.T) {
 	if strings.Contains(err.Error(), pw) || strings.Contains(ep.Redacted(), pw) {
 		t.Fatalf("password leaked: %v / %s", err, ep.Redacted())
 	}
-	if !strings.Contains(ep.Redacted(), "ops:xxxxx@127.0.0.1:1") {
+	if ep.Redacted() != "https://xxxxx@127.0.0.1:1" {
 		t.Errorf("Redacted = %q", ep.Redacted())
 	}
 	_, err = ResolveEndpoint(ConnectOptions{Host: "ssh://ops:" + pw + "@192.0.2.10", Getenv: env(nil)})
@@ -518,5 +522,89 @@ func TestConnect_ConfigErrorsWrapSentinel(t *testing.T) {
 	_, _, _, err = Connect(context.Background(), ConnectOptions{Host: "tcp://127.0.0.1:1", Getenv: env(nil)})
 	if err == nil || errors.Is(err, ErrEndpointConfig) {
 		t.Errorf("unreachable: err = %v, want a plain dial error", err)
+	}
+}
+
+func TestConnect_ClassifiesTransientVersusConfig(t *testing.T) {
+	plain := httptest.NewServer(&fakeDaemon{version: dockerVersion("1.47", "1.24")})
+	defer plain.Close()
+	p := newTestPKI(t)
+	unavailable := httptest.NewServer(&fakeDaemon{status: http.StatusServiceUnavailable})
+	defer unavailable.Close()
+	forbidden := httptest.NewServer(&fakeDaemon{status: http.StatusForbidden})
+	defer forbidden.Close()
+	notDocker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("<html>login</html>"))
+	}))
+	defer notDocker.Close()
+
+	// A socket the process may not open.
+	lockedDir, err := os.MkdirTemp("", "bwlock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(lockedDir)
+	locked := serveUnixAt(t, filepath.Join(lockedDir, "d.sock"), &fakeDaemon{version: dockerVersion("1.47", "1.24")})
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name       string
+		opts       ConnectOptions
+		wantConfig bool
+	}{
+		{"TLS client against plain HTTP", ConnectOptions{Host: "tcp://" + strings.TrimPrefix(plain.URL, "http://"), TLS: &TLSFiles{CA: p.ca}}, true},
+		{"socket proxy 403", ConnectOptions{Host: forbidden.URL}, true},
+		{"not a Docker API", ConnectOptions{Host: notDocker.URL}, true},
+		{"proxy 503", ConnectOptions{Host: unavailable.URL}, false},
+		{"connection refused", ConnectOptions{Host: "tcp://127.0.0.1:1"}, false},
+		{"socket missing", ConnectOptions{Host: "unix:///nonexistent/bw.sock"}, false},
+	}
+	if os.Geteuid() != 0 { // root ignores the mode bits
+		cases = append(cases, struct {
+			name       string
+			opts       ConnectOptions
+			wantConfig bool
+		}{"socket permission denied", ConnectOptions{Host: "unix://" + locked}, true})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.opts.Getenv = env(nil)
+			_, _, _, err := Connect(context.Background(), tc.opts)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := errors.Is(err, ErrEndpointConfig); got != tc.wantConfig {
+				t.Fatalf("config = %v, want %v (err: %v)", got, tc.wantConfig, err)
+			}
+		})
+	}
+}
+
+func TestRedactHost(t *testing.T) {
+	cases := map[string]string{
+		"https://tok@192.0.2.10:2376":       "https://xxxxx@192.0.2.10:2376",
+		"https://u:p@192.0.2.10/x@y":        "https://xxxxx@192.0.2.10/x@y",
+		"tcp://192.0.2.10:2375":             "tcp://192.0.2.10:2375",
+		"unix:///run/user@1000/docker.sock": "unix:///run/user@1000/docker.sock",
+		"/var/run/docker.sock":              "/var/run/docker.sock",
+	}
+	for in, want := range cases {
+		if got := redactHost(in); got != want {
+			t.Errorf("redactHost(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestResolve_RefusesCredentialsOverPlaintext(t *testing.T) {
+	for _, h := range []string{"tcp://tok@192.0.2.10:2375", "http://u:p@192.0.2.10:2375"} {
+		_, err := ResolveEndpoint(ConnectOptions{Host: h, Getenv: env(nil)})
+		if err == nil || !strings.Contains(err.Error(), "credentials") || strings.Contains(err.Error(), "tok@") {
+			t.Errorf("%s: err = %v", h, err)
+		}
+	}
+	if _, err := ResolveEndpoint(ConnectOptions{Host: "tcp://tok@192.0.2.10:2376", TLS: &TLSFiles{}, Getenv: env(nil)}); err != nil {
+		t.Errorf("credentials over TLS should be allowed: %v", err)
 	}
 }

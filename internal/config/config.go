@@ -593,7 +593,14 @@ func (c *Config) validateDocker() error {
 		// connect step refuses TLS on a Unix socket.
 	case strings.HasPrefix(h, "tcp://"), strings.HasPrefix(h, "https://"):
 	default:
-		return fmt.Errorf("docker.tls.enabled needs docker.host to be tcp:// or https://, not %q", h)
+		shown := h
+		if i := strings.LastIndex(h, "@"); i >= 0 {
+			shown = "(credentials redacted)" + h[i:]
+			if scheme, _, ok := strings.Cut(h, "://"); ok {
+				shown = scheme + "://xxxxx" + h[i:]
+			}
+		}
+		return fmt.Errorf("docker.tls.enabled needs docker.host to be tcp:// or https://, not %q", shown)
 	}
 	return nil
 }

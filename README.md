@@ -251,7 +251,11 @@ At startup Bulwark asks the daemon for its API version and pins every call to
 it (at least 1.44, Docker Engine 25+; at most the newest version Bulwark is
 tested against). It refuses Podman and any daemon that does not identify as a
 Docker Engine. Behind a socket proxy, allow `VERSION` (on by default) so this
-check can run. `ssh://` endpoints are not supported.
+check can run. `ssh://` endpoints are not supported, and neither are
+credentials in a `tcp://` or `http://` host without TLS. Stricter than the CLI:
+a `DOCKER_TLS_VERIFY` left in the environment while the host is a Unix socket
+is an error, not ignored. A wrong endpoint or TLS setting stops every command
+at startup; only an unreachable daemon lets `serve` start without Docker.
 
 The **recommended** pattern, shown in
 [`docker-compose.example.yaml`](docker-compose.example.yaml), places a

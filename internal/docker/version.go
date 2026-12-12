@@ -31,6 +31,10 @@ const (
 // Engine bulwark recognises, or speaks an API outside the supported range.
 var ErrUnsupportedRuntime = errors.New("docker: unsupported container runtime")
 
+// errDaemonUnavailable marks a 5xx answer to GET /version: the endpoint is
+// right but the daemon behind it is not serving yet.
+var errDaemonUnavailable = errors.New("docker: daemon unavailable")
+
 // ServerVersion is the part of GET /version that negotiation reads.
 type ServerVersion struct {
 	// Platform is the daemon's platform name, e.g. "Docker Engine - Community".
@@ -79,13 +83,17 @@ func (c *Client) Negotiate(ctx context.Context) (*ServerVersion, error) {
 	case resp.StatusCode == http.StatusForbidden:
 		// docker-socket-proxy answers 403 for a section it was not told to
 		// open. VERSION is on by default there, so say which knob it is.
-		return nil, fmt.Errorf("docker: GET /version: %s (behind a docker-socket-proxy? allow VERSION=1)", resp.Status)
+		return nil, fmt.Errorf("%w: GET /version: %s (behind a docker-socket-proxy? allow VERSION=1)", ErrEndpointConfig, resp.Status)
+	case resp.StatusCode >= 500:
+		// A proxy whose daemon is restarting; worth waiting for.
+		return nil, fmt.Errorf("%w: GET /version: %s", errDaemonUnavailable, resp.Status)
 	case resp.StatusCode != http.StatusOK:
-		return nil, fmt.Errorf("docker: GET /version: %s", resp.Status)
+		// Includes 400 from a TLS daemon spoken to in plain HTTP.
+		return nil, fmt.Errorf("%w: GET /version: %s (is this a Docker API endpoint, and does it need TLS?)", ErrEndpointConfig, resp.Status)
 	}
 	var raw versionResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&raw); err != nil {
-		return nil, fmt.Errorf("docker: decode /version response: %w", err)
+		return nil, fmt.Errorf("%w: decode /version response: %w", ErrEndpointConfig, err)
 	}
 	sv := &ServerVersion{
 		Platform:      raw.Platform.Name,

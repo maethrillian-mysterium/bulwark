@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
-	"net/url"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // Connection discovery, the way the docker CLI does it.
@@ -72,25 +74,30 @@ type Endpoint struct {
 	tlsFrom string
 }
 
-// Redacted is Host with any password in its userinfo masked, for logs and
-// errors (an https://user:token@proxy host sends the token as basic auth).
+// Redacted is Host with its whole userinfo masked, for logs and errors (an
+// https://user:token@proxy host sends the userinfo as basic auth, and a
+// token can sit in the user part alone).
 func (ep Endpoint) Redacted() string { return redactHost(ep.Host) }
 
 func redactHost(h string) string {
-	if !strings.Contains(h, "@") {
+	scheme, rest, ok := strings.Cut(h, "://")
+	if !ok {
 		return h
 	}
-	u, err := url.Parse(h)
-	if err != nil || u.User == nil {
-		// Unparsable but holds an "@": mask everything before it.
-		scheme, rest, ok := strings.Cut(h, "://")
-		if at := strings.LastIndex(rest, "@"); ok && at >= 0 {
-			return scheme + "://xxxxx@" + rest[at+1:]
-		}
+	// userinfo ends at the last "@" before the first "/" of the path.
+	authority := rest
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority = rest[:i]
+	}
+	at := strings.LastIndex(authority, "@")
+	if at < 0 {
 		return h
 	}
-	return u.Redacted()
+	return scheme + "://xxxxx@" + rest[at+1:]
 }
+
+// hasUserinfo reports whether h carries credentials in its authority.
+func hasUserinfo(h string) bool { return redactHost(h) != h }
 
 // ErrEndpointConfig is returned (wrapped) when the endpoint or its TLS
 // settings are wrong: an unreadable CA, an unsupported scheme, a context
@@ -177,10 +184,17 @@ func checkHost(ep Endpoint) error {
 			return fmt.Errorf("docker: TLS is set (by %s) but the endpoint %q (from %s) is a Unix socket; TLS needs tcp:// or https://", tlsFrom, h, ep.Source)
 		}
 	case "http":
+		if hasUserinfo(ep.Host) {
+			return fmt.Errorf("docker: endpoint %q (from %s) carries credentials over plain http://; use https://", h, ep.Source)
+		}
 		if ep.TLS != nil {
 			return fmt.Errorf("docker: TLS is set (by %s) but the endpoint %q (from %s) is plain http://; use tcp:// or https://", tlsFrom, h, ep.Source)
 		}
-	case "tcp", "https":
+	case "tcp":
+		if ep.TLS == nil && hasUserinfo(ep.Host) {
+			return fmt.Errorf("docker: endpoint %q (from %s) carries credentials over plain TCP; enable docker.tls or use https://", h, ep.Source)
+		}
+	case "https":
 	case "ssh":
 		return fmt.Errorf("docker: endpoint %q (from %s): ssh:// is not supported; expose the daemon through a socket proxy over tcp:// (with TLS) instead", h, ep.Source)
 	case "npipe":
@@ -321,6 +335,31 @@ func contextEndpoint(getenv func(string) string) (Endpoint, bool, error) {
 	return ep, true, nil
 }
 
+// transient reports whether err is one a later retry can cure: the daemon
+// or proxy is not listening (yet), the call timed out, the connection was
+// dropped, or a proxy answered 5xx.
+func transient(err error) bool {
+	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+		// Socket permissions: the group or mount is wrong; waiting does
+		// not change it.
+		return false
+	}
+	if errors.Is(err, errDaemonUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	var nerr net.Error
+	if errors.As(err, &nerr) && nerr.Timeout() {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ENOENT)
+}
+
 // currentContext reads currentContext from config.json; a missing file means
 // no current context.
 func currentContext(dir string) (string, error) {
@@ -401,10 +440,13 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Client, Endpoint, *Serv
 	}
 	sv, err := c.Negotiate(ctx)
 	if err != nil {
-		var verr *tls.CertificateVerificationError
-		if errors.As(err, &verr) {
-			// The daemon answered with a certificate we do not trust: a
-			// wrong CA or host, not an outage.
+		// Fail closed: only an error that waiting can fix (nothing
+		// listening yet, a timeout, a dropped connection, a 5xx from a
+		// proxy whose daemon is restarting) stays unclassified. Anything
+		// else that reached a listener (a TLS alert or verification
+		// failure, TLS against plain HTTP or the reverse, a 4xx, a body
+		// that is not /version) is the endpoint's configuration.
+		if !errors.Is(err, ErrUnsupportedRuntime) && !errors.Is(err, ErrEndpointConfig) && !transient(err) {
 			err = fmt.Errorf("%w: %w", ErrEndpointConfig, err)
 		}
 		return nil, ep, sv, fmt.Errorf("%w (endpoint %s from %s)", err, ep.Redacted(), ep.Source)
