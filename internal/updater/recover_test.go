@@ -1,0 +1,290 @@
+package updater
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ranklancer/bulwark/internal/docker"
+)
+
+// crashState builds the Docker state a crash leaves behind: the old
+// container stopped under its preserved name with policy "no" (as the
+// update left it), and optionally the new container under the original
+// name.
+func crashState(t *testing.T, newRunning *bool) *policyDocker {
+	t.Helper()
+	d := newPolicyDocker("no")
+	old := d.old()
+	old.Name = "/app" + PreservedSuffix
+	old.Running = false
+	if newRunning != nil {
+		d.containers["new-app"] = &docker.ContainerInspect{
+			ID: "new-app", Name: "/app", ImageRef: "ghcr.io/owner/app:2.0", Running: *newRunning,
+			Config: json.RawMessage(`{"Image":"ghcr.io/owner/app:2.0"}`),
+		}
+	}
+	return d
+}
+
+func journalWith(e JournalEntry) *recordingJournal {
+	j := newRecordingJournal()
+	if e.Container == "" {
+		e.Container = "app"
+	}
+	if e.OldID == "" {
+		e.OldID = "old-id"
+	}
+	if e.RestartPolicy.Name == "" {
+		e.RestartPolicy = docker.RestartPolicy{Name: "always"}
+	}
+	j.entries[e.OldID] = e
+	return j
+}
+
+func recoverOne(t *testing.T, u *Updater, d *policyDocker) Recovery {
+	t.Helper()
+	got, err := u.Recover(context.Background(), d)
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("want 1 recovery, got %+v", got)
+	}
+	return got[0]
+}
+
+func boolp(b bool) *bool { return &b }
+
+func assertOldBack(t *testing.T, d *policyDocker, policy string) {
+	t.Helper()
+	if d.old().NameWithoutSlash() != "app" || !d.old().Running {
+		t.Fatalf("old container not back: name %s running %v\nops: %v", d.old().Name, d.old().Running, d.ops)
+	}
+	if got := d.old().RestartPolicy().Name; got != policy {
+		t.Errorf("restart policy = %q, want %q", got, policy)
+	}
+}
+
+func TestRecover_StoppingPhase_OldRestartedSnapshotDestroyed(t *testing.T) {
+	d := crashState(t, nil)
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStopping, SnapshotID: "tank/app@s"})
+
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryRolledBack || r.Err != nil {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	assertOldBack(t, d, "always")
+	if len(snap.restored) != 0 || len(snap.destroyed) != 1 {
+		t.Errorf("nothing ran on the data, so destroy, not restore: restored=%v destroyed=%v", snap.restored, snap.destroyed)
+	}
+	if len(u.Journal.(*recordingJournal).entries) != 0 {
+		t.Error("journal entry not cleared")
+	}
+}
+
+func TestRecover_RecreatingPhase_NeverStartedNewRemovedNoRestore(t *testing.T) {
+	d := crashState(t, boolp(false))
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	u.Journal = journalWith(JournalEntry{Phase: PhaseRecreating, NewID: "new-app", SnapshotID: "tank/app@s"})
+
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryRolledBack {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	if !containsOp(d.ops, "remove:new-app") {
+		t.Errorf("new container not removed: %v", d.ops)
+	}
+	if len(snap.restored) != 0 || len(snap.destroyed) != 1 {
+		t.Errorf("restored=%v destroyed=%v; want no restore, one destroy", snap.restored, snap.destroyed)
+	}
+	assertOldBack(t, d, "always")
+}
+
+func TestRecover_StartedPhase_FullRollbackWithRestore(t *testing.T) {
+	d := crashState(t, boolp(true))
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStarted, NewID: "new-app", SnapshotID: "tank/app@s"})
+
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryRolledBack {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	if len(snap.restored) != 1 {
+		t.Fatalf("the new container ran, so the snapshot must be restored: %v", snap.restored)
+	}
+	remove, restoreAt := indexOf(d.ops, "remove:new-app"), indexOf(d.ops, "start:old-id")
+	if remove < 0 || restoreAt < remove {
+		t.Fatalf("new must be removed before old starts: %v", d.ops)
+	}
+	assertOldBack(t, d, "always")
+}
+
+func TestRecover_StartedPhase_RestoreFails_OldStaysStoppedPolicyNo(t *testing.T) {
+	d := crashState(t, boolp(true))
+	u := fastUpdater(d)
+	u.Snapshots = &fakeSnapshotBackend{failOnRestore: true}
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStarted, NewID: "new-app", SnapshotID: "tank/app@s"})
+
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryFailed || r.Err == nil {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	if d.old().Running {
+		t.Fatal("old container started on unrestored data")
+	}
+	if got := d.old().RestartPolicy().Name; got != "no" {
+		t.Fatalf("policy = %q, want no", got)
+	}
+}
+
+func TestRecover_HealthyPhase_NewRunning_Completed(t *testing.T) {
+	d := crashState(t, boolp(true))
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	u.Journal = journalWith(JournalEntry{Phase: PhaseHealthy, NewID: "new-app", SnapshotID: "tank/app@s"})
+
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryCompleted || r.Err != nil {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	if !containsOp(d.ops, "remove:old-id") || containsOp(d.ops, "remove:new-app") {
+		t.Fatalf("want old removed and new kept: %v", d.ops)
+	}
+	if len(snap.destroyed) != 1 || len(snap.restored) != 0 {
+		t.Errorf("restored=%v destroyed=%v", snap.restored, snap.destroyed)
+	}
+}
+
+func TestRecover_HealthyPhase_NewDied_RolledBack(t *testing.T) {
+	d := crashState(t, boolp(false))
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	u.Journal = journalWith(JournalEntry{Phase: PhaseHealthy, NewID: "new-app", SnapshotID: "tank/app@s"})
+
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryRolledBack || len(snap.restored) != 1 {
+		t.Fatalf("action %s restored %v err %v", r.Action, snap.restored, r.Err)
+	}
+	assertOldBack(t, d, "always")
+}
+
+// Somebody recreated the service by hand while bulwark was down: never
+// remove their container or start the old one beside it.
+func TestRecover_ForeignContainerHoldsName_NeedsHumanNothingTouched(t *testing.T) {
+	d := crashState(t, nil)
+	d.containers["hand-made"] = &docker.ContainerInspect{ID: "hand-made", Name: "/app", Running: true}
+	u := fastUpdater(d)
+	u.Snapshots = &fakeSnapshotBackend{}
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStarted, NewID: "new-app", SnapshotID: "tank/app@s"})
+
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryNeedsHuman {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	for _, op := range d.ops {
+		if !strings.HasPrefix(op, "inspect:") {
+			t.Fatalf("recovery changed something: %v", d.ops)
+		}
+	}
+}
+
+// --- leftovers with no journal entry ---------------------------------------------
+
+func TestRecover_Leftover_NoSnapshots_RestoredAndReported(t *testing.T) {
+	d := crashState(t, nil)
+	u := fastUpdater(d)
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryRolledBack || r.Err != nil {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	if d.old().NameWithoutSlash() != "app" || !d.old().Running {
+		t.Fatalf("leftover not restored: %v", d.ops)
+	}
+	if !strings.Contains(r.Note, "restart policy") {
+		t.Errorf("note should warn about the unknown restart policy: %q", r.Note)
+	}
+}
+
+func TestRecover_Leftover_SnapshotsConfigured_NeedsHumanPolicyCleared(t *testing.T) {
+	d := crashState(t, nil)
+	setPolicy(d.old(), docker.RestartPolicy{Name: "always"})
+	u := fastUpdater(d)
+	u.Snapshots = &fakeSnapshotBackend{}
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryNeedsHuman {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	if d.old().Running || d.old().NameWithoutSlash() != "app"+PreservedSuffix {
+		t.Fatalf("leftover touched: %v", d.ops)
+	}
+	if got := d.old().RestartPolicy().Name; got != "no" {
+		t.Fatalf("policy = %q, want no", got)
+	}
+	if !strings.Contains(r.Err.Error(), `"always"`) {
+		t.Errorf("report must name the original policy: %v", r.Err)
+	}
+}
+
+func TestRecover_Leftover_NewHoldsName_NeedsHuman(t *testing.T) {
+	d := crashState(t, boolp(true))
+	u := fastUpdater(d)
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryNeedsHuman || d.old().Running {
+		t.Fatalf("action %s, old running %v", r.Action, d.old().Running)
+	}
+}
+
+func TestRecover_Leftover_RunningUnderPreservedName_NeedsHuman(t *testing.T) {
+	d := crashState(t, nil)
+	d.old().Running = true
+	u := fastUpdater(d)
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryNeedsHuman {
+		t.Fatalf("action %s", r.Action)
+	}
+	for _, op := range d.ops {
+		if !strings.HasPrefix(op, "inspect:") {
+			t.Fatalf("recovery changed something: %v", d.ops)
+		}
+	}
+}
+
+func TestRecover_NothingToDo(t *testing.T) {
+	d := newPolicyDocker("always")
+	u := fastUpdater(d)
+	u.Journal = newRecordingJournal()
+	got, err := u.Recover(context.Background(), d)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("got %+v err %v", got, err)
+	}
+	if len(d.ops) != 0 {
+		t.Fatalf("recovery touched a healthy host: %v", d.ops)
+	}
+}
+
+// Recovery holds the apply lock: it never acts on an update in flight.
+func TestRecover_WaitsForTheApplyLock(t *testing.T) {
+	applySem <- struct{}{}
+	defer func() { <-applySem }()
+	d := crashState(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := fastUpdater(d).Recover(ctx, d); err == nil {
+		t.Fatal("Recover ran while an update held the lock")
+	}
+	if len(d.ops) != 0 {
+		t.Fatalf("touched: %v", d.ops)
+	}
+}

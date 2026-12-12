@@ -229,6 +229,12 @@ Flags:`)
 		} else {
 			return errors.New("scan: --apply requires a real Docker client; pass --docker-host or run inside a container with the socket mounted")
 		}
+		enableCrashSafety(context.Background(), upd, *dataDir, dockerLister(dockerClient), logger)
+		// Recover only with a data directory: its lock is what keeps this
+		// one-shot run off an update the daemon is running.
+		if *dataDir != "" && !*dryRun {
+			runStartupRecovery(context.Background(), upd, dockerLister(dockerClient), st, nil, dispatcher.Dispatch, logger)
+		}
 	}
 
 	logger.Info("starting scan", "all", *all, "concurrency", *concurrency, "store", st != nil, "apply", *apply, "dry_run", *dryRun)

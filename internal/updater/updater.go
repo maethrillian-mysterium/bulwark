@@ -112,6 +112,31 @@ type Updater struct {
 	// step (pre-update hook, snapshot, recreate) runs. nil disables it (default;
 	// no behaviour change).
 	Verify Verifier
+
+	// Journal, when set, records each update in flight so startup recovery
+	// (Recover) can finish or undo one a crash interrupted. An update whose
+	// first journal write fails is not started. nil disables journaling;
+	// recovery then only restores leftovers it can prove are safe.
+	Journal Journal
+
+	// LockPath, when set, is a file the apply lock also takes an exclusive
+	// flock on, so two bulwark processes sharing a data directory never
+	// update at the same time. The process-wide lock applies regardless.
+	LockPath string
+
+	// SelfID is the ID of the container bulwark itself runs in, when it
+	// runs in one. The updater refuses to update it: stopping it would kill
+	// the update half way. Empty disables the check.
+	SelfID string
+}
+
+// RestartPolicyUpdater is implemented by a DockerClient that can change a
+// container's restart policy (*docker.Client does). The updater clears the
+// old container's policy while it is out of service, so a daemon or host
+// restart mid-update cannot start it beside its replacement or on data that
+// was not restored. A client without it skips that step with a warning.
+type RestartPolicyUpdater interface {
+	UpdateRestartPolicy(ctx context.Context, id string, p docker.RestartPolicy) error
 }
 
 // Outcome is the single, truthful result class of one update attempt.
@@ -275,10 +300,23 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		return res
 	}
 
+	// --- 0. One update at a time, process-wide (and across processes
+	// sharing LockPath). Waiting gives up with ctx, before any side effect.
+	unlock, err := u.lockApply(ctx)
+	if err != nil {
+		res.Err = err
+		return res
+	}
+	defer unlock()
+
 	// --- 2. Inspect first (we need OldImage for the pre-update hook) ------
 	insp, err := u.Docker.InspectContainer(ctx, containerID)
 	if err != nil {
 		res.Err = fmt.Errorf("inspect: %w", err)
+		return res
+	}
+	if insp != nil && u.SelfID != "" && insp.ID == u.SelfID {
+		res.Err = errors.New("refusing to update bulwark's own container: stopping it would kill the update half way; update it by hand (docker compose pull && docker compose up -d)")
 		return res
 	}
 	if insp == nil {
@@ -426,6 +464,52 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		logger.Info("updater: filesystem snapshot taken", "id", snapID, "target", opts.SnapshotTarget)
 	}
 
+	// --- 2.9. Journal the update, then detach from the caller's context --
+	// From the stop on, containers change. The journal lets startup recovery
+	// finish or undo an update a crash interrupts; an update that cannot be
+	// journaled is not started. The recreate runs on a context the caller
+	// cannot cancel (a scan timeout, a shutdown): a cancelled stop, rename
+	// or health wait would otherwise strand the service half way. Its own
+	// deadline still bounds it.
+	// A caller that has already given up gets no recreate: past this point
+	// the update would no longer listen to it.
+	if err := ctx.Err(); err != nil {
+		res.Err = fmt.Errorf("not started: %w", err)
+		u.tryDestroySnapshot(context.WithoutCancel(ctx), &res, logger)
+		return res
+	}
+	origPolicy := insp.RestartPolicy()
+	entry := JournalEntry{
+		Container:     originalName,
+		OldID:         insp.ID,
+		OldImage:      insp.ImageRef,
+		NewImage:      targetImage,
+		SnapshotID:    res.SnapshotID,
+		RestartPolicy: origPolicy,
+		Phase:         PhaseStopping,
+		Started:       u.now(),
+	}
+	if u.Journal != nil {
+		if err := u.Journal.Put(entry); err != nil {
+			res.Err = fmt.Errorf("journal: %w", err)
+			logger.Warn("updater: cannot journal the update; not applying it", "container", originalName, "err", err)
+			u.tryDestroySnapshot(ctx, &res, logger)
+			return res
+		}
+		defer func() {
+			if err := u.Journal.Delete(insp.ID); err != nil {
+				logger.Warn("updater: could not clear the journal entry; startup recovery will report it", "container", originalName, "err", err)
+			}
+		}()
+	}
+	graceOverride, _ := insp.HealthcheckStartPeriod()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.recreateBudget(insp, graceOverride, opts.HealthTimeout))
+	defer cancel()
+	advance := func(p Phase) {
+		entry.Phase = p
+		u.journalPut(entry, logger)
+	}
+
 	// --- 3. Stop the old container -----------------------------------------
 	logger.Info("updater: stopping old container", "container", originalName, "id", insp.ID)
 	if err := u.Docker.StopContainer(ctx, insp.ID, u.StopTimeoutSec); err != nil {
@@ -433,16 +517,24 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		// context, a daemon error): the old container can be down. Restart
 		// it and confirm it runs. The data was not touched by the new image,
 		// so the snapshot is not needed; destroy it so it doesn't leak.
-		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("stop old: %w", err), true, logger)
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("stop old: %w", err), true, origPolicy, logger)
 		return res
 	}
 
+	// --- 3.5. Keep the daemon's hands off the stopped old container --------
+	// Docker starts a container with restart policy "always" on a daemon
+	// or host restart even after a manual stop. Until the update finishes,
+	// that would run the old container beside the new one on the same data.
+	// Every path that starts it again puts the policy back.
+	u.setRestartPolicy(ctx, insp.ID, origPolicy, docker.RestartPolicyNone, logger)
+
 	// --- 4. Rename old to preserve it for rollback -------------------------
-	preservedName := originalName + "-bulwark-old"
+	preservedName := originalName + PreservedSuffix
 	if err := u.Docker.RenameContainer(ctx, insp.ID, preservedName); err != nil {
-		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("rename old: %w", err), false, logger)
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("rename old: %w", err), false, origPolicy, logger)
 		return res
 	}
+	advance(PhaseRecreating)
 
 	// --- 5. Create the new container ---------------------------------------
 	createCfg, err := docker.NewCreateConfigFromInspect(insp, targetImage)
@@ -450,21 +542,24 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		createCfg, err = docker.WithoutLabels(createCfg, opts.DropLabels)
 	}
 	if err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", false, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
 		finishRollback(&res, fmt.Errorf("build create config: %w", err), rbErr)
 		return res
 	}
 	newID, err := u.Docker.CreateContainer(ctx, originalName, createCfg)
 	if err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", false, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
 		finishRollback(&res, fmt.Errorf("create new: %w", err), rbErr)
 		return res
 	}
 	res.NewContainerID = newID
+	entry.NewID = newID
+	advance(PhaseRecreating)
 
 	// --- 6. Start the new container ----------------------------------------
+	advance(PhaseStarted)
 	if err := u.Docker.StartContainer(ctx, newID); err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, true, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
 		finishRollback(&res, fmt.Errorf("start new: %w", err), rbErr)
 		return res
 	}
@@ -475,7 +570,6 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// back because Bulwark's 5s daemon default fired too early. The
 	// per-container value is read from the inspect we already did in
 	// step 2, so there's no extra Docker round-trip.
-	graceOverride, _ := insp.HealthcheckStartPeriod()
 	healthy, finalStatus, healthErr := u.waitForHealthyWithTimeout(ctx, newID, graceOverride, opts.HealthTimeout)
 	res.HealthStatus = finalStatus
 	if !healthy {
@@ -483,10 +577,12 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		if healthErr != nil {
 			cause = fmt.Errorf("health: %w", healthErr)
 		}
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, true, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
 		finishRollback(&res, cause, rbErr)
 		return res
 	}
+
+	advance(PhaseHealthy)
 
 	// --- 8. Cleanup: remove the preserved old container + snapshot --------
 	if err := u.Docker.RemoveContainer(ctx, insp.ID, true); err != nil {
@@ -536,7 +632,7 @@ func finishRollback(res *Result, cause, rbErr error) {
 //     acknowledged;
 //  4. only then destroys the snapshot, which nothing has written past, so a
 //     slow destroy cannot delay the restart.
-func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect, name string, cause error, stopFailed bool, logger *slog.Logger) {
+func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect, name string, cause error, stopFailed bool, policy docker.RestartPolicy, logger *slog.Logger) {
 	ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout()+u.stopSettleWindow(old))
 	defer cancel()
 	logger.Warn("updater: could not take old container out of service; restarting it",
@@ -545,6 +641,9 @@ func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect,
 	var err error
 	if stopFailed {
 		err = u.waitStopSettled(ctx, old)
+	}
+	if err == nil {
+		err = u.restoreRestartPolicy(ctx, old.ID, policy)
 	}
 	if err == nil {
 		err = u.startAndConfirm(ctx, old.ID)
@@ -705,12 +804,14 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 // rollbackPreserved reverses a partially-completed update and returns nil
 // only when every step succeeded. Steps, in order:
 //
-//  1. Stop and remove the new container (if created). If it cannot be
+//  1. Stop and remove the new container (newID, if one exists). If it cannot be
 //     removed, stop: it may still hold the name and the data, so restoring
 //     under it or starting a second instance on the same data is worse
 //     than leaving the service down for a human.
 //  2. Restore the data snapshot (if taken), on a deadline of its own
-//     (restoreTimeout), before the old container can see the data.
+//     (restoreTimeout), before the old container can see the data. Only
+//     when newRan: a new container that was never started wrote nothing,
+//     so the snapshot is destroyed instead.
 //  3. Rename the old container back to its original name.
 //  4. Start the old container and confirm it runs, but ONLY if its data
 //     was restored (or no snapshot was involved). An old container is never
@@ -720,9 +821,12 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 //     preserved name so the service is up, and the error says so.
 //  5. Fire the rollback hook, whatever happened, so on-call hears of it.
 //
+// policy is the old container's original restart policy: put back before
+// it is started, and kept cleared ("no") when it is left stopped.
+//
 // Every phase runs on a fresh context, never the caller's: rollback must
 // complete even when the update's own context was cancelled.
-func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, snapshotID string, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
+func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID string, newRan bool, snapshotID string, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, policy docker.RestartPolicy, logger *slog.Logger) error {
 	logger.Warn("updater: rolling back", "old_id", oldID, "new_id", newID, "snapshot", snapshotID)
 
 	var rbErrs []error
@@ -750,16 +854,17 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 	switch {
 	case !newGone:
 		fail("old container left stopped under %s: the new container may still be running; snapshot %q not restored", preservedName, snapshotID)
+		u.keepStopped(oldID, policy, fail, logger)
 	default:
 		dataOK := true
 		// Phase 2: data restore, on its own deadline (H6). Skipped when no
-		// new container was ever created: nothing has written past the
+		// new container ever ran: nothing has written past the
 		// snapshot, and a needless restore that fails would turn a harmless
 		// abort into an outage (ZFS rollback -r also destroys newer
 		// snapshots). The snapshot is destroyed instead.
 		// The destroy waits until after phase 3, so a slow destroy (restic
 		// prune) does not keep the service down.
-		if u.Snapshots != nil && snapshotID != "" && newID == "" {
+		if u.Snapshots != nil && snapshotID != "" && !newRan {
 			destroyUnused = true
 		} else if u.Snapshots != nil && snapshotID != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), u.restoreTimeout())
@@ -783,6 +888,9 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 			}
 		}
 		if dataOK {
+			if err := u.restoreRestartPolicy(ctx, oldID, policy); err != nil {
+				fail("%w", err)
+			}
 			if err := u.startAndConfirm(ctx, oldID); err != nil {
 				fail("%w", err)
 			} else if runningAs != originalName {
@@ -792,6 +900,9 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 			fail("old container left stopped as %s: its data could not be restored; restore snapshot %q by hand before starting it", runningAs, snapshotID)
 		}
 		cancel()
+		if !dataOK {
+			u.keepStopped(oldID, policy, fail, logger)
+		}
 
 		if destroyUnused {
 			ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())

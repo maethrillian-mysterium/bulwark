@@ -1,0 +1,185 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/notifier"
+	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/pkg/types"
+)
+
+// U10i wiring: self-detection, the own-container hold, and startup
+// recovery reported through the audit log and the notifiers.
+
+const selfID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// withProc points self-detection at a fixture /proc.
+func withProc(t *testing.T, mountinfo, cgroup string) {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "self"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "self", "mountinfo"), []byte(mountinfo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "self", "cgroup"), []byte(cgroup), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := procRoot
+	procRoot = root
+	t.Cleanup(func() { procRoot = old })
+}
+
+func mountinfoFor(id string) string {
+	return "650 640 0:45 /var/lib/docker/containers/" + id + "/hostname /etc/hostname rw,relatime - ext4 /dev/sda1 rw\n" +
+		"651 640 0:45 /var/lib/docker/containers/" + id + "/hosts /etc/hosts rw,relatime - ext4 /dev/sda1 rw\n"
+}
+
+func TestSelfContainerID_FromMountinfo(t *testing.T) {
+	withProc(t, mountinfoFor(selfID), "0::/\n")
+	fd := &fakeDocker{containers: []docker.Container{{ID: "other"}, {ID: selfID, Name: "bulwark"}}}
+	if got := selfContainerID(context.Background(), fd); got != selfID {
+		t.Fatalf("got %q, want %q", got, selfID)
+	}
+}
+
+func TestSelfContainerID_FromCgroupV1AndSystemd(t *testing.T) {
+	for _, cg := range []string{
+		"12:memory:/docker/" + selfID + "\n",
+		"0::/system.slice/docker-" + selfID + ".scope\n",
+	} {
+		withProc(t, "", cg)
+		fd := &fakeDocker{containers: []docker.Container{{ID: selfID}}}
+		if got := selfContainerID(context.Background(), fd); got != selfID {
+			t.Errorf("cgroup %q: got %q", cg, got)
+		}
+	}
+}
+
+// A match the daemon does not list (another runtime, another host behind a
+// socket proxy) is not us.
+func TestSelfContainerID_UnlistedCandidateIgnored(t *testing.T) {
+	withProc(t, mountinfoFor(selfID), "")
+	fd := &fakeDocker{containers: []docker.Container{{ID: "someone-else"}}}
+	if got := selfContainerID(context.Background(), fd); got != "" {
+		t.Fatalf("got %q, want none", got)
+	}
+}
+
+// bulwark's own container is held, with no bulwark.enable=false label, and
+// the updater is never called for it.
+func TestScanApply_OwnContainerHeldWithoutLabel(t *testing.T) {
+	withProc(t, mountinfoFor(selfID), "")
+	st, _ := store.Open(t.TempDir())
+	rec := &recordingNotifier{name: "test", min: types.RiskSafe}
+	fd := &fakeDocker{
+		containers: []docker.Container{{
+			ID: selfID, Name: "bulwark", Image: "ghcr.io/ranklancer/bulwark:0.9.0", ImageID: "sha256:l1",
+			Labels: map[string]string{},
+		}},
+		images: map[string]*docker.ImageInspect{"sha256:l1": {RepoDigests: []string{"ghcr.io/ranklancer/bulwark@sha256:old"}}},
+	}
+	fr := &fakeRegistry{digests: map[string]string{"ghcr.io/ranklancer/bulwark:0.9.0": "sha256:new"}}
+	stub := &stubUpdaterDocker{startupHealth: docker.HealthHealthy, containers: map[string]*docker.ContainerInspect{
+		selfID: {ID: selfID, Name: "/bulwark", Running: true, Config: json.RawMessage(`{"Image":"x"}`)},
+	}}
+	upd := &updater.Updater{Docker: stub, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+	deps := scanDeps{Docker: fd, Registry: fr, Notifiers: []notifier.Notifier{rec}, Store: st, Updater: upd}
+	var stdout, stderr bytes.Buffer
+	if err := cmdScanWith(withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"), &stdout, &stderr, deps); err != nil {
+		t.Fatalf("scan: %v\n%s", err, stderr.String())
+	}
+	if n := atomic.LoadInt32(&stub.inspects) + atomic.LoadInt32(&stub.pulls) + atomic.LoadInt32(&stub.stops); n != 0 {
+		t.Fatalf("the updater touched bulwark's own container (%d calls)", n)
+	}
+	if len(rec.got) != 1 || rec.got[0].Action != types.ActionBlocked || !strings.Contains(rec.got[0].Rationale, "own container") {
+		t.Fatalf("want one held event naming the own container, got %+v", rec.got)
+	}
+}
+
+// listingStub adds a container listing to stubUpdaterDocker.
+type listingStub struct{ *stubUpdaterDocker }
+
+func (l listingStub) ListContainers(_ context.Context, _ bool) ([]docker.Container, error) {
+	var out []docker.Container
+	for id, c := range l.containers {
+		state := "exited"
+		if c.Running {
+			state = "running"
+		}
+		out = append(out, docker.Container{ID: id, Name: c.NameWithoutSlash(), Image: c.ImageRef, State: state})
+	}
+	return out, nil
+}
+
+// A leftover from an interrupted update is restored before the scan runs,
+// and the operator hears about it.
+func TestScanApply_StartupRecoveryRestoresLeftoverAndNotifies(t *testing.T) {
+	withProc(t, "", "")
+	dataDir := t.TempDir()
+	st, _ := store.Open(dataDir)
+	rec := &recordingNotifier{name: "test", min: types.RiskBreaking}
+	stub := &stubUpdaterDocker{containers: map[string]*docker.ContainerInspect{
+		"old-id": {ID: "old-id", Name: "/app" + updater.PreservedSuffix, ImageRef: "ghcr.io/owner/app:1.0", Running: false, Config: json.RawMessage(`{"Image":"x"}`)},
+	}}
+	ls := listingStub{stub}
+	upd := &updater.Updater{Docker: ls}
+	deps := scanDeps{Docker: &fakeDocker{}, Registry: &fakeRegistry{}, Notifiers: []notifier.Notifier{rec}, Store: st, Updater: upd}
+	var stdout, stderr bytes.Buffer
+	args := withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply", "--data-dir", dataDir)
+	if err := cmdScanWith(args, &stdout, &stderr, deps); err != nil {
+		t.Fatalf("scan: %v\n%s", err, stderr.String())
+	}
+	old := stub.containers["old-id"]
+	if old.NameWithoutSlash() != "app" || !old.Running {
+		t.Fatalf("leftover not restored: name %s running %v", old.Name, old.Running)
+	}
+	if len(rec.got) != 1 || rec.got[0].Action != types.ActionRolledBack || !strings.Contains(rec.got[0].Rationale, "Startup recovery") {
+		t.Fatalf("want one startup-recovery rollback event past a breaking-only channel, got %+v", rec.got)
+	}
+	if upd.Journal == nil || upd.LockPath != filepath.Join(dataDir, updater.LockFileName) {
+		t.Errorf("crash safety not wired: journal %v lock %q", upd.Journal, upd.LockPath)
+	}
+	audit, err := st.ReadAudit(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range audit {
+		if a.Action == store.ActionRolledBack && a.Container == "app" && strings.Contains(a.Detail, "Startup recovery") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no startup-recovery audit entry: %+v", audit)
+	}
+}
+
+func TestRecoveryLine_NeedsHumanNamesSnapshotAndScrubs(t *testing.T) {
+	line := recoveryLine(updater.Recovery{
+		Action:     updater.RecoveryNeedsHuman,
+		SnapshotID: "tank/app@bulwark-1",
+		Err:        errString("pull https://user:hunter2@registry.example.com failed"),
+	})
+	if !strings.Contains(line, "needs a human") || !strings.Contains(line, "tank/app@bulwark-1") {
+		t.Errorf("line: %s", line)
+	}
+	if strings.Contains(line, "hunter2") {
+		t.Errorf("secret leaked: %s", line)
+	}
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }

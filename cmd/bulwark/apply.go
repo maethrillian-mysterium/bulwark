@@ -31,6 +31,9 @@ type applyOutcome struct {
 	OldImage     string
 }
 
+// selfHoldReason is the hold text for bulwark's own container.
+const selfHoldReason = "bulwark's own container is never updated by bulwark (it would stop itself mid-update); update it by hand, e.g. docker compose pull && docker compose up -d"
+
 // snapshotOverrideLookup yields the per-container override for the
 // given container name. nil-safe: a daemon running without a
 // configstore returns a zero override and the apply pipeline falls
@@ -107,6 +110,17 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 				})
 				continue
 			}
+		}
+		// bulwark never updates its own container: stopping itself would cut
+		// the update off half way (U04 M1). Held, so the operator still
+		// hears a new version exists, without any label.
+		if u.SelfID != "" && r.Container.ID == u.SelfID {
+			detail := selfHoldReason
+			logger.Info("apply: held, bulwark's own container", "container", r.Container.Name, "image", r.Container.Image)
+			st.Audit(store.AuditEvent{Action: store.ActionApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Level: r.Assessment.Level, Digest: r.RegistryDigest, Detail: detail})
+			bus.Publish(api.Event{Type: api.EventApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Detail: detail})
+			out[r.Container.Name] = applyOutcome{Blocked: true, HoldReason: detail, OldImage: r.Container.Image, NewImage: pinnedRef(r)}
+			continue
 		}
 		// --- deploy-time trust gate (P0): the trust engine that lets safe
 		// automation flow. A passing verdict lets this already-eligible update
