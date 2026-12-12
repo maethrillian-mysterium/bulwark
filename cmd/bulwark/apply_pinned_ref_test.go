@@ -100,6 +100,7 @@ func TestScanApply_VerifyEnabled_UsesDigestPinnedRef(t *testing.T) {
 			"old-id": {
 				ID:              "old-id",
 				Name:            "/sonarr",
+				Image:           "sha256:old",
 				ImageRef:        image,
 				Running:         true,
 				Health:          docker.HealthNone,
@@ -380,6 +381,7 @@ func TestScanApply_SelfPinningLoop_SecondCycleTargetsFreshDigest(t *testing.T) {
 			"old-id": {
 				ID:              "old-id",
 				Name:            "/sonarr",
+				Image:           "sha256:old",
 				ImageRef:        liveImage,
 				Running:         true,
 				Health:          docker.HealthNone,

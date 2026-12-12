@@ -229,7 +229,7 @@ func TestScanApply_OwnContainerHoldDoesNotHoldItsStack(t *testing.T) {
 	fr := &fakeRegistry{digests: map[string]string{"ghcr.io/ranklancer/bulwark:0.9.0": "sha256:new", "example.com/proxy:1.0": "sha256:new"}}
 	stub := &stubUpdaterDocker{startupHealth: docker.HealthHealthy, containers: map[string]*docker.ContainerInspect{
 		selfID:     {ID: selfID, Name: "/bulwark", Running: true, Config: json.RawMessage(`{"Image":"x"}`)},
-		"proxy-id": {ID: "proxy-id", Name: "/socket-proxy", Running: true, Config: json.RawMessage(`{"Image":"x"}`)},
+		"proxy-id": {ID: "proxy-id", Name: "/socket-proxy", Image: "sha256:l2", Running: true, Config: json.RawMessage(`{"Image":"x"}`)},
 	}}
 	stub.running = []docker.Container{{ID: selfID, Name: "bulwark", State: "running"}, {ID: "proxy-id", Name: "socket-proxy", State: "running"}}
 	upd := &updater.Updater{Docker: stub, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}

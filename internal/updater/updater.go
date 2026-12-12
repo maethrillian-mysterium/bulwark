@@ -45,6 +45,7 @@ import (
 type DockerClient interface {
 	PullImage(ctx context.Context, ref string) error
 	InspectContainer(ctx context.Context, id string) (*docker.ContainerInspect, error)
+	InspectImage(ctx context.Context, idOrRef string) (*docker.ImageInspect, error)
 	StopContainer(ctx context.Context, id string, timeoutSec int) error
 	StartContainer(ctx context.Context, id string) error
 	RemoveContainer(ctx context.Context, id string, force bool) error
@@ -374,6 +375,21 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}
 	}
 
+	// --- 1.44. Build the create config before touching the container ------
+	// The new container's config is the old one minus the old image's
+	// defaults, so it needs only the old image's config. Building it here,
+	// before the pre-update hook, the pull and the stop, means a missing
+	// image or a config we cannot rebuild faithfully aborts with nothing
+	// changed and the old container still running.
+	createCfg, err := u.buildCreateConfig(ctx, insp, targetImage)
+	if err == nil {
+		createCfg, err = docker.WithoutLabels(createCfg, opts.DropLabels)
+	}
+	if err != nil {
+		res.Err = fmt.Errorf("build create config: %w", err)
+		return res
+	}
+
 	// --- 1.45. An auto-inferred snapshot target (ApplyOptions.
 	// SnapshotInferred) is only trusted while no other running container
 	// shares it; the caller resolved it with InferSnapshotTarget, and the
@@ -515,15 +531,6 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	_ = advance(PhaseRecreating) // a stale "stopping" only makes recovery more careful
 
 	// --- 5. Create the new container ---------------------------------------
-	createCfg, err := docker.NewCreateConfigFromInspect(insp, targetImage)
-	if err == nil {
-		createCfg, err = docker.WithoutLabels(createCfg, opts.DropLabels)
-	}
-	if err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", false, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
-		finishRollback(&res, fmt.Errorf("build create config: %w", err), rbErr)
-		return res
-	}
 	newID, err := u.Docker.CreateContainer(ctx, originalName, createCfg)
 	if err != nil {
 		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", false, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
@@ -590,6 +597,23 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	res.Outcome = OutcomeApplied
 	logger.Info("updater: update applied", "container", originalName, "new_id", newID, "old_id", insp.ID)
 	return res
+}
+
+// buildCreateConfig inspects the image the container was created from and
+// rebuilds the create body for targetImage. Fails closed: without the old
+// image's config, user-set fields cannot be told from inherited defaults.
+func (u *Updater) buildCreateConfig(ctx context.Context, insp *docker.ContainerInspect, targetImage string) (docker.CreateContainerConfig, error) {
+	if insp.Image == "" {
+		return docker.CreateContainerConfig{}, errors.New("container inspect has no image ID")
+	}
+	oldImage, err := u.Docker.InspectImage(ctx, insp.Image)
+	if err != nil {
+		return docker.CreateContainerConfig{}, fmt.Errorf("inspect old image %s: %w", insp.Image, err)
+	}
+	if oldImage == nil {
+		return docker.CreateContainerConfig{}, fmt.Errorf("old image %s not found", insp.Image)
+	}
+	return docker.NewCreateConfigFromInspect(insp, oldImage, targetImage)
 }
 
 // finishRollback records the truthful outcome of a rollback triggered by
