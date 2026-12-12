@@ -192,3 +192,54 @@ func TestSetInsecureRejectsBadLists(t *testing.T) {
 		t.Fatal("a refused list must leave the client on https")
 	}
 }
+
+// Review L4: an insecure_tls registry may not redirect to cleartext unless the
+// host is also in plain_http.
+func TestInsecureTLSRefusesSchemeDowngradeRedirect(t *testing.T) {
+	c := New()
+	if err := c.SetInsecure(nil, []string{"reg.example.com:5000"}, quietLogger(&bytes.Buffer{})); err != nil {
+		t.Fatal(err)
+	}
+	check := c.httpFor("reg.example.com:5000").CheckRedirect
+	req := func(u string) *http.Request {
+		r, _ := http.NewRequest(http.MethodGet, u, nil)
+		return r
+	}
+	if err := check(req("http://reg.example.com:5000/v2/"), nil); err == nil || !strings.Contains(err.Error(), "non-https") {
+		t.Fatalf("downgrade to http must be refused, got %v", err)
+	}
+	if err := check(req("https://reg.example.com:5000/v2/"), nil); err != nil {
+		t.Fatalf("https redirect to the same host must pass: %v", err)
+	}
+	// Named in plain_http as well: http is the operator's explicit choice.
+	c2 := New()
+	if err := c2.SetInsecure(nil, []string{"reg.example.com:5000"}, quietLogger(&bytes.Buffer{})); err != nil {
+		t.Fatal(err)
+	}
+	// (SetInsecure rejects overlapping lists, so set the lookup directly.)
+	c2.plainHTTP = map[string]bool{"reg.example.com:5000": true}
+	if err := c2.httpFor("reg.example.com:5000").CheckRedirect(req("http://reg.example.com:5000/v2/"), nil); err != nil {
+		t.Fatalf("http redirect for a plain_http host must pass: %v", err)
+	}
+}
+
+// Review L5: the insecure client keeps the configured client's transport
+// settings instead of starting from http.DefaultTransport.
+func TestInsecureClientClonesConfiguredTransport(t *testing.T) {
+	c := New()
+	c.HTTPClient.Transport = &http.Transport{MaxIdleConnsPerHost: 37}
+	if err := c.SetInsecure(nil, []string{"reg.example.com:5000"}, quietLogger(&bytes.Buffer{})); err != nil {
+		t.Fatal(err)
+	}
+	hc := c.httpFor("reg.example.com:5000")
+	tr, ok := hc.Transport.(*http.Transport)
+	if !ok || tr.MaxIdleConnsPerHost != 37 {
+		t.Fatalf("insecure transport = %#v, want a clone of the configured one", hc.Transport)
+	}
+	if tr.TLSClientConfig == nil || !tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("clone must skip verification")
+	}
+	if cfg := c.HTTPClient.Transport.(*http.Transport).TLSClientConfig; cfg != nil && cfg.InsecureSkipVerify {
+		t.Fatal("the configured transport itself must keep verifying")
+	}
+}

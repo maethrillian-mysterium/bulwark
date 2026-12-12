@@ -154,8 +154,12 @@ func (c *Client) httpFor(host string) *http.Client {
 	if c.insecureClient != nil {
 		return c.insecureClient
 	}
+	// Keep the configured client's transport settings (proxy, dialer,
+	// timeouts); only the TLS verification differs.
 	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+	if base, ok := c.HTTPClient.Transport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr = base.Clone()
 	} else {
 		tr = &http.Transport{}
@@ -177,6 +181,11 @@ func (c *Client) httpFor(host string) *http.Client {
 			}
 			if !c.isInsecureTLS(req.URL.Host) {
 				return fmt.Errorf("registry: refusing redirect from an insecure_tls registry to %s", req.URL.Hostname())
+			}
+			// No silent downgrade to cleartext: http:// only for a registry
+			// the operator also named in plain_http.
+			if req.URL.Scheme != "https" && !(req.URL.Scheme == "http" && c.isPlainHTTP(req.URL.Host)) {
+				return fmt.Errorf("registry: refusing non-https redirect from an insecure_tls registry to %s", req.URL.Hostname())
 			}
 			return nil
 		},
