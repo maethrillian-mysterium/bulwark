@@ -243,6 +243,11 @@ func TestSelfContainerID_CgroupAmbiguousOrUnlisted(t *testing.T) {
 	if got, why := selfContainerID(context.Background(), fd, inspectorOf(nil)); got != "" || why == "" {
 		t.Fatalf("two cgroup IDs: got %q (%q)", got, why)
 	}
+	// --cgroup-parent=/docker/<a> puts bulwark at /docker/<a>/<b>: never a.
+	withProc(t, mountinfoFor(selfID), "4:memory:/docker/"+a+"/"+b+"\n")
+	if got, why := selfContainerID(context.Background(), fd, inspectorOf(nil)); got != "" || why == "" {
+		t.Fatalf("cgroup parent: got %q (%q)", got, why)
+	}
 	withProc(t, mountinfoFor(selfID), "12:memory:/docker/"+a+"\n")
 	fd = &fakeDocker{containers: []docker.Container{{ID: selfID, Name: "vpn"}, {ID: b, Name: "bulwark"}}}
 	if got, why := selfContainerID(context.Background(), fd, inspectorOf{b: "container:vpn"}); got != "" || why == "" {

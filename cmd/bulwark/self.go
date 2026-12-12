@@ -171,8 +171,11 @@ func mountinfoIDs(path string) []string {
 }
 
 // cgroupIDs returns every container ID in the cgroup paths, path segment by
-// segment, so a nested container ("/docker/<a>/docker/<b>") yields both:
-// cgroup v1 ("/docker/<id>") and the systemd driver ("docker-<id>.scope").
+// segment: any 64-hex segment (cgroup v1 "/docker/<id>", and a container
+// placed under another with --cgroup-parent=/docker/<x>, which gives
+// "/docker/<x>/<id>") and the systemd driver's "docker-<id>.scope". A
+// nested path yields every ID it holds, which the caller treats as
+// ambiguous rather than picking the outer one.
 func cgroupIDs(path string) []string {
 	f, err := os.Open(filepath.Clean(path))
 	if err != nil {
@@ -190,9 +193,9 @@ func cgroupIDs(path string) []string {
 			continue
 		}
 		segs := strings.Split(parts[2], "/")
-		for i, seg := range segs {
+		for _, seg := range segs {
 			id := ""
-			if fullID.MatchString(seg) && i > 0 && segs[i-1] == "docker" {
+			if fullID.MatchString(seg) {
 				id = seg
 			} else if rest, ok := strings.CutPrefix(seg, "docker-"); ok {
 				if rest = strings.TrimSuffix(rest, ".scope"); fullID.MatchString(rest) {
