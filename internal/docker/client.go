@@ -10,6 +10,7 @@ package docker
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,9 +50,37 @@ type Client struct {
 	// PullIdleTimeout fails a pull that sends nothing for this long.
 	// Zero means DefaultPullIdleTimeout.
 	PullIdleTimeout time.Duration
+
+	// APIVersion, once Negotiate has set it, prefixes every request path
+	// ("/v1.52/containers/json"), so the daemon answers in the shape this
+	// version documents. Empty sends unversioned paths (the daemon's
+	// newest API); only tests and GET /version itself do that.
+	APIVersion string
+
+	// basicAuth is userinfo taken out of the host, sent as an
+	// Authorization header so it never appears in a URL, a log line or an
+	// error (Go's URL errors mask only the password part).
+	basicAuth *url.Userinfo
 }
 
-// New returns a Client configured to talk to Docker. The host may be:
+// noRedirects stops the client following a redirect: the Docker API never
+// sends one, and following it could carry the basic-auth header to another
+// port or from https to http on the same host name.
+func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// splitUserinfo removes userinfo from a base URL.
+func splitUserinfo(base string) (string, *url.Userinfo) {
+	u, err := url.Parse(base)
+	if err != nil || u.User == nil {
+		return base, nil
+	}
+	ui := u.User
+	u.User = nil
+	return strings.TrimRight(u.String(), "/"), ui
+}
+
+// New returns a Client configured to talk to Docker without TLS. The host
+// may be:
 //
 //   - ""                 the local Unix socket at DefaultSocketPath
 //   - "/path/docker.sock" a Unix socket at that path
@@ -62,21 +91,34 @@ type Client struct {
 // TCP/HTTP endpoints let Bulwark reach the daemon through a
 // docker-socket-proxy instead of bind-mounting the raw /var/run/docker.sock,
 // so a compromised Bulwark cannot drive the Docker daemon directly.
+//
+// New does not discover or negotiate. Production code uses Connect, which
+// finds the endpoint like the docker CLI, wires TLS and pins the API
+// version; New stays for tests and for callers that already hold a host.
 func New(host string) *Client {
+	return newClient(host, nil)
+}
+
+// newClient builds the transport for host. A non-nil tc turns tcp:// into
+// https:// and is used for https://; callers (NewForEndpoint) have already
+// refused TLS on unix:// and http://.
+func newClient(host string, tc *tls.Config) *Client {
 	if host == "" {
 		host = DefaultSocketPath
 	}
 	switch {
 	case strings.HasPrefix(host, "tcp://"):
-		return &Client{
-			HTTPClient: &http.Client{Transport: tcpTransport()},
-			BaseURL:    "http://" + strings.TrimPrefix(host, "tcp://"),
+		scheme := "http://"
+		if tc != nil {
+			scheme = "https://"
 		}
+		c := &Client{HTTPClient: &http.Client{Transport: tcpTransport(tc), CheckRedirect: noRedirects}}
+		c.BaseURL, c.basicAuth = splitUserinfo(scheme + strings.TrimRight(strings.TrimPrefix(host, "tcp://"), "/"))
+		return c
 	case strings.HasPrefix(host, "http://"), strings.HasPrefix(host, "https://"):
-		return &Client{
-			HTTPClient: &http.Client{Transport: tcpTransport()},
-			BaseURL:    strings.TrimRight(host, "/"),
-		}
+		c := &Client{HTTPClient: &http.Client{Transport: tcpTransport(tc), CheckRedirect: noRedirects}}
+		c.BaseURL, c.basicAuth = splitUserinfo(strings.TrimRight(host, "/"))
+		return c
 	}
 	// Unix-socket transport (production default). The "unix://" scheme, if
 	// present, is stripped to the bare socket path.
@@ -99,9 +141,10 @@ func New(host string) *Client {
 // dialTimeout bounds connecting to the daemon or socket proxy.
 const dialTimeout = 5 * time.Second
 
-func tcpTransport() *http.Transport {
+func tcpTransport(tc *tls.Config) *http.Transport {
 	return &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
+		TLSClientConfig:     tc,
 		TLSHandshakeTimeout: 10 * time.Second,
 		IdleConnTimeout:     30 * time.Second,
 	}
@@ -201,11 +244,19 @@ func (c *Client) InspectImage(ctx context.Context, idOrRef string) (*ImageInspec
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
+	wirePath := path
+	if c.APIVersion != "" {
+		wirePath = "/v" + c.APIVersion + path
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+wirePath, body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	if c.basicAuth != nil {
+		pw, _ := c.basicAuth.Password()
+		req.SetBasicAuth(c.basicAuth.Username(), pw)
+	}
 	// Docker Engine 29.x rejects a request that carries a body without a
 	// parseable Content-Type ("400 malformed Content-Type header ():
 	// mime: no media type"). Every body Bulwark sends is JSON. NewRequest

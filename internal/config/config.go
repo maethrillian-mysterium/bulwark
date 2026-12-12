@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/ranklancer/bulwark/internal/classifier"
+	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -429,7 +430,9 @@ func Load(path string) (*Config, error) {
 // configs/bulwark.example.yaml — usable without any user file present.
 func Defaults() *Config {
 	c := &Config{}
-	c.Docker.Host = "unix:///var/run/docker.sock"
+	// Docker.Host is deliberately empty: bulwark then finds the daemon the
+	// way the docker CLI does (DOCKER_HOST, the current context, then
+	// /var/run/docker.sock). See internal/docker/connect.go.
 	// Schedule.Check is deliberately empty: an empty cron means "use
 	// schedule.scan_interval / --scan-interval (default 6h)". A non-empty
 	// default here used to shadow an explicit scan_interval.
@@ -536,6 +539,9 @@ func (c *Config) Validate() error {
 	if err := c.validateNotImplemented(); err != nil {
 		return err
 	}
+	if err := c.validateDocker(); err != nil {
+		return err
+	}
 	if err := c.validateSchedule(); err != nil {
 		return err
 	}
@@ -562,6 +568,33 @@ func (c *Config) Validate() error {
 	}
 	if err := c.validateCapture(); err != nil {
 		return err
+	}
+	return nil
+}
+
+// validateDocker rejects a docker block whose TLS settings would be ignored
+// or cannot work. File contents are checked when bulwark connects.
+func (c *Config) validateDocker() error {
+	t := c.Docker.TLS
+	if !t.Enabled {
+		for name, v := range map[string]string{"cert": t.Cert, "key": t.Key, "ca": t.CA} {
+			if v != "" {
+				return fmt.Errorf("docker.tls.%s is set but docker.tls.enabled is false; enable TLS or remove it", name)
+			}
+		}
+		return nil
+	}
+	if (t.Cert == "") != (t.Key == "") {
+		return errors.New("docker.tls.cert and docker.tls.key must be set together")
+	}
+	h := c.Docker.Host
+	switch {
+	case h == "":
+		// Discovered at startup (DOCKER_HOST or a docker context); the
+		// connect step refuses TLS on a Unix socket.
+	case strings.HasPrefix(h, "tcp://"), strings.HasPrefix(h, "https://"):
+	default:
+		return fmt.Errorf("docker.tls.enabled needs docker.host to be tcp:// or https://, not %q", docker.RedactHost(h))
 	}
 	return nil
 }
