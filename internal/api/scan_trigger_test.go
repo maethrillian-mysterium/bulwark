@@ -226,3 +226,22 @@ func TestPostScanFilteredWhileRunningIs409(t *testing.T) {
 		t.Fatalf("body = %v", body)
 	}
 }
+
+// A misspelled query parameter must be rejected, never silently run a full cycle.
+func TestPostScanRejectsUnknownQueryParams(t *testing.T) {
+	srv := scanTriggerServer(t, &StateHandler{
+		TriggerScan:         func(context.Context) error { t.Error("full scan must not run"); return nil },
+		TriggerScanFiltered: func(context.Context, ScanFilter) error { t.Error("filtered scan must not run"); return nil },
+	})
+	for _, q := range []string{"?images=nginx", "?Image=nginx", "?image=nginx&force=1", "?x"} {
+		resp, err := http.Post(srv.URL+"/api/v1/scans"+q, "application/json", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", q, resp.StatusCode)
+		}
+	}
+	time.Sleep(50 * time.Millisecond) // let a wrongly started goroutine trip t.Error
+}

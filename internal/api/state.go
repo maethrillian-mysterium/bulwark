@@ -318,6 +318,14 @@ func (h *StateHandler) getScan(w http.ResponseWriter, r *http.Request) {
 // long-running scans don't tie up the request: the cycle's outcome is
 // observable via the next `GET /api/v1/scans` listing.
 func (h *StateHandler) postScan(w http.ResponseWriter, r *http.Request) {
+	// Fail closed: only `image` is a known parameter. A typo (`?images=`,
+	// `?Image=`) must never silently run a full cycle.
+	for k := range r.URL.Query() {
+		if k != "image" {
+			writeJSON(w, http.StatusBadRequest, errEnvelope(fmt.Errorf("unknown query parameter %q (only \"image\" is supported)", k)))
+			return
+		}
+	}
 	if r.URL.Query().Has("image") {
 		h.postScanFiltered(w, r)
 		return
