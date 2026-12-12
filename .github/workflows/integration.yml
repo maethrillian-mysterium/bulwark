@@ -27,10 +27,8 @@ on:
       - ".github/workflows/integration.yml"
       - "test/integration/**"
       - "scripts/soak-ledger.sh"
-      - "internal/updater/**"
-      - "internal/docker/**"
-      - "internal/notifier/**"
-      - "internal/store/**"
+      - "internal/**"
+      - "pkg/**"
       - "cmd/bulwark/**"
       - "go.mod"
       - "go.sum"
@@ -149,7 +147,13 @@ jobs:
           out="$(bash scripts/soak-ledger.sh --no-docker --data-dir "${data_dir}" --ledger "${GITHUB_WORKSPACE}/.drill-out/ledger.md")"
           echo "${out}"
           echo "${out}" | grep -Fx 'VERDICT: rollback exercised, good (unverified: docker not used or not reachable)'
-          cat "${GITHUB_WORKSPACE}/.drill-out/ledger.md" >> "${GITHUB_STEP_SUMMARY}"
+          {
+            echo "### Ledger verified against the engine (written by the drill)"
+            cat "${GITHUB_WORKSPACE}/.drill-out/ledger-verified.md"
+            echo
+            echo "### Ledger from the persisted audit log (no engine)"
+            cat "${GITHUB_WORKSPACE}/.drill-out/ledger.md"
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Collect diagnostics
         if: failure()
@@ -164,7 +168,7 @@ jobs:
           # all) is not.
 
       - name: Upload engine log and drill ledger
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: integration-engine-${{ matrix.engine }}
@@ -172,5 +176,6 @@ jobs:
             .drill-out/dockerd.log
             .drill-out/audit.jsonl
             .drill-out/ledger.md
+            .drill-out/ledger-verified.md
           if-no-files-found: ignore
           retention-days: 14

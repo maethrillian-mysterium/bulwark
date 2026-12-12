@@ -512,16 +512,9 @@ notifications:
 	writeTrivyReport(t, reportDir, strings.TrimSuffix(goodRef, ":1"), digests[good])
 	writeTrivyReport(t, reportDir, strings.TrimSuffix(badRef, ":1"), digests[bad])
 
-	// 3. The human approval. Approval is by container name today, so it does
-	// not pin what was reviewed; it becomes digest-bound once `queue approve`
-	// has --digest, which this passes when the binary offers it.
-	approveHelp, _ := exec.Command(bin, "queue", "approve", "--help").CombinedOutput()
+	// 3. The human approval, bound to the reviewed digest.
 	for _, name := range []string{good, bad} {
-		args := []string{"queue", "approve", "--data-dir", dataDir, "--by", "drill"}
-		if bytes.Contains(approveHelp, []byte("-digest")) {
-			args = append(args, "--digest", digests[name])
-		}
-		bulwarkCmd(t, bin, env, append(args, name)...)
+		bulwarkCmd(t, bin, env, "queue", "approve", "--data-dir", dataDir, "--by", "drill", "--digest", digests[name], name)
 	}
 
 	// 4. The apply cycle: the real pipeline, real rollback, real notification.
@@ -588,6 +581,15 @@ notifications:
 	}
 	if !strings.Contains(out, bad+": ") || !strings.Contains(out, "[verified]") || strings.Contains(out, "unverified") {
 		t.Errorf("ledger did not verify the rollback against the engine:\n%s", out)
+	}
+	if !strings.Contains(out, "[data restore: not evidenced]") {
+		t.Errorf("ledger line does not say data restore is not evidenced:\n%s", out)
+	}
+	// CI keeps the docker-verified ledger: the post-test run has no engine.
+	if outFile := os.Getenv("BULWARK_DRILL_OUT"); outFile != "" {
+		if err := os.WriteFile(filepath.Join(filepath.Dir(outFile), "ledger-verified.md"), []byte(out), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	orig, err := os.ReadFile(filepath.Join(dataDir, "audit.jsonl")) //nolint:gosec // test-owned path

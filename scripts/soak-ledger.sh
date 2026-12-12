@@ -6,14 +6,17 @@
 # usage. See docs/soak.md for how and when to run it.
 #
 # Usage:
-#   soak-ledger.sh --data-dir DIR [--container NAME] [--since RFC3339]
+#   soak-ledger.sh --data-dir DIR [--container NAME] [--since TIME]
 #                  [--ledger FILE] [--format md|json] [--no-docker]
 #
 #   --data-dir    bulwark data dir holding audit.jsonl and history/scan-*.json
 #                 (required)
 #   --container   bulwark container name: enables uptime, restart count, alert
-#                 counts (from its logs) and the docker disk summary
-#   --since       start of the window, RFC3339 (default: the whole log)
+#                 counts and a cross-check of rollback/failure records against
+#                 its logs, and the docker disk summary
+#   --since       start of the window, strictly RFC 3339, for example
+#                 2026-01-01T00:00:00Z or 2026-01-01T00:00:00+02:00
+#                 (default: the whole log)
 #   --ledger      append the entry to FILE instead of printing it
 #   --format      md (default) or json (one compact JSON object per entry)
 #   --no-docker   do not use docker at all (no rollback verification, no
@@ -31,21 +34,37 @@
 # never read as "good". INCOMPLETE is given for any of: audit lines that are
 # not one JSON object per line (a torn write, pretty-printed JSON), events
 # whose time cannot be parsed (counted as inside the window), an
-# audit.cleared tombstone in the window, a missing audit.jsonl, and (docker
-# reachable) a leftover container named *-bulwark-old. A bad rollback
-# outranks INCOMPLETE, which outranks "good" and "no rollback".
+# audit.cleared tombstone in the window, a missing audit.jsonl, rotated
+# audit.jsonl.* files (not read), and (docker reachable) a leftover container
+# named *-bulwark-old (engine-wide; the names are listed). With --container,
+# a count mismatch between bulwark's own log records and the audit log for
+# rolled-back or failed applies is INCOMPLETE too. A bad rollback outranks
+# INCOMPLETE, which outranks "good" and "no rollback".
 #
 # "Good" starts as bulwark's own claim (apply.rolled_back). When docker is
 # reachable each good rollback is checked against the engine: the container
-# must be running and its image must not carry the audited target digest, or
-# the rollback counts as bad. Without docker the rollback stays "good" but is
-# marked unverified, and the verdict line says so.
+# must be running, not restarting (crash-looping), not unhealthy, and its
+# image must not carry the audited target digest, or the rollback counts as
+# bad. A health check still "starting" leaves it unverified. A rollback whose
+# container was updated again later (any later apply.success, apply.rolled_back
+# or apply.failed for it in the whole log) is "superseded" and counts as
+# good-unverified, since the engine now shows the later state. Without docker
+# the rollback stays "good" but is marked unverified, and the verdict line
+# says so. With --container, a "updater: ROLLBACK FAILED" log record with no
+# matching audit event is a bad rollback.
+#
+# "Good" attests CONTAINER rollback only. Data restore from a snapshot is not
+# audited; a line says "data restore: logged" only when the container's logs
+# hold the updater's "filesystem snapshot restored" record near that time,
+# otherwise "data restore: not evidenced". The log text matched here is
+# pinned by internal/updater/errtext_ledger_test.go (ErrRollbackFailed).
 #
 # Needs bash, jq and coreutils (GNU date, du). The docker CLI is optional.
 # It prints only audit fields and counts. Audit detail text is bulwark's raw
 # error text, so this script scrubs it (URL userinfo and query strings,
-# bearer tokens, token/password/secret/key values) before printing; skim the
-# output anyway before sharing it.
+# Authorization headers, bearer tokens, token/password/secret/key values in
+# = , : and JSON forms; control characters become spaces) before printing;
+# skim the output anyway before sharing it.
 
 set -eEuo pipefail
 # Any unexpected failure (a jq error, a failed command) is exit 1, never 2 or
@@ -89,7 +108,9 @@ command -v jq >/dev/null 2>&1 || die "jq is required"
 
 since_epoch=0
 if [ -n "$since" ]; then
-  since_epoch="$(date -u -d "$since" +%s 2>/dev/null)" || die "--since is not a valid RFC3339 time: $since"
+  rfc3339='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+  [[ "$since" =~ $rfc3339 ]] || die "--since must be RFC 3339, for example 2026-01-01T00:00:00Z: $since"
+  since_epoch="$(date -u -d "$since" +%s 2>/dev/null)" || die "--since is not a valid time: $since"
 fi
 
 now_epoch="$(date -u +%s)"
@@ -108,6 +129,12 @@ incomplete=() # reasons the evidence cannot be trusted as complete
 
 # --- audit log ---------------------------------------------------------------
 audit="$data_dir/audit.jsonl"
+rotated=""
+for f in "$audit"?*; do
+  [ -e "$f" ] || continue
+  rotated="${rotated:+$rotated, }$(basename "$f")"
+done
+[ -z "$rotated" ] || incomplete+=("rotated audit files not read: $rotated")
 if [ -f "$audit" ]; then
   # One audit event is exactly one JSON object on one line. A line that is
   # not (a torn write, a pretty-printed event) is kept as a marker so it is
@@ -143,31 +170,46 @@ jq -s --argjson since "$since_epoch" '
   def scrub:
     gsub("(?<s>[A-Za-z][A-Za-z0-9+.-]*://)[^/\\s@]*@"; "\(.s)REDACTED@")
     | gsub("(?<u>[A-Za-z][A-Za-z0-9+.-]*://[^\\s?#]*)\\?[^\\s#\"'"'"')\\]>]*"; "\(.u)?REDACTED")
+    | gsub("(?<a>authorization[\"'"'"']?\\s*[:=]\\s*[\"'"'"']?((basic|bearer|digest|token)\\s+)?)[A-Za-z0-9._~+/=-]+"; "\(.a)REDACTED"; "i")
     | gsub("(?<b>bearer)\\s+[A-Za-z0-9._~+/=-]+"; "\(.b) REDACTED"; "i")
-    | gsub("(?<k>(token|password|secret|key)\\s*=\\s*)[^\\s,;&\"'"'"']+"; "\(.k)REDACTED"; "i");
+    | gsub("(?<k>[\"'"'"']?[A-Za-z0-9_.-]*(token|password|passwd|secret|key)[\"'"'"']?\\s*[:=]\\s*[\"'"'"']?)[^\\s,;&\"'"'"'}\\]]+"; "\(.k)REDACTED"; "i");
+  # Control characters (newlines, escapes, NUL, DEL) become spaces.
+  def flat: gsub("[\\x00-\\x1f\\x7f]"; " ");
   def dry: ((.detail // "") | tostring | startswith("dry-run"));
   def detail: ((.detail // "") | tostring);
   def brief: {
-    time: ((.time // "") | tostring | scrub),
-    container: ((.container // "") | tostring | scrub),
-    digest: ((.digest // "") | tostring),
-    detail: (detail | gsub("[\r\n]+"; " ") | scrub)
+    time: ((.time // "") | tostring | flat | scrub),
+    epoch: ts,
+    container: ((.container // "") | tostring | flat | scrub),
+    digest: ((.digest // "") | tostring | flat),
+    detail: (detail | flat | scrub)
   };
   . as $all
   | ($all | map(select(._unparseable == true)) | length) as $dropped
   | ($all | map(select(._unparseable != true))) as $objs
+  | ($objs | to_entries) as $E
+  # The first later apply outcome (whole log, not just the window) for the
+  # same container: it supersedes an earlier rollback.
+  | def later($i; $c):
+      [$E[] | select(.key > $i and .value.container == $c
+          and ((.value.action == "apply.success" and (.value | dry | not))
+               or (.value.action == "apply.rolled_back" and (.value | dry | not))
+               or .value.action == "apply.failed"))]
+      | .[0] | if . == null then null else (.value.time // "?" | tostring | flat | scrub) end;
   # An event whose time will not parse is inside the window.
-  | ($objs | map(select(ts == null)) | length) as $badtime
-  | ($objs | map(select(ts == null or ts >= $since))) as $ev
+  ($objs | map(select(ts == null)) | length) as $badtime
+  | ($E | map(select((.value | ts) == null or (.value | ts) >= $since))) as $win
+  | ($win | map(.value)) as $ev
   | {
       dropped_lines: $dropped,
       bad_time: $badtime,
       cleared: ($ev | map(select(.action == "audit.cleared")) | map(brief)),
-      scan_recorded: ($ev | map(select(.action == "scan.recorded")) | length),
       applied: ($ev | map(select(.action == "apply.success" and (dry | not))) | map(brief)),
-      good: ($ev | map(select(.action == "apply.rolled_back" and (dry | not))) | map(brief)),
+      good: ($win | map(select(.value.action == "apply.rolled_back" and (.value | dry | not)))
+              | map((.value | brief) + {superseded: later(.key; .value.container)})),
       bad: ($ev | map(select(.action == "apply.failed" and (detail | contains("rollback failed")))) | map(brief)),
       other: ($ev | map(select(.action == "apply.failed" and (detail | contains("rollback failed") | not))) | map(brief)),
+      canary_rolled_back: ($ev | map(select(.action == "canary.rolled_back")) | length),
       blocked: ($ev | map(select(.action == "apply.blocked")) | length)
     }
 ' "$work/events.jsonl" >"$work/audit-summary.json"
@@ -179,23 +221,89 @@ cleared_n="$(jq -r '.cleared | length' "$work/audit-summary.json")"
 [ "$bad_time" -eq 0 ] || incomplete+=("$bad_time audit event(s) with an unparseable time (counted as inside the window)")
 [ "$cleared_n" -eq 0 ] || incomplete+=("audit log cleared in the window (audit.cleared)")
 
+# --- docker logs (with --container) -------------------------------------------
+# bulwark's own log records are a second witness for what the audit log says:
+# a rollback that failed outright must be in the audit log, and the number of
+# rolled-back and failed applies must agree.
+logs_read=0
+if [ -n "$container" ] && [ "$have_docker" = 1 ]; then
+  log_args=()
+  [ -n "$since" ] && log_args+=(--since "$since")
+  if timeout 60 docker logs "${log_args[@]}" "$container" >"$work/container.log" 2>&1; then
+    logs_read=1
+  else
+    : >"$work/container.log"
+    incomplete+=("could not read the logs of container $container")
+  fi
+else
+  : >"$work/container.log"
+fi
+
+# log_count MSG: number of log records whose message is MSG (text or json).
+log_count() {
+  local a b
+  a="$(grep -cF "\"msg\":\"$1\"" "$work/container.log" || true)"
+  b="$(grep -cF "msg=\"$1\"" "$work/container.log" || true)"
+  echo $((a + b))
+}
+
+# restored_epochs: epoch seconds of each "filesystem snapshot restored" record.
+restored_epochs() {
+  local m="updater: filesystem snapshot restored" t
+  { grep -F "\"msg\":\"$m\"" "$work/container.log" || true; grep -F "msg=\"$m\"" "$work/container.log" || true; } |
+    sed -nE -e 's/^\{"time":"([^"]*)".*/\1/p;t' -e 's/^time=([^ ]+) .*/\1/p' |
+    while read -r t; do date -u -d "$t" +%s 2>/dev/null || true; done
+}
+
+extra_bad_json="[]"
+if [ "$logs_read" = 1 ]; then
+  a_rb="$(jq '.good | length' "$work/audit-summary.json")"
+  a_rbf="$(jq '.bad | length' "$work/audit-summary.json")"
+  a_fail="$(jq '(.bad | length) + (.other | length)' "$work/audit-summary.json")"
+  l_rb="$(log_count "apply: rolled back")"
+  l_fail="$(log_count "apply: failed")"
+  l_rbf="$(log_count "updater: ROLLBACK FAILED")"
+  if [ "$l_rbf" -gt "$a_rbf" ]; then
+    extra_bad_json="$(jq -n --arg d "container logs have $l_rbf ROLLBACK FAILED record(s), the audit log has $a_rbf rollback-failed event(s) in the window" \
+      '[{time: "", container: "(from logs)", digest: "", detail: $d}]')"
+  fi
+  [ "$l_rb" -eq "$a_rb" ] || incomplete+=("container logs have $l_rb \"apply: rolled back\" record(s), the audit log has $a_rb in the window")
+  [ "$l_fail" -eq "$a_fail" ] || incomplete+=("container logs have $l_fail \"apply: failed\" record(s), the audit log has $a_fail in the window")
+fi
+restored_json="$(restored_epochs | jq -Rn '[inputs | tonumber]')"
+
 # --- verify good rollbacks against the engine --------------------------------
-# verify_rollback NAME DIGEST: prints "state<TAB>reason", state being verified,
-# unverified or failed.
+# verify_rollback NAME DIGEST SUPERSEDED: prints "state<TAB>reason", state
+# being verified, unverified or failed.
 verify_rollback() {
-  local name="$1" digest="$2" info running img digests
+  local name="$1" digest="$2" sup="$3" info running restarting health img digests
+  if [ -n "$sup" ]; then
+    printf 'unverified\tsuperseded by later update at %s\n' "$sup"
+    return 0
+  fi
   if [ "$have_docker" != 1 ]; then
     printf 'unverified\tdocker not used or not reachable\n'
     return 0
   fi
-  if ! info="$(timeout 10 docker inspect -f '{{.State.Running}} {{.Image}}' "$name" 2>/dev/null)"; then
+  if ! info="$(timeout 10 docker inspect -f '{{.State.Running}} {{.State.Restarting}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.Image}}' "$name" 2>/dev/null)"; then
     printf 'unverified\tcontainer %s not found\n' "$name"
     return 0
   fi
-  running="${info%% *}"
-  img="${info#* }"
+  read -r running restarting health img <<<"$info"
+  if [ "$restarting" = "true" ]; then
+    printf 'failed\tcontainer %s is restarting (crash-looping)\n' "$name"
+    return 0
+  fi
   if [ "$running" != "true" ]; then
     printf 'failed\tcontainer %s is not running\n' "$name"
+    return 0
+  fi
+  if [ "$health" = "unhealthy" ]; then
+    printf 'failed\tcontainer %s is unhealthy\n' "$name"
+    return 0
+  fi
+  if [ "$health" = "starting" ]; then
+    printf 'unverified\thealth check of %s still starting\n' "$name"
     return 0
   fi
   if [ -z "$digest" ]; then
@@ -213,50 +321,54 @@ verify_rollback() {
 }
 
 : >"$work/verify.tsv"
-while IFS=$'\t' read -r name digest; do
-  verify_rollback "$name" "$digest" >>"$work/verify.tsv"
-done < <(jq -r '.good[] | [.container, .digest] | @tsv' "$work/audit-summary.json")
+# "-" stands for an empty field: tab is IFS whitespace, so read would collapse
+# adjacent empty fields.
+while IFS=$'\t' read -r name digest sup; do
+  [ "$name" != "-" ] || name=""
+  [ "$digest" != "-" ] || digest=""
+  [ "$sup" != "-" ] || sup=""
+  verify_rollback "$name" "$digest" "$sup" >>"$work/verify.tsv"
+done < <(jq -r '.good[] | [(if .container == "" then "-" else .container end), (if .digest == "" then "-" else .digest end), (.superseded // "-")] | @tsv' "$work/audit-summary.json")
 jq -Rn '[inputs | split("\t") | {state: .[0], reason: .[1]}]' "$work/verify.tsv" >"$work/verify.json"
 
-jq --slurpfile v "$work/verify.json" '
+jq --slurpfile v "$work/verify.json" --argjson restored "$restored_json" --argjson extra "$extra_bad_json" '
   .good |= (to_entries | map(.value + {state: $v[0][.key].state, reason: $v[0][.key].reason}))
   | .bad += (.good | map(select(.state == "failed")
       | {time, container, digest, detail: ("rollback not verified: " + .reason + " (audit: " + .detail + ")")}))
+  | .bad += $extra
   | .good |= (map(select(.state != "failed"))
       | map(.verification = (if .state == "verified" then "verified" else "unverified (" + .reason + ")" end)
-            | del(.state, .reason)))
+            | .epoch as $e
+            | .data_restore = (if $e != null and any($restored[]; . >= $e - 300 and . <= $e + 60) then "logged" else "not evidenced" end)
+            | del(.state, .reason, .superseded)))
+  | .good |= map(del(.epoch)) | .bad |= map(del(.epoch)) | .other |= map(del(.epoch)) | .applied |= map(del(.epoch))
 ' "$work/audit-summary.json" >"$work/audit-final.json"
 mv "$work/audit-final.json" "$work/audit-summary.json"
 
 # --- leftover rollback containers --------------------------------------------
+# Engine-wide on purpose: any *-bulwark-old container, not only bulwark's own.
 if [ "$have_docker" = 1 ]; then
   if names="$(timeout 20 docker ps -a --format '{{.Names}}' 2>/dev/null)"; then
     leftover="$(printf '%s\n' "$names" | grep -E -- '-bulwark-old$' | paste -sd, - || true)"
-    [ -z "$leftover" ] || incomplete+=("leftover container(s) $leftover: an update or rollback did not finish")
+    [ -z "$leftover" ] || incomplete+=("leftover container(s) $leftover (engine-wide check): an update or rollback did not finish")
   else
     incomplete+=("could not list containers to check for leftover -bulwark-old containers")
   fi
 fi
 
 # --- cycles ------------------------------------------------------------------
-cycles_source=""
 cycles=0
-scan_recorded="$(jq -r '.scan_recorded' "$work/audit-summary.json")"
-if [ "$scan_recorded" -gt 0 ]; then
-  cycles_source="audit scan.recorded events"
-  cycles="$scan_recorded"
-else
-  cycles_source="scan history files (history/scan-*.json, one per scan including one-shot manual scans; bulwark keeps the newest 100)"
-  for f in "$data_dir"/history/scan-*.json "$data_dir"/scan-*.json; do
-    [ -f "$f" ] || continue
-    t="$(jq -r '.record.started_at // empty' "$f" 2>/dev/null || true)"
-    [ -n "$t" ] || continue
-    e="$(date -u -d "$t" +%s 2>/dev/null || echo 0)"
-    if [ "$e" -ge "$since_epoch" ]; then
-      cycles=$((cycles + 1))
-    fi
-  done
-fi
+# bulwark does not audit scan.recorded, so cycles come from the history files.
+cycles_source="scan history files (history/scan-*.json, one per scan including one-shot manual scans; bulwark keeps the newest 100)"
+for f in "$data_dir"/history/scan-*.json "$data_dir"/scan-*.json; do
+  [ -f "$f" ] || continue
+  t="$(jq -r '.record.started_at // empty' "$f" 2>/dev/null || true)"
+  [ -n "$t" ] || continue
+  e="$(date -u -d "$t" +%s 2>/dev/null || echo 0)"
+  if [ "$e" -ge "$since_epoch" ]; then
+    cycles=$((cycles + 1))
+  fi
+done
 
 # --- docker: uptime, restarts, alerts, disk ----------------------------------
 uptime_text="n/a"
@@ -295,17 +407,13 @@ channel_counts() {
 }
 
 alerts_json='"n/a"'
-if [ -n "$container" ] && [ "$have_docker" = 1 ]; then
-  log_args=()
-  [ -n "$since" ] && log_args+=(--since "$since")
-  if timeout 60 docker logs "${log_args[@]}" "$container" >"$work/container.log" 2>&1; then
-    channel_counts "notifier dispatched" >"$work/alerts-ok.tsv"
-    channel_counts "notifier failed" >"$work/alerts-bad.tsv"
-    tsv_to_obj() {
-      jq -Rn '[inputs | split("\t") | select(length == 2) | {key: .[0], value: (.[1] | tonumber)}] | from_entries' "$1"
-    }
-    alerts_json="$(jq -n --argjson ok "$(tsv_to_obj "$work/alerts-ok.tsv")" --argjson bad "$(tsv_to_obj "$work/alerts-bad.tsv")" '{delivered: $ok, failed: $bad}')"
-  fi
+if [ "$logs_read" = 1 ]; then
+  channel_counts "notifier dispatched" >"$work/alerts-ok.tsv"
+  channel_counts "notifier failed" >"$work/alerts-bad.tsv"
+  tsv_to_obj() {
+    jq -Rn '[inputs | split("\t") | select(length == 2) | {key: .[0], value: (.[1] | tonumber)}] | from_entries' "$1"
+  }
+  alerts_json="$(jq -n --argjson ok "$(tsv_to_obj "$work/alerts-ok.tsv")" --argjson bad "$(tsv_to_obj "$work/alerts-bad.tsv")" '{delivered: $ok, failed: $bad}')"
 fi
 
 du_text="$(du -sh "$data_dir" 2>/dev/null | cut -f1 || true)"
@@ -366,6 +474,8 @@ jq -n \
     updates_applied: {count: ($audit.applied | length), items: $audit.applied},
     rollbacks: {good: $audit.good, bad: $audit.bad},
     other_failures: $audit.other,
+    canary_rollbacks: $audit.canary_rolled_back,
+    attests: "container rollback only (good); data restore only as stated per rollback line",
     blocked_updates: $audit.blocked,
     alerts: $alerts,
     evidence_gaps: $incomplete,
@@ -375,7 +485,7 @@ jq -n \
 
 render_md() {
   jq -r '
-    def items: if length == 0 then "  - none" else map("  - \(.time) \(.container): \(.detail)" + (if .verification then " [\(.verification)]" else "" end)) | join("\n") end;
+    def items: if length == 0 then "  - none" else map("  - \(.time) \(.container): \(.detail)" + (if .verification then " [\(.verification)]" else "" end) + (if .data_restore then " [data restore: \(.data_restore)]" else "" end)) | join("\n") end;
     def alerts_md:
       if (.alerts | type) == "string" then "n/a (no --container or docker unreachable)"
       else "delivered " + (.alerts.delivered | to_entries | map("\(.key)=\(.value)") | join(", ") | if . == "" then "none" else . end)
@@ -383,6 +493,7 @@ render_md() {
         + " (dispatch batches per channel, not individual alerts)"
       end;
     "## Soak ledger entry \(.generated)\n",
+    "- Attests: \(.attests)",
     "- Window since: \(.window_since)",
     "- Container: \(.container)",
     "- Uptime: \(.uptime); restart count: \(.restarts)",
@@ -393,8 +504,9 @@ render_md() {
     (.rollbacks.good | items),
     "- Rollbacks, bad: \(.rollbacks.bad | length)",
     (.rollbacks.bad | items),
-    "- Other failures: \(.other_failures | length)",
+    "- Other failures (includes stop_failed_restored): \(.other_failures | length)",
     (.other_failures | items),
+    "- Canary rollbacks (informational, not counted above): \(.canary_rollbacks)",
     "- Updates held by the trust gate: \(.blocked_updates)",
     "- Alerts: \(alerts_md)",
     "- Evidence gaps: \(.evidence_gaps | length)",
