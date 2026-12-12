@@ -678,7 +678,10 @@ Bulwark names its snapshots `bulwark-...`). To clear a stuck record
 (for example one for a backend you no longer use): stop bulwark, edit or
 delete `snapshot-retention.json` under the data dir, start bulwark. The
 file is never reset automatically; a corrupt file is reported as an
-error.
+error. Restoring a snapshot that contains the data dir itself (a whole
+Proxmox guest, or the dataset holding `snapshot-retention.json`) rolls
+the file back too: records for snapshots taken after that point are
+lost and those snapshots must be deleted by hand.
 
 **Health for containers without a HEALTHCHECK.** Such a container is
 healthy only once it has stayed Running, with no restart, for

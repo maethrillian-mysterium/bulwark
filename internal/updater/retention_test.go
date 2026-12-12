@@ -79,9 +79,9 @@ func TestRetention_NilStoreDestroysImmediately(t *testing.T) {
 
 type brokenStore struct{}
 
-func (brokenStore) Put(RetainedSnapshot) error        { return errors.New("disk full") }
-func (brokenStore) List() ([]RetainedSnapshot, error) { return nil, nil }
-func (brokenStore) Remove(string, string) error       { return nil }
+func (brokenStore) Put(RetainedSnapshot) error          { return errors.New("disk full") }
+func (brokenStore) List() ([]RetainedSnapshot, error)   { return nil, nil }
+func (brokenStore) Remove(string, string, string) error { return nil }
 
 func TestRetention_RecordFailureDestroysNow(t *testing.T) {
 	snap := &fakeSnapshotBackend{}
@@ -230,7 +230,7 @@ func TestStore_PutDuplicateKeepsOriginalAndValidates(t *testing.T) {
 	if err := s.Put(RetainedSnapshot{Backend: "fake"}); err == nil {
 		t.Error("record without an id accepted")
 	}
-	if err := s.Remove("fake", "absent"); err != nil {
+	if err := s.Remove("fake", "", "absent"); err != nil {
 		t.Errorf("removing an absent record: %v", err)
 	}
 	if fi, err := os.Stat(filepath.Join(filepath.Dir(s.path), retentionFile)); err != nil || fi.Mode().Perm() != 0o600 {

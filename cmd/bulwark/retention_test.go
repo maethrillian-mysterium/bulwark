@@ -209,4 +209,13 @@ func TestNewApplyUpdater_AttachesRetention(t *testing.T) {
 	if noDir.Retention != nil {
 		t.Error("retention attached without a data dir")
 	}
+	// No --config file (dashboard-only setup): retention still runs, with
+	// the default.
+	noCfg, err := newApplyUpdater(&docker.Client{}, nil, nil, t.TempDir(), 120*time.Second, false, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noCfg.Retention == nil || noCfg.SnapshotRetention != 24*time.Hour {
+		t.Errorf("no config: Retention=%v window=%v", noCfg.Retention, noCfg.SnapshotRetention)
+	}
 }

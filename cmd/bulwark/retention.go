@@ -14,8 +14,13 @@ import (
 // of at once. Without a data dir there is nowhere to record it, so the
 // snapshot keeps being destroyed immediately (logged per update).
 func attachRetention(u *updater.Updater, dataDir string, loaded *config.Config, logger *slog.Logger) error {
-	if u == nil || dataDir == "" || loaded == nil {
+	if u == nil || dataDir == "" {
 		return nil
+	}
+	if loaded == nil {
+		// No --config file: the dashboard can still configure a snapshot
+		// backend, so retention runs with the built-in default.
+		loaded = config.Defaults()
 	}
 	ret, err := loaded.SnapshotRetention()
 	if err != nil {

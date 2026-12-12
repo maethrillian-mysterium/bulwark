@@ -52,7 +52,7 @@ type RetainedSnapshot struct {
 type RetentionStorer interface {
 	Put(RetainedSnapshot) error
 	List() ([]RetainedSnapshot, error)
-	Remove(backend, snapshotID string) error
+	Remove(backend, identity, snapshotID string) error
 }
 
 // RetentionStore is the file-backed RetentionStorer: a JSON file under the
@@ -101,10 +101,11 @@ func (s *RetentionStore) Put(r RetainedSnapshot) error {
 	})
 }
 
-// Remove deletes the record for (backend, snapshotID); absent is not an error.
-func (s *RetentionStore) Remove(backend, snapshotID string) error {
+// Remove deletes the record for (backend, identity, snapshotID); absent is
+// not an error.
+func (s *RetentionStore) Remove(backend, identity, snapshotID string) error {
 	return s.update(func(d *retentionDoc) {
-		d.Snapshots = removeRecord(d.Snapshots, backend, snapshotID)
+		d.Snapshots = removeRecord(d.Snapshots, backend, identity, snapshotID)
 	})
 }
 
@@ -126,10 +127,10 @@ func (s *RetentionStore) List() ([]RetainedSnapshot, error) {
 	return out, nil
 }
 
-func removeRecord(in []RetainedSnapshot, backend, id string) []RetainedSnapshot {
+func removeRecord(in []RetainedSnapshot, backend, identity, id string) []RetainedSnapshot {
 	out := in[:0:0]
 	for _, r := range in {
-		if r.Backend == backend && r.SnapshotID == id {
+		if r.Backend == backend && r.Identity == identity && r.SnapshotID == id {
 			continue
 		}
 		out = append(out, r)
@@ -354,7 +355,7 @@ func (u *Updater) PruneRetainedSnapshotsSkipping(ctx context.Context, cycleStart
 			errs = append(errs, fmt.Errorf("destroy %s: %w", r.SnapshotID, derr))
 			continue
 		}
-		if rerr := u.Retention.Remove(r.Backend, r.SnapshotID); rerr != nil {
+		if rerr := u.Retention.Remove(r.Backend, r.Identity, r.SnapshotID); rerr != nil {
 			logger.Warn("updater: destroyed retained snapshot but could not drop its record", "id", r.SnapshotID, "err", rerr)
 			errs = append(errs, fmt.Errorf("remove record %s: %w", r.SnapshotID, rerr))
 			continue
