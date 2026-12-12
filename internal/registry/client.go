@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -128,7 +129,16 @@ func (c *Client) endpoint(registry, path string) string {
 	return "https://" + registry + path
 }
 
+// repositoryName is the distribution spec's repository-name grammar
+// (lower-case path components separated by "/"; components joined by ".",
+// "_", "__" or runs of "-"). The repository becomes part of the token scope
+// sent to the realm, so anything else is refused before any request.
+var repositoryName = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*$`)
+
 func (c *Client) doManifest(ctx context.Context, method, endpoint, registry, repository string) (*http.Response, error) {
+	if !repositoryName.MatchString(repository) {
+		return nil, fmt.Errorf("registry: invalid repository name %q", repository)
+	}
 	scope := "repository:" + repository + ":pull"
 
 	build := func() (*http.Request, error) {

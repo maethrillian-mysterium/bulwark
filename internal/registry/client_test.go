@@ -183,3 +183,21 @@ func (f failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
 	f.t.Fatal("network request unexpectedly attempted")
 	return nil, nil
 }
+
+// The repository becomes part of the token scope sent to the realm: a name
+// outside the distribution grammar is refused before any request is made.
+func TestResolve_RefusesInvalidRepositoryName(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer srv.Close()
+	c := New()
+	c.BaseURL = srv.URL
+	for _, repo := range []string{"Library/nginx", "acme/app:pull push", "acme//app", "acme/app&scope=x", "-acme/app", ""} {
+		if _, err := c.Resolve(context.Background(), Reference{Registry: "registry.example.com", Repository: repo, Tag: "1.0"}); err == nil {
+			t.Errorf("%q: Resolve succeeded, want an invalid-repository error", repo)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("%d requests reached the registry, want 0", hits)
+	}
+}
