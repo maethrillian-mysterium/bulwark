@@ -141,8 +141,10 @@ Flags:`)
 	default:
 		dc, err := connectDocker(*dockerHost, loaded, logger)
 		switch {
-		case errors.Is(err, docker.ErrUnsupportedRuntime):
-			// Reachable but refused: say so loudly rather than run on.
+		case errors.Is(err, docker.ErrUnsupportedRuntime), errors.Is(err, docker.ErrEndpointConfig):
+			// Refused runtime or a broken endpoint/TLS setting: waiting
+			// will not fix it, so fail instead of running on without
+			// Docker. Only an unreachable daemon is a warning.
 			return fmt.Errorf("serve: %w", err)
 		case err != nil:
 			logger.Warn("serve: Docker unreachable; running without container matching", "err", err)

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,7 +67,36 @@ type Endpoint struct {
 	Source string
 	// TLS is the TLS material in use, nil for a plain connection.
 	TLS *TLSFiles
+
+	// tlsFrom names where TLS came from, for error messages.
+	tlsFrom string
 }
+
+// Redacted is Host with any password in its userinfo masked, for logs and
+// errors (an https://user:token@proxy host sends the token as basic auth).
+func (ep Endpoint) Redacted() string { return redactHost(ep.Host) }
+
+func redactHost(h string) string {
+	if !strings.Contains(h, "@") {
+		return h
+	}
+	u, err := url.Parse(h)
+	if err != nil || u.User == nil {
+		// Unparsable but holds an "@": mask everything before it.
+		scheme, rest, ok := strings.Cut(h, "://")
+		if at := strings.LastIndex(rest, "@"); ok && at >= 0 {
+			return scheme + "://xxxxx@" + rest[at+1:]
+		}
+		return h
+	}
+	return u.Redacted()
+}
+
+// ErrEndpointConfig is returned (wrapped) when the endpoint or its TLS
+// settings are wrong: an unreadable CA, an unsupported scheme, a context
+// that does not exist, an unverified-TLS request. Unlike an unreachable
+// daemon, waiting does not fix it, so every command fails on it.
+var ErrEndpointConfig = errors.New("docker: endpoint configuration")
 
 const (
 	SourceExplicit = "--docker-host / docker.host"
@@ -98,6 +128,7 @@ func ResolveEndpoint(opts ConnectOptions) (Endpoint, error) {
 			return Endpoint{}, err
 		}
 		ep.TLS = tf
+		ep.tlsFrom = "DOCKER_TLS_VERIFY"
 	case getenv("DOCKER_HOST") != "":
 		ep = Endpoint{Host: getenv("DOCKER_HOST"), Source: SourceEnv}
 		tf, err := defaultCtxTLS()
@@ -105,6 +136,7 @@ func ResolveEndpoint(opts ConnectOptions) (Endpoint, error) {
 			return Endpoint{}, err
 		}
 		ep.TLS = tf
+		ep.tlsFrom = "DOCKER_TLS_VERIFY"
 	default:
 		cep, ok, err := contextEndpoint(getenv)
 		if err != nil {
@@ -119,6 +151,7 @@ func ResolveEndpoint(opts ConnectOptions) (Endpoint, error) {
 	if opts.TLS != nil {
 		tf := *opts.TLS
 		ep.TLS = &tf
+		ep.tlsFrom = "docker.tls"
 	}
 	if err := checkHost(ep); err != nil {
 		return Endpoint{}, err
@@ -129,7 +162,11 @@ func ResolveEndpoint(opts ConnectOptions) (Endpoint, error) {
 // checkHost refuses schemes the client cannot speak and TLS on a transport
 // that cannot carry it.
 func checkHost(ep Endpoint) error {
-	h := ep.Host
+	h := ep.Redacted()
+	tlsFrom := ep.tlsFrom
+	if tlsFrom == "" {
+		tlsFrom = "the context's TLS directory"
+	}
 	scheme, _, hasScheme := strings.Cut(h, "://")
 	if !hasScheme {
 		scheme = "unix" // a bare path
@@ -137,11 +174,11 @@ func checkHost(ep Endpoint) error {
 	switch scheme {
 	case "unix":
 		if ep.TLS != nil {
-			return fmt.Errorf("docker: TLS is set but the endpoint %q (from %s) is a Unix socket; TLS needs tcp:// or https://", h, ep.Source)
+			return fmt.Errorf("docker: TLS is set (by %s) but the endpoint %q (from %s) is a Unix socket; TLS needs tcp:// or https://", tlsFrom, h, ep.Source)
 		}
 	case "http":
 		if ep.TLS != nil {
-			return fmt.Errorf("docker: TLS is set but the endpoint %q (from %s) is plain http://; use tcp:// or https://", h, ep.Source)
+			return fmt.Errorf("docker: TLS is set (by %s) but the endpoint %q (from %s) is plain http://; use tcp:// or https://", tlsFrom, h, ep.Source)
 		}
 	case "tcp", "https":
 	case "ssh":
@@ -172,7 +209,14 @@ func envTLS(getenv func(string) string) (*TLSFiles, error) {
 		}
 		dir = cd
 	}
-	return pemDirFiles(dir), nil
+	tf := pemDirFiles(dir)
+	// The CLI always reads $DOCKER_CERT_PATH/ca.pem and fails without it;
+	// do the same rather than fall back to the system roots and surface a
+	// mistyped path later as a puzzling x509 error.
+	if tf.CA == "" {
+		return nil, fmt.Errorf("docker: DOCKER_TLS_VERIFY is set but %s does not exist; set DOCKER_CERT_PATH to the directory holding ca.pem (and cert.pem, key.pem)", filepath.Join(dir, "ca.pem"))
+	}
+	return tf, nil
 }
 
 // pemDirFiles names the CLI's standard file names in dir, keeping only the
@@ -349,15 +393,21 @@ func NewForEndpoint(ep Endpoint) (*Client, error) {
 func Connect(ctx context.Context, opts ConnectOptions) (*Client, Endpoint, *ServerVersion, error) {
 	ep, err := ResolveEndpoint(opts)
 	if err != nil {
-		return nil, Endpoint{}, nil, err
+		return nil, Endpoint{}, nil, fmt.Errorf("%w: %w", ErrEndpointConfig, err)
 	}
 	c, err := NewForEndpoint(ep)
 	if err != nil {
-		return nil, ep, nil, err
+		return nil, ep, nil, fmt.Errorf("%w: %w", ErrEndpointConfig, err)
 	}
 	sv, err := c.Negotiate(ctx)
 	if err != nil {
-		return nil, ep, sv, fmt.Errorf("%w (endpoint %s from %s)", err, ep.Host, ep.Source)
+		var verr *tls.CertificateVerificationError
+		if errors.As(err, &verr) {
+			// The daemon answered with a certificate we do not trust: a
+			// wrong CA or host, not an outage.
+			err = fmt.Errorf("%w: %w", ErrEndpointConfig, err)
+		}
+		return nil, ep, sv, fmt.Errorf("%w (endpoint %s from %s)", err, ep.Redacted(), ep.Source)
 	}
 	return c, ep, sv, nil
 }

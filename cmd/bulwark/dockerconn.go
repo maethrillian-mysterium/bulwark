@@ -36,7 +36,7 @@ func connectDocker(host string, loaded *config.Config, logger *slog.Logger) (*do
 		return nil, err
 	}
 	logger.Info("docker: connected",
-		"endpoint", ep.Host, "source", ep.Source, "tls", ep.TLS != nil,
+		"endpoint", ep.Redacted(), "source", ep.Source, "tls", ep.TLS != nil,
 		"engine", sv.Engine, "daemon_api", sv.APIVersion, "api", dc.APIVersion)
 	return dc, nil
 }

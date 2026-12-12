@@ -452,3 +452,71 @@ func TestLoadTLSConfig_Errors(t *testing.T) {
 		t.Fatalf("cfg = %+v, err = %v", cfg, err)
 	}
 }
+
+func TestResolve_DockerTLSVerifyNeedsCA(t *testing.T) {
+	dir := t.TempDir() // empty: no ca.pem
+	_, err := ResolveEndpoint(ConnectOptions{Getenv: env(map[string]string{
+		"DOCKER_HOST": "tcp://192.0.2.10:2376", "DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": dir,
+	})})
+	if err == nil || !strings.Contains(err.Error(), "ca.pem") {
+		t.Fatalf("err = %v, want a missing ca.pem error", err)
+	}
+}
+
+func TestResolve_LeftoverTLSVerifyOnUnixNamesTheVariable(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ca.pem"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ResolveEndpoint(ConnectOptions{Host: "unix:///var/run/docker.sock", Getenv: env(map[string]string{
+		"DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": dir,
+	})})
+	if err == nil || !strings.Contains(err.Error(), "DOCKER_TLS_VERIFY") {
+		t.Fatalf("err = %v, want it to name DOCKER_TLS_VERIFY", err)
+	}
+}
+
+func TestConnect_ErrorsRedactUserinfoPassword(t *testing.T) {
+	pw := "pw-" + "notreal"
+	host := "https://ops:" + pw + "@127.0.0.1:1"
+	_, ep, _, err := Connect(context.Background(), ConnectOptions{Host: host, Getenv: env(nil)})
+	if err == nil {
+		t.Fatal("expected a dial error")
+	}
+	if strings.Contains(err.Error(), pw) || strings.Contains(ep.Redacted(), pw) {
+		t.Fatalf("password leaked: %v / %s", err, ep.Redacted())
+	}
+	if !strings.Contains(ep.Redacted(), "ops:xxxxx@127.0.0.1:1") {
+		t.Errorf("Redacted = %q", ep.Redacted())
+	}
+	_, err = ResolveEndpoint(ConnectOptions{Host: "ssh://ops:" + pw + "@192.0.2.10", Getenv: env(nil)})
+	if err == nil || strings.Contains(err.Error(), pw) {
+		t.Fatalf("refusal leaked the password: %v", err)
+	}
+}
+
+func TestConnect_ConfigErrorsWrapSentinel(t *testing.T) {
+	_, _, _, err := Connect(context.Background(), ConnectOptions{Host: "npipe:////./pipe/x", Getenv: env(nil)})
+	if !errors.Is(err, ErrEndpointConfig) {
+		t.Errorf("scheme refusal: err = %v", err)
+	}
+	_, _, _, err = Connect(context.Background(), ConnectOptions{
+		Host: "tcp://192.0.2.10:2376", TLS: &TLSFiles{CA: "/nonexistent/ca.pem"}, Getenv: env(nil),
+	})
+	if !errors.Is(err, ErrEndpointConfig) {
+		t.Errorf("unreadable CA: err = %v", err)
+	}
+	p := newTestPKI(t)
+	host := tlsDaemon(t, p)
+	_, _, _, err = Connect(context.Background(), ConnectOptions{
+		Host: host, TLS: &TLSFiles{Cert: p.cert, Key: p.key}, Getenv: env(nil),
+	})
+	if !errors.Is(err, ErrEndpointConfig) {
+		t.Errorf("untrusted daemon certificate: err = %v", err)
+	}
+	// Unreachable is not a configuration error.
+	_, _, _, err = Connect(context.Background(), ConnectOptions{Host: "tcp://127.0.0.1:1", Getenv: env(nil)})
+	if err == nil || errors.Is(err, ErrEndpointConfig) {
+		t.Errorf("unreachable: err = %v, want a plain dial error", err)
+	}
+}
