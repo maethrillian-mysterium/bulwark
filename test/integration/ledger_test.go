@@ -52,6 +52,24 @@ func TestSoakLedger_Verdicts(t *testing.T) {
 	failed := `{"time":"2026-12-10T12:00:00Z","action":"apply.failed","container":"c","detail":"pull failed"}`
 	badRollback := `{"time":"2026-12-10T13:00:00Z","action":"apply.failed","container":"d","detail":"unhealthy; rollback failed: old container d may be down"}`
 
+	const unv = " (unverified: docker not used or not reachable)"
+	const torn = `{"time":"2026-12-10T13:30:00Z","action":"apply.failed","container":"e","detail":"unhealthy; rollback fai`
+	pretty := []string{
+		"{",
+		`  "time": "2026-12-10T13:40:00Z",`,
+		`  "action": "apply.failed",`,
+		`  "container": "f",`,
+		`  "detail": "unhealthy; rollback failed"`,
+		"}",
+	}
+	// 13:00 at +02:00 is 11:00Z; 06:00 at -05:00 is 11:00Z too.
+	plus2Bad := `{"time":"2026-12-10T13:00:00+02:00","action":"apply.failed","container":"g","detail":"rollback failed: old container g may be down"}`
+	minus5Bad := `{"time":"2026-12-10T06:00:00-05:00","action":"apply.failed","container":"g","detail":"rollback failed: old container g may be down"}`
+	fracBad := `{"time":"2026-12-10T13:00:00.123456789Z","action":"apply.failed","container":"h","detail":"rollback failed: old container h may be down"}`
+	badTimeRolled := `{"time":"not-a-time","action":"apply.rolled_back","container":"i","detail":"health check failed"}`
+	badTimeBad := `{"time":"2026-13-45T99:00:00Z","action":"apply.failed","container":"j","detail":"rollback failed: x"}`
+	cleared := `{"time":"2026-12-10T09:00:00Z","action":"audit.cleared","actor":"op"}`
+
 	cases := []struct {
 		name    string
 		lines   []string
@@ -62,14 +80,32 @@ func TestSoakLedger_Verdicts(t *testing.T) {
 	}{
 		{"none", []string{applied}, nil, 0, "VERDICT: no rollback exercised yet", []string{"Updates applied: 1"}},
 		{"dry run is not an update", []string{dry}, nil, 0, "VERDICT: no rollback exercised yet", []string{"Updates applied: 0"}},
-		{"good rollback", []string{applied, rolled}, nil, 0, "VERDICT: rollback exercised, good", []string{"Rollbacks, good: 1", "Rollbacks, bad: 0"}},
-		{"other failure is not a bad rollback", []string{rolled, failed}, nil, 0, "VERDICT: rollback exercised, good", []string{"Other failures: 1"}},
+		{"good rollback is unverified without docker", []string{applied, rolled}, nil, 0, "VERDICT: rollback exercised, good" + unv, []string{"Rollbacks, good: 1", "Rollbacks, bad: 0", "[unverified (docker not used or not reachable)]"}},
+		{"other failure is not a bad rollback", []string{rolled, failed}, nil, 0, "VERDICT: rollback exercised, good" + unv, []string{"Other failures: 1"}},
 		{"bad rollback fails", []string{rolled, badRollback}, nil, 2, "VERDICT: FAIL - bad rollback", []string{"Rollbacks, bad: 1"}},
 		{"since excludes older events", []string{rolled, badRollback}, []string{"--since", "2026-12-11T00:00:00Z"}, 0, "VERDICT: no rollback exercised yet", nil},
+
+		// Fail closed: evidence that cannot be read is never "good".
+		{"torn line is incomplete, not good", []string{rolled, torn}, nil, 3, "VERDICT: INCOMPLETE - 1 audit line(s) unreadable (not one JSON object per line)", []string{"Evidence gaps: 1"}},
+		{"pretty-printed event is incomplete", append([]string{rolled}, pretty...), nil, 3, "VERDICT: INCOMPLETE - 6 audit line(s) unreadable (not one JSON object per line)", nil},
+		{"bad rollback outranks incomplete", []string{torn, badRollback}, nil, 2, "VERDICT: FAIL - bad rollback", []string{"Evidence gaps: 1"}},
+		{"incomplete outranks no rollback", []string{applied, torn}, nil, 3, "VERDICT: INCOMPLETE - 1 audit line(s) unreadable (not one JSON object per line)", nil},
+		{"audit.cleared in the window", []string{cleared, rolled}, nil, 3, "VERDICT: INCOMPLETE - audit log cleared in the window (audit.cleared)", nil},
+		{"audit.cleared before the window", []string{cleared, rolled}, []string{"--since", "2026-12-10T10:00:00Z"}, 0, "VERDICT: rollback exercised, good" + unv, nil},
+
+		// Times: offsets and fractional seconds are real instants.
+		{"+02:00 event before the window is excluded", []string{plus2Bad}, []string{"--since", "2026-12-10T11:30:00Z"}, 0, "VERDICT: no rollback exercised yet", nil},
+		{"+02:00 event inside the window counts", []string{plus2Bad}, []string{"--since", "2026-12-10T10:30:00Z"}, 2, "VERDICT: FAIL - bad rollback", nil},
+		{"-05:00 event before the window is excluded", []string{minus5Bad}, []string{"--since", "2026-12-10T11:30:00Z"}, 0, "VERDICT: no rollback exercised yet", nil},
+		{"-05:00 event inside the window counts", []string{minus5Bad}, []string{"--since", "2026-12-10T10:30:00Z"}, 2, "VERDICT: FAIL - bad rollback", nil},
+		{"fractional seconds stay inside the window", []string{fracBad}, []string{"--since", "2026-12-10T12:59:59Z"}, 2, "VERDICT: FAIL - bad rollback", nil},
+		{"fractional seconds before the window are excluded", []string{fracBad}, []string{"--since", "2026-12-10T13:00:01Z"}, 0, "VERDICT: no rollback exercised yet", nil},
+		{"unparseable time is inside the window and incomplete", []string{badTimeRolled}, []string{"--since", "2026-12-11T00:00:00Z"}, 3, "VERDICT: INCOMPLETE - 1 audit event(s) with an unparseable time (counted as inside the window)", nil},
+		{"unparseable time on a bad rollback fails", []string{badTimeBad}, []string{"--since", "2026-12-11T00:00:00Z"}, 2, "VERDICT: FAIL - bad rollback", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			args := append([]string{"--data-dir", writeAudit(t, tc.lines...)}, tc.args...)
+			args := append([]string{"--no-docker", "--data-dir", writeAudit(t, tc.lines...)}, tc.args...)
 			out, code := runLedger(t, script, args...)
 			if code != tc.code {
 				t.Fatalf("exit %d, want %d\n%s", code, tc.code, out)
@@ -85,14 +121,51 @@ func TestSoakLedger_Verdicts(t *testing.T) {
 		})
 	}
 
+	t.Run("missing audit log is incomplete", func(t *testing.T) {
+		out, code := runLedger(t, script, "--no-docker", "--data-dir", t.TempDir())
+		if code != 3 || !strings.Contains(out, "\nVERDICT: INCOMPLETE - audit.jsonl is missing from the data dir\n") {
+			t.Errorf("exit %d, want 3 and the INCOMPLETE verdict\n%s", code, out)
+		}
+	})
+
+	t.Run("detail is scrubbed of secrets", func(t *testing.T) {
+		leaky := `{"time":"2026-12-10T11:00:00Z","action":"apply.rolled_back","container":"k","detail":"pull failed: Get \"https://user:hunter2@reg.example.com/v2/?token=qs-secret&x=1\": Bearer eyJtok.en-value password=pw-secret key=key-secret secret=s3 TOKEN=t0k"}`
+		out, code := runLedger(t, script, "--no-docker", "--data-dir", writeAudit(t, leaky))
+		if code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		for _, secret := range []string{"hunter2", "qs-secret", "eyJtok", "pw-secret", "key-secret", "s3 ", "t0k"} {
+			if strings.Contains(out, secret) {
+				t.Errorf("secret %q leaked into the ledger:\n%s", secret, out)
+			}
+		}
+		for _, kept := range []string{"https://REDACTED@reg.example.com/v2/?REDACTED", "Bearer REDACTED", "password=REDACTED"} {
+			if !strings.Contains(out, kept) {
+				t.Errorf("%q missing from the scrubbed detail:\n%s", kept, out)
+			}
+		}
+	})
+
+	t.Run("unexpected script error exits 1", func(t *testing.T) {
+		blocker := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// mkdir of the ledger's parent fails: neither a verdict nor 2 or 3.
+		_, code := runLedger(t, script, "--no-docker", "--data-dir", writeAudit(t, rolled), "--ledger", filepath.Join(blocker, "sub", "ledger.md"))
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+	})
+
 	t.Run("ledger file and json", func(t *testing.T) {
 		dir := writeAudit(t, applied, rolled)
 		ledger := filepath.Join(t.TempDir(), "sub", "ledger.jsonl")
-		out, code := runLedger(t, script, "--data-dir", dir, "--ledger", ledger, "--format", "json")
-		if code != 0 || strings.TrimSpace(out) != "VERDICT: rollback exercised, good" {
+		out, code := runLedger(t, script, "--no-docker", "--data-dir", dir, "--ledger", ledger, "--format", "json")
+		if code != 0 || strings.TrimSpace(out) != "VERDICT: rollback exercised, good"+unv {
 			t.Fatalf("exit %d, stdout %q", code, out)
 		}
-		runLedger(t, script, "--data-dir", dir, "--ledger", ledger, "--format", "json")
+		runLedger(t, script, "--no-docker", "--data-dir", dir, "--ledger", ledger, "--format", "json")
 		data, err := os.ReadFile(ledger) //nolint:gosec // test-owned path
 		if err != nil {
 			t.Fatal(err)
