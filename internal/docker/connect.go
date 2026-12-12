@@ -190,7 +190,18 @@ func checkHost(ep Endpoint) error {
 	}
 	scheme, _, hasScheme := strings.Cut(h, "://")
 	if !hasScheme {
-		scheme = "unix" // a bare path
+		// A bare value is a socket path, and only an absolute one: the
+		// CLI would read "host:port" as tcp, so refuse rather than guess,
+		// and don't echo it (it could be "user:token@host").
+		if !strings.HasPrefix(ep.Host, "/") {
+			return fmt.Errorf("docker: endpoint from %s is neither an absolute socket path nor a URL; use unix:///path, tcp://host:port or https://host:port", ep.Source)
+		}
+		scheme = "unix"
+	}
+	if strings.TrimLeft(scheme, "abcdefghijklmnopqrstuvwxyz") != "" {
+		// Not a plain lower-case scheme (could be "token@https"): refuse
+		// without echoing it.
+		return fmt.Errorf("docker: endpoint from %s has an unsupported scheme (want unix://, tcp://, http:// or https://, lower case)", ep.Source)
 	}
 	switch scheme {
 	case "tcp", "http", "https":
@@ -212,6 +223,9 @@ func checkHost(ep Endpoint) error {
 	}
 	switch scheme {
 	case "unix":
+		if hasUserinfo(ep.Host) {
+			return fmt.Errorf("docker: endpoint %q (from %s): a Unix socket takes no credentials", h, ep.Source)
+		}
 		if ep.TLS != nil {
 			return fmt.Errorf("docker: TLS is set (by %s) but the endpoint %q (from %s) is a Unix socket; TLS needs tcp:// or https://", tlsFrom, h, ep.Source)
 		}

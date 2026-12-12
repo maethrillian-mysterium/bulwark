@@ -260,7 +260,7 @@ not a workaround:
 - *(empty)* — found the way the `docker` CLI finds it: `DOCKER_HOST`
   (with `DOCKER_TLS_VERIFY` / `DOCKER_CERT_PATH`), then `DOCKER_CONTEXT` or
   the CLI's current context, then `/var/run/docker.sock`.
-- a path (`/var/run/docker.sock`) or `unix:///path` — a Unix socket.
+- an absolute path (`/var/run/docker.sock`) or `unix:///path` — a Unix socket.
 - `tcp://host:port` — a TCP endpoint, e.g. a
   [`docker-socket-proxy`](https://github.com/Tecnativa/docker-socket-proxy).
   With `docker.tls.enabled` it becomes TLS; the daemon's certificate is always

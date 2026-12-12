@@ -688,3 +688,30 @@ func TestResolve_CredentialsWithReservedCharactersNeverLeak(t *testing.T) {
 		t.Error("query accepted")
 	}
 }
+
+func TestResolve_OddHostsRefusedWithoutEcho(t *testing.T) {
+	sec := "s3cr" + "notreal"
+	for _, h := range []string{
+		"unix://" + sec + "@localhost/var/run/docker.sock",
+		"u:" + sec + "@127.0.0.1:1",
+		sec + "@https://192.0.2.10",
+		"HTTPS://" + sec + "@192.0.2.10",
+		"docker.sock",
+	} {
+		_, err := ResolveEndpoint(ConnectOptions{Host: h, Getenv: env(nil)})
+		if err == nil {
+			t.Errorf("accepted %q", RedactHost(h))
+			continue
+		}
+		if strings.Contains(err.Error(), sec) {
+			t.Errorf("secret leaked: %v", err)
+		}
+	}
+	// Ordinary hosts still resolve.
+	for _, h := range []string{"unix:///var/run/docker.sock", "/var/run/docker.sock", "unix:///run/user@1000/docker.sock",
+		"tcp://socket-proxy:2375", "https://192.0.2.10:2376", "https://[2001:db8::1]:2376"} {
+		if _, err := ResolveEndpoint(ConnectOptions{Host: h, Getenv: env(nil)}); err != nil {
+			t.Errorf("%s refused: %v", h, err)
+		}
+	}
+}
