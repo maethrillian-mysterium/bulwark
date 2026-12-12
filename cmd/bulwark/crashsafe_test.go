@@ -204,13 +204,49 @@ func TestSelfContainerID_HostMountTableIsNotSelf(t *testing.T) {
 	}
 }
 
-// Sources that disagree detect nothing rather than guess.
-func TestSelfContainerID_DisagreeingSourcesDetectNothing(t *testing.T) {
-	other := strings.Repeat("f", 64)
-	withProc(t, mountinfoFor(selfID), "0::/system.slice/docker-"+other+".scope\n")
-	fd := &fakeDocker{containers: []docker.Container{{ID: selfID}, {ID: other}}}
-	if got, _ := selfContainerID(context.Background(), fd, inspectorOf(nil)); got != "" {
-		t.Fatalf("got %q, want none", got)
+// bulwark sharing a sidecar's network namespace sees the sidecar's ID in
+// its mounts (network_mode container:X / service:X); its own cgroup names
+// bulwark, and that wins: the sidecar is never taken for bulwark.
+func TestSelfContainerID_CgroupWinsOverSharedNamespaceMounts(t *testing.T) {
+	bulwarkID := strings.Repeat("f", 64)
+	for _, cg := range []string{
+		"0::/system.slice/docker-" + bulwarkID + ".scope\n",
+		"12:memory:/docker/" + bulwarkID + "\n",
+	} {
+		withProc(t, mountinfoFor(selfID), cg)
+		fd := &fakeDocker{containers: []docker.Container{{ID: selfID, Name: "vpn"}, {ID: bulwarkID, Name: "bulwark"}}}
+		got, why := selfContainerID(context.Background(), fd, inspectorOf{bulwarkID: "container:" + selfID})
+		if got != bulwarkID || why != "" {
+			t.Fatalf("cgroup %q: got %q (%q), want bulwark's own ID", cg, got, why)
+		}
+	}
+}
+
+// bulwark owning a network namespace another container joins is still
+// itself when its cgroup says so.
+func TestSelfContainerID_CgroupOwnerOfSharedNamespace(t *testing.T) {
+	withProc(t, mountinfoFor(selfID), "12:memory:/docker/"+selfID+"\n")
+	sidecar := strings.Repeat("c", 64)
+	fd := &fakeDocker{containers: []docker.Container{{ID: selfID, Name: "bulwark"}, {ID: sidecar, Name: "sidecar"}}}
+	if got, why := selfContainerID(context.Background(), fd, inspectorOf{sidecar: "container:bulwark"}); got != selfID {
+		t.Fatalf("got %q (%q)", got, why)
+	}
+}
+
+// A cgroup that names two containers, or one the daemon does not list,
+// proves nothing: two IDs detect nothing; an unlisted one falls back to
+// the file-based sources and their shared-namespace check.
+func TestSelfContainerID_CgroupAmbiguousOrUnlisted(t *testing.T) {
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	withProc(t, mountinfoFor(selfID), "12:memory:/docker/"+a+"/docker/"+b+"\n")
+	fd := &fakeDocker{containers: []docker.Container{{ID: selfID}, {ID: a}, {ID: b}}}
+	if got, why := selfContainerID(context.Background(), fd, inspectorOf(nil)); got != "" || why == "" {
+		t.Fatalf("two cgroup IDs: got %q (%q)", got, why)
+	}
+	withProc(t, mountinfoFor(selfID), "12:memory:/docker/"+a+"\n")
+	fd = &fakeDocker{containers: []docker.Container{{ID: selfID, Name: "vpn"}, {ID: b, Name: "bulwark"}}}
+	if got, why := selfContainerID(context.Background(), fd, inspectorOf{b: "container:vpn"}); got != "" || why == "" {
+		t.Fatalf("unlisted cgroup ID, shared namespace: got %q (%q)", got, why)
 	}
 }
 
