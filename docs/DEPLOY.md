@@ -896,8 +896,12 @@ All are off by default; see `configs/bulwark.example.yaml` for the keys.
   healthy and `fail_url` when it is not (nothing if unset, so the missing ping
   is the alarm). A cycle is unhealthy when: listing the containers failed;
   every scanned (non-skipped) container errored; an apply ended
-  `rollback_failed` or `stop_failed_restored`; or the scan could not be
-  recorded to the store. Some containers erroring (one flaky private registry)
+  `rollback_failed` or `stop_failed_restored`; the scan could not be
+  recorded to the store; or notifications were dispatched but every channel
+  that was handed them failed, so no channel delivered anything (a
+  rollback/failure alert, which bypasses `min_level`, is attempted on every
+  channel and counts the same way). No configured notifier, or channels that
+  only filtered events out, is not a failure. Some containers erroring (one flaky private registry)
   and a good rollback are healthy; they are logged and notified separately.
   Use `https://` URLs (the token travels in the URL). 10s timeout, http/https only,
   redirects not followed. A WARN at startup flags an `http://` URL (host only).

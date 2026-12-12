@@ -303,8 +303,11 @@ notifications:
   # healthy, and fail_url (else nothing: the missing success ping raises the
   # alarm) when it is not. A cycle is NOT healthy when: listing the containers
   # failed; every scanned (non-skipped) container errored; an apply ended
-  # rollback_failed or stop_failed_restored; or the scan could not be recorded
-  # to the store. Some containers erroring (one flaky registry) and a good
+  # rollback_failed or stop_failed_restored; the scan could not be recorded
+  # to the store; or notifications were dispatched but EVERY channel that was
+  # handed them failed (so a rollback/failure alert reached nobody). No
+  # configured notifier, or channels that merely filtered events out by
+  # min_level, is healthy. Some containers erroring (one flaky registry) and a good
   # rollback are healthy (the latter is notified separately).
   # http/https only (use https: the token travels in the URL), 10s timeout.
   # Both URLs embed a secret token: keep them in ${VAR} / VAR_FILE, they are

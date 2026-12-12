@@ -231,7 +231,9 @@ type NotificationsConfig struct {
 // (cycle healthy) or FailURL (cycle broken; when empty nothing is sent, so the
 // missing success ping is the alarm). Broken means: listing containers failed,
 // every scanned container errored, an apply ended rollback_failed or
-// stop_failed_restored, or the scan could not be recorded. Both URLs embed a secret
+// stop_failed_restored, the scan could not be recorded, or notifications were dispatched
+// but no channel delivered any (including an undelivered rollback/failure alert; no
+// configured notifier is not a failure). Both URLs embed a secret
 // token (healthchecks.io / Uptime Kuma push style): use ${VAR} / VAR_FILE
 // substitution and never commit them. They are never logged.
 type DeadmanConfig struct {

@@ -73,6 +73,7 @@ type scanCycleConfig struct {
 type scanCycleResult struct {
 	Results          []scanner.Result
 	Dispatch         []notifier.DispatchResult
+	Dispatched       []notifier.Event        // events handed to the dispatcher this cycle (not digest-buffered)
 	DedupSilenced    int                     // events suppressed by TTL silencing
 	ApprovalSilenced int                     // events suppressed by an existing user decision
 	DigestQueued     int                     // events buffered for later digest flush
@@ -95,7 +96,13 @@ type scanCycleResult struct {
 //     the registry or docker side is down;
 //   - an apply ended rollback_failed or stop_failed_restored (the service
 //     may be down, or the update machinery could not stop the old container);
-//   - the scan could not be recorded to the store.
+//   - the scan could not be recorded to the store;
+//   - notifications were dispatched but delivered nowhere: every channel that
+//     was handed events failed, so no channel delivered anything. A
+//     failure-class event (rollback, failed apply, trust-gate hold) bypasses
+//     every channel's min_level, so it is attempted on all channels and is
+//     undelivered exactly in that case. No configured notifier, nothing to
+//     dispatch, or channels that merely filtered the events out is healthy.
 //
 // Partial per-container registry errors alone are healthy (they are logged)
 // so one flaky private registry does not page; a good rollback is healthy
@@ -125,7 +132,41 @@ func cycleHealthError(res scanCycleResult, err error) error {
 	if res.RecordErr != nil {
 		return fmt.Errorf("scan not recorded: %w", res.RecordErr)
 	}
+	if err := undeliveredNotifications(res); err != nil {
+		return err
+	}
 	return nil
+}
+
+// undeliveredNotifications reports an error when the cycle dispatched events
+// and no channel delivered any of them.
+func undeliveredNotifications(res scanCycleResult) error {
+	if len(res.Dispatched) == 0 || len(res.Dispatch) == 0 {
+		return nil
+	}
+	attempted, delivered := 0, 0
+	for _, d := range res.Dispatch {
+		if d.Sent == 0 {
+			continue // the channel filtered everything out; it attempted nothing
+		}
+		attempted++
+		if d.Ok() {
+			delivered++
+		}
+	}
+	if attempted == 0 || delivered > 0 {
+		return nil
+	}
+	failures := 0
+	for _, e := range res.Dispatched {
+		if e.IsFailure() {
+			failures++
+		}
+	}
+	if failures > 0 {
+		return fmt.Errorf("%d failure/rollback notification(s) were delivered on no channel (%d channel(s) errored)", failures, attempted)
+	}
+	return fmt.Errorf("notifications were delivered on no channel (%d channel(s) errored)", attempted)
 }
 
 // runScanCycle executes one full pipeline iteration: scan → events → dedup
@@ -249,6 +290,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 				toDispatch = urgent
 			}
 			if len(toDispatch) > 0 {
+				res.Dispatched = toDispatch
 				res.Dispatch = cfg.Dispatcher.Dispatch(ctx, toDispatch)
 				markSentEvents(cfg.Store, toDispatch, res.Dispatch, res.FinishedAt, logger)
 			}

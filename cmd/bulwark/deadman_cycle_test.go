@@ -15,6 +15,7 @@ import (
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 func res(name string, err error) scanner.Result {
@@ -42,6 +43,11 @@ func TestWithDeadman_CycleHealth(t *testing.T) {
 		{name: "stop_failed_restored", cycle: scanCycleResult{Results: []scanner.Result{res("a", nil)}, Applies: map[string]applyOutcome{"a": {Outcome: updater.OutcomeStopFailedRestored, Err: boom}}}, failURL: true, wantFail: 1},
 		{name: "good rollback is healthy", cycle: scanCycleResult{Results: []scanner.Result{res("a", nil)}, Applies: map[string]applyOutcome{"a": {RolledBack: true, Err: boom}}}, failURL: true, wantOK: 1},
 		{name: "scan not recorded", cycle: scanCycleResult{Results: []scanner.Result{res("a", nil)}, RecordErr: boom}, failURL: true, wantFail: 1},
+		{name: "all channels failed", cycle: scanCycleResult{Results: []scanner.Result{res("a", nil)}, Dispatched: []notifier.Event{{}}, Dispatch: []notifier.DispatchResult{{Notifier: "x", Sent: 1, Err: boom}, {Notifier: "y", Sent: 1, Err: boom}}}, failURL: true, wantFail: 1},
+		{name: "undelivered failure event", cycle: scanCycleResult{Results: []scanner.Result{res("a", nil)}, Dispatched: []notifier.Event{{Action: types.ActionRolledBack}}, Dispatch: []notifier.DispatchResult{{Notifier: "x", Sent: 1, Err: boom}}}, failURL: true, wantFail: 1},
+		{name: "one channel delivered", cycle: scanCycleResult{Results: []scanner.Result{res("a", nil)}, Dispatched: []notifier.Event{{}}, Dispatch: []notifier.DispatchResult{{Notifier: "x", Sent: 1, Err: boom}, {Notifier: "y", Sent: 1}}}, failURL: true, wantOK: 1},
+		{name: "channels filtered everything", cycle: scanCycleResult{Results: []scanner.Result{res("a", nil)}, Dispatched: []notifier.Event{{}}, Dispatch: []notifier.DispatchResult{{Notifier: "x", Skipped: 1}}}, failURL: true, wantOK: 1},
+		{name: "no notifiers configured", cycle: scanCycleResult{Results: []scanner.Result{res("a", nil)}, Dispatched: []notifier.Event{{}}}, failURL: true, wantOK: 1},
 		{name: "listing failed", scanErr: boom, failURL: true, wantFail: 1},
 		{name: "broken cycle without fail_url sends nothing", cycle: scanCycleResult{Results: []scanner.Result{res("a", boom)}}},
 	}
