@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // PullImage pulls the image referenced by ref from its registry. The Docker
@@ -141,9 +142,12 @@ func (c *Client) InspectContainer(ctx context.Context, id string) (*ContainerIns
 		HostConfig      json.RawMessage `json:"HostConfig"`
 		NetworkSettings json.RawMessage `json:"NetworkSettings"`
 		Mounts          json.RawMessage `json:"Mounts"`
+		RestartCount    int             `json:"RestartCount"`
 		State           struct {
-			Running bool `json:"Running"`
-			Health  *struct {
+			Running    bool   `json:"Running"`
+			Restarting bool   `json:"Restarting"`
+			StartedAt  string `json:"StartedAt"`
+			Health     *struct {
 				Status string `json:"Status"`
 			} `json:"Health"`
 		} `json:"State"`
@@ -164,7 +168,12 @@ func (c *Client) InspectContainer(ctx context.Context, id string) (*ContainerIns
 		NetworkSettings: raw.NetworkSettings,
 		Mounts:          raw.Mounts,
 		Running:         raw.State.Running,
+		Restarting:      raw.State.Restarting,
+		RestartCount:    raw.RestartCount,
 		Health:          parseHealthStatus(raw.State.Health),
+	}
+	if t, perr := time.Parse(time.RFC3339Nano, raw.State.StartedAt); perr == nil && t.Year() > 1 {
+		out.StartedAt = t
 	}
 	// The Config block contains an "Image" field — extract it for callers
 	// that want the human-readable reference.

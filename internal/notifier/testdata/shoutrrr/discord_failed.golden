@@ -1,0 +1,14 @@
+POST /api/webhooks/<discord_id>/<discord_token>?thread_id=555
+TARGET https://discord.com/api/webhooks/<discord_id>/<discord_token>
+Content-Type: application/json
+
+{
+  "embeds": [
+    {
+      "color": 14026000,
+      "description": "registry.example.com/app/web:1.2\n1.2.3 → 1.2.4\nstack: shop\n\nbecause",
+      "title": "ROLLBACK: web"
+    }
+  ],
+  "username": "bulwark"
+}

@@ -45,9 +45,7 @@ var notImplemented = []notImplementedKey{
 	{"overrides.stacks.*.health_timeout", "per-stack health timeout"},
 	{"overrides.stacks.*.snapshot_dataset", "per-stack snapshot dataset"},
 	{"overrides.stacks.*.classification_policy", "per-stack classification policy"},
-
-	// Shoutrrr notification URLs.
-	{"notifications.shoutrrr", "shoutrrr notification channel"},
+	{"overrides.stacks.*.cooldown", "per-stack cooldown (use cooldown.min_age or overrides.containers.*.cooldown)"},
 
 	// CVE server mode: only report_dir backends exist.
 	{"security.cve_source.trivy.server_url", "CVE server mode"},
@@ -62,7 +60,6 @@ var notImplemented = []notImplementedKey{
 var removedKeys = map[string]string{
 	"snapshots.zfs":             "snapshots.zfs was removed: pick the dataset per container with the bulwark.snapshot.dataset label (or the dashboard override); delete it",
 	"snapshots.btrfs":           "snapshots.btrfs was removed: pick the subvolume per container with the bulwark.snapshot.dataset label (or the dashboard override); delete it",
-	"snapshots.retention":       "snapshots.retention was removed: it never had an effect; delete it",
 	"capture.require_index":     "capture.require_index was removed: use the --require-index flag (default true) on capture/reconcile",
 	"capture.lockfile":          "capture.lockfile was removed: the pin file is always pins.json under --data-dir; delete it",
 	"capture.apply":             "capture.apply was removed: capture is a dry run unless you pass --apply on that run",

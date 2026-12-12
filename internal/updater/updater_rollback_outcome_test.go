@@ -103,10 +103,11 @@ func unhealthyAfterStart(i int) docker.HealthStatus {
 
 func fastUpdater(d DockerClient) *Updater {
 	return &Updater{
-		Docker:         d,
-		StartupGrace:   time.Millisecond,
-		HealthInterval: time.Millisecond,
-		HealthTimeout:  100 * time.Millisecond,
+		Docker:          d,
+		StartupGrace:    time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
 	}
 }
 

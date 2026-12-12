@@ -75,8 +75,25 @@ type Updater struct {
 	Hooks hooks.Runner
 
 	// HealthTimeout is the upper bound on how long we wait for the new
-	// container to become healthy. Zero means use the default (60s).
+	// container to become healthy. Zero means use the default (120s).
 	HealthTimeout time.Duration
+
+	// StabilityWindow is how long a container WITHOUT a HEALTHCHECK must
+	// stay Running, with no restart, to count as healthy
+	// (health.stability_window). Zero means the default (60s).
+	StabilityWindow time.Duration
+
+	// Retention, when set, records the pre-update snapshot of a
+	// successful update instead of destroying it; PruneRetainedSnapshots
+	// destroys it once SnapshotRetention has elapsed and a later
+	// successful cycle has run. nil keeps the old behaviour (destroy at
+	// once).
+	Retention RetentionStorer
+
+	// SnapshotRetention is the minimum age of a retained snapshot before
+	// PruneRetainedSnapshots may destroy it (snapshots.retention). Zero
+	// means the next successful cycle.
+	SnapshotRetention time.Duration
 
 	// HealthThreshold is the number of consecutive healthy polls required
 	// before the new container is declared up (health.threshold). Zero or
@@ -187,9 +204,14 @@ type Result struct {
 	// SnapshotID is the ID of the pre-update filesystem snapshot, when
 	// one was taken. On success it has been destroyed; on rollback it has
 	// been restored (or, for OutcomeRollbackFailed, kept for a manual
-	// restore). Always empty when no Snapshots backend was active or
+	// restore). With a Retention store a successful update's snapshot is
+	// kept instead (SnapshotRetained). Always empty when no Snapshots backend was active or
 	// no SnapshotTarget was supplied.
 	SnapshotID string
+
+	// SnapshotRetained is true when the snapshot of a successful update
+	// was recorded for retention rather than destroyed.
+	SnapshotRetained bool
 
 	// VerifyDecision is the verify-before-pull verdict (the verify-before-pull design) when a Verifier
 	// was configured; empty otherwise. VerifyBlocked is true when the pull was
@@ -487,7 +509,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		// `docker rm` it manually. Surface as a non-fatal warning.
 		logger.Warn("updater: failed to remove preserved old container", "id", insp.ID, "err", err)
 	}
-	u.tryDestroySnapshot(ctx, &res, logger)
+	u.retainSnapshot(ctx, &res, originalName, opts.SnapshotTarget, logger)
 
 	// --- 9. Post-update hook -----------------------------------------------
 	// The new container is healthy, the old has been cleaned up. Failure
@@ -894,9 +916,11 @@ func (e rollbackErrors) Unwrap() []error { return e }
 // waiting longer), the timeout elapses, or the context is cancelled.
 //
 // Containers without a HEALTHCHECK have no Health field. For those, we
-// require only that the container be Running after the StartupGrace
-// period elapses. This is weaker than a real health check but matches
-// what most homelab containers actually configure.
+// require that the container stay Running, with no restart, for the
+// stability window (default 60s) and past the StartupGrace period. This
+// is weaker than a real health check but matches what most homelab
+// containers actually configure. For every container, a restart
+// (RestartCount up, StartedAt changed, Restarting) is a terminal failure.
 func (u *Updater) waitForHealthy(ctx context.Context, id string, graceOverride time.Duration) (bool, docker.HealthStatus, error) {
 	return u.waitForHealthyWithTimeout(ctx, id, graceOverride, 0)
 }
@@ -928,6 +952,100 @@ func (u *Updater) checkHealthTimeoutOverride(timeout time.Duration) error {
 	return nil
 }
 
+// defaultStabilityWindow is how long a no-HEALTHCHECK container must stay
+// Running with no restart when Updater.StabilityWindow is unset.
+const defaultStabilityWindow = 60 * time.Second
+
+// defaultHealthTimeout is the health wait when Updater.HealthTimeout is
+// unset: it must outlast the default stability window plus the startup grace.
+const defaultHealthTimeout = 120 * time.Second
+
+// effectiveStabilityWindow is the stability window an apply really uses:
+// the configured window, shortened to timeout-2*interval when the timeout is
+// too short to hold it (two polls of slack, because polls drift and the
+// accepting poll must still land before the deadline). The window only applies to containers without a
+// HEALTHCHECK and must never turn an existing timeout into a guaranteed
+// rollback, so an over-long window is clamped (clamped=true) rather than
+// refused. The result is never negative.
+func effectiveStabilityWindow(window, timeout, interval time.Duration) (eff time.Duration, clamped bool) {
+	maxWin := timeout - 2*interval
+	if maxWin < 0 {
+		maxWin = 0
+	}
+	if window > maxWin {
+		return maxWin, true
+	}
+	return window, false
+}
+
+// minUsefulWindow is the shortest effective stability window that still
+// catches a crash loop; below it detection is effectively off.
+const minUsefulWindow = 10 * time.Second
+
+// logWindowClamp reports a clamped stability window. It is called only for a
+// container without a HEALTHCHECK. An effective window below minUsefulWindow
+// (or zero) while a longer one is configured is an ERROR: crash-loop
+// detection is effectively disabled.
+func (u *Updater) logWindowClamp(eff time.Duration, clamped bool, timeout, interval time.Duration) {
+	if !clamped {
+		return
+	}
+	wl := u.Logger
+	if wl == nil {
+		wl = slog.Default()
+	}
+	configured := u.stabilityWindow()
+	if eff < minUsefulWindow && configured > eff {
+		wl.Error(fmt.Sprintf("updater: crash-loop detection for containers without a HEALTHCHECK is effectively disabled: raise health.timeout to more than %s", configured+2*interval),
+			"configured_window", configured.String(), "effective_window", eff.String(), "timeout", timeout.String(), "interval", interval.String())
+		return
+	}
+	wl.Warn("updater: health.stability_window is longer than the health timeout allows; using a shorter window for this update (raise health.timeout to restore it)",
+		"configured_window", configured.String(), "effective_window", eff.String(), "timeout", timeout.String(), "interval", interval.String())
+}
+
+func (u *Updater) stabilityWindow() time.Duration {
+	if u.StabilityWindow > 0 {
+		return u.StabilityWindow
+	}
+	return defaultStabilityWindow
+}
+
+// restartWatch detects a container that restarted (restart-policy crash
+// loop) or stopped during the health wait. The new container is fresh, so
+// its RestartCount baseline is 0 (a restart between StartContainer and the
+// first inspect must fail); the StartedAt baseline is the first observed.
+type restartWatch struct {
+	everUp     bool
+	baseStart  time.Time
+	runningSet bool
+	runningAt  time.Time
+}
+
+// observe returns a non-empty reason when insp shows a restart or a stop.
+func (w *restartWatch) observe(insp *docker.ContainerInspect, at time.Time) string {
+	if w.baseStart.IsZero() && !insp.StartedAt.IsZero() {
+		w.baseStart = insp.StartedAt
+	}
+	switch {
+	case insp.RestartCount > 0:
+		return fmt.Sprintf("container restarted during health wait (restart count %d -> %d)", 0, insp.RestartCount)
+	case insp.Restarting:
+		return "container is restarting (restart policy crash loop)"
+	case !w.baseStart.IsZero() && !insp.StartedAt.IsZero() && !insp.StartedAt.Equal(w.baseStart):
+		return "container restarted during health wait (start time changed)"
+	case w.everUp && !insp.Running:
+		return "container stopped running during health wait"
+	}
+	if insp.Running {
+		w.everUp = true
+		if !w.runningSet {
+			w.runningSet, w.runningAt = true, at
+		}
+	}
+	return ""
+}
+
 // waitForHealthyWithTimeout is waitForHealthy with an optional per-apply
 // timeout (from the bulwark.health.timeout label) that wins over the
 // daemon-wide u.HealthTimeout when positive.
@@ -941,7 +1059,7 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 		timeout = timeoutOverride
 	}
 	if timeout <= 0 {
-		timeout = 60 * time.Second
+		timeout = defaultHealthTimeout
 	}
 	interval := u.HealthInterval
 	if interval <= 0 {
@@ -970,6 +1088,9 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 	graceUntil := now().Add(grace)
 	var lastStatus docker.HealthStatus
 	healthyRun := 0 // consecutive healthy polls (health.threshold)
+	window, clamped := effectiveStabilityWindow(u.stabilityWindow(), timeout, interval)
+	clampLogged := false // logged lazily, the first time a poll shows no HEALTHCHECK
+	var watch restartWatch
 
 	for {
 		select {
@@ -987,6 +1108,13 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 		}
 		lastStatus = insp.Health
 
+		// A restart-policy crash loop is a failed update with or without a
+		// HEALTHCHECK: fail now rather than wait out the timeout (or, for a
+		// container without a HEALTHCHECK, accept a flickering Running).
+		if reason := watch.observe(insp, now()); reason != "" {
+			return false, insp.Health, errors.New(reason)
+		}
+
 		if insp.Health != docker.HealthHealthy {
 			healthyRun = 0
 		}
@@ -999,8 +1127,14 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 		case docker.HealthUnhealthy:
 			return false, insp.Health, nil
 		case docker.HealthNone:
-			// No HEALTHCHECK — accept once Running has held through the grace period.
-			if insp.Running && !now().Before(graceUntil) {
+			if !clampLogged {
+				clampLogged = true
+				u.logWindowClamp(window, clamped, timeout, interval)
+			}
+			// No HEALTHCHECK — accept once Running has held, with no restart,
+			// for the stability window (measured from the first Running
+			// poll) and the startup grace has passed.
+			if insp.Running && !now().Before(graceUntil) && !now().Before(watch.runningAt.Add(window)) {
 				return true, insp.Health, nil
 			}
 		}

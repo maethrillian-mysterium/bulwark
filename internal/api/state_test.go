@@ -168,7 +168,7 @@ func TestListQueue_ReflectsApproval(t *testing.T) {
 func TestPostDecision_RecordsApproval(t *testing.T) {
 	st := stateFixture(t)
 	srv := newStateServer(t, &StateHandler{Store: st})
-	body := `{"container":"auth","decision":"approved","note":"reviewed in standup","decided_by":"bob"}`
+	body := `{"container":"auth","decision":"approved","registry_digest":"sha256:authnew","note":"reviewed in standup","decided_by":"bob"}`
 	resp, err := http.Post(srv.URL+"/api/v1/queue", "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -187,6 +187,55 @@ func TestPostDecision_RecordsApproval(t *testing.T) {
 	}
 	if got.DecidedBy != "bob" {
 		t.Errorf("decided_by not preserved: %+v", got)
+	}
+}
+
+// U10n: an approval binds to the digest the reviewer confirmed. Without it,
+// or when a newer scan found another digest under the same tag since the
+// review, nothing is recorded.
+func TestPostDecision_ApprovalBindsToReviewedDigest(t *testing.T) {
+	cases := []struct {
+		name, body string
+		want       int
+	}{
+		{"approve without digest", `{"container":"auth","decision":"approved"}`, http.StatusBadRequest},
+		{"approve a stale digest", `{"container":"auth","decision":"approved","registry_digest":"sha256:authold-reviewed"}`, http.StatusConflict},
+		{"reject a stale digest", `{"container":"auth","decision":"rejected","registry_digest":"sha256:authold-reviewed"}`, http.StatusConflict},
+		{"reject without digest", `{"container":"auth","decision":"rejected"}`, http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := stateFixture(t)
+			srv := newStateServer(t, &StateHandler{Store: st})
+			resp, err := http.Post(srv.URL+"/api/v1/queue", "application/json", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.want)
+			}
+			all, _ := st.ListApprovals()
+			for _, a := range all {
+				if a.ContainerName == "auth" {
+					t.Fatalf("nothing may be recorded, got %+v", a)
+				}
+			}
+		})
+	}
+	// A reject of the reviewed digest is recorded.
+	st := stateFixture(t)
+	srv := newStateServer(t, &StateHandler{Store: st})
+	resp, err := http.Post(srv.URL+"/api/v1/queue", "application/json", strings.NewReader(`{"container":"auth","decision":"rejected","registry_digest":"sha256:authnew"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reject: status = %d", resp.StatusCode)
+	}
+	if got, _ := st.LookupDecision(store.ApprovalKey{ContainerID: "auth", RegistryDigest: "sha256:authnew"}); got == nil || got.Decision != store.DecisionRejected {
+		t.Fatalf("reject not recorded: %+v", got)
 	}
 }
 
@@ -372,7 +421,7 @@ func TestPostDecision_DecidedByFallsBackToForwardProxyIdentity(t *testing.T) {
 	// http.DefaultClient — but RemoteAddr is set by the server based on
 	// the actual TCP peer. To test this end-to-end we instead invoke the
 	// handler directly via httptest.NewRecorder.
-	body := `{"container":"sonarr","decision":"approved"}`
+	body := `{"container":"sonarr","decision":"approved","registry_digest":"sha256:sonarrnew"}`
 	r, _ := http.NewRequest("POST", srv.URL+"/api/v1/queue", strings.NewReader(body))
 	r.RemoteAddr = "192.0.2.5:54321"
 	r.Header.Set("Content-Type", "application/json")
