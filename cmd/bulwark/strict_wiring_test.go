@@ -176,7 +176,7 @@ func writeCfg(t *testing.T, body string) string {
 func TestRun_StartupFailsOnUnknownOrUnimplementedKeys(t *testing.T) {
 	cases := map[string]struct{ body, want string }{
 		"unknown key":                 {"docker:\n  hots: x\n", "docker.hots"},
-		"not implemented key":         {"notifications:\n  shoutrrr:\n    enabled: true\n    urls: [\"x://y\"]\n", "notifications.shoutrrr"},
+		"not implemented key":         {"overrides:\n  stacks:\n    web:\n      schedule: '0 3 * * *'\n", "overrides.stacks.web.schedule"},
 		"container override field":    {"overrides:\n  containers:\n    web:\n      health_timeout: 5m\n", "overrides.containers.web.health_timeout"},
 		"container hook outside root": {"overrides:\n  containers:\n    web:\n      pre_update_hook: /bin/sh\n", "overrides.containers.web.pre_update_hook"},
 		"invalid logging level":       {"logging:\n  level: loud\n", "logging.level"},

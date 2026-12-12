@@ -1,0 +1,15 @@
+POST /
+TARGET http://example.com:8080/
+Authorization: Bearer <ntfy_token>
+Content-Type: application/json
+
+{
+  "click": "https://example.com/notes",
+  "message": "registry.example.com/app/web:1.2\n1.2.3 → 1.2.4\nstack: shop\n\nbecause",
+  "priority": 5,
+  "tags": [
+    "rotating_light"
+  ],
+  "title": "ROLLBACK: web",
+  "topic": "<ntfy_topic>"
+}

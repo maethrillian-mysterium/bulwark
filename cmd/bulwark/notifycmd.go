@@ -38,11 +38,17 @@ Sends a single synthetic event to every notification channel enabled in the
 config. Synthetic events bypass the per-channel min_level filter so the test
 always reaches each channel regardless of the configured threshold.
 
+With --render, nothing is sent: the shoutrrr title/body templates are rendered
+for a synthetic event of every action type (including rolled-back, failed and
+blocked) and printed; a template error is reported per action and makes the
+command exit non-zero.
+
 Flags:`)
 		fs.PrintDefaults()
 	}
 	configPath := fs.String("config", "", "path to bulwark.yaml (required unless test deps are injected)")
 	level := fs.String("level", "review", "risk level to use for the synthetic event: safe | review | breaking")
+	render := fs.Bool("render", false, "dry run: render the shoutrrr title/body templates for one synthetic event of every action type and print them; sends nothing, exits non-zero if a template fails")
 	verbose := fs.Bool("v", false, "verbose progress logging on stderr")
 	if err := fs.Parse(args); err != nil {
 		return errUsage
@@ -63,6 +69,9 @@ Flags:`)
 		if err != nil {
 			return err
 		}
+		if err := notifier.ValidateShoutrrr(c); err != nil {
+			return err
+		}
 		built, err := notifier.FromConfig(c)
 		if err != nil {
 			// Partial success — log and proceed with whatever was built.
@@ -72,6 +81,10 @@ Flags:`)
 	}
 	if len(notifiers) == 0 {
 		return errors.New("notify-test: no notification channels configured")
+	}
+
+	if *render {
+		return renderNotifyTemplates(notifiers, stdout)
 	}
 
 	risk := types.ParseRiskLevel(*level)
@@ -109,6 +122,40 @@ Flags:`)
 	}
 	if failures > 0 {
 		return fmt.Errorf("notify-test: %d of %d channel(s) failed", failures, len(results))
+	}
+	return nil
+}
+
+// renderNotifyTemplates is the `notify-test --render` dry run. For every
+// shoutrrr channel that has a user template it renders one synthetic event of
+// each action type; nothing is sent.
+func renderNotifyTemplates(notifiers []notifier.Notifier, stdout io.Writer) error {
+	var failures, shown int
+	for _, n := range notifiers {
+		r, ok := n.(interface {
+			HasTemplates() bool
+			RenderEvent(notifier.Event) (string, string, error)
+		})
+		if !ok || !r.HasTemplates() {
+			continue
+		}
+		shown++
+		fmt.Fprintf(stdout, "== %s ==\n", n.Name())
+		for _, e := range notifier.SampleEvents() {
+			fmt.Fprintf(stdout, "-- action=%s risk=%s\n", e.Action, e.Risk)
+			title, body, err := r.RenderEvent(e)
+			if err != nil {
+				failures++
+				fmt.Fprintf(stdout, "ERROR: %s (the default text would be sent instead)\n", err)
+			}
+			fmt.Fprintf(stdout, "title: %s\nbody:\n%s\n", title, body)
+		}
+	}
+	if shown == 0 {
+		return errors.New("notify-test --render: no shoutrrr channel with a template is configured")
+	}
+	if failures > 0 {
+		return fmt.Errorf("notify-test --render: %d template error(s)", failures)
 	}
 	return nil
 }

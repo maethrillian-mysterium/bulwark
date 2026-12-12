@@ -277,8 +277,17 @@ type SMTPConfig struct {
 }
 
 type ShoutrrrConfig struct {
-	Enabled bool     `yaml:"enabled"`
-	URLs    []string `yaml:"urls"`
+	Enabled  bool     `yaml:"enabled"`
+	URLs     []string `yaml:"urls"`
+	MinLevel string   `yaml:"min_level"`
+	// Templates are Go text/template strings for the notification title and
+	// body; empty means the built-in default.
+	Templates ShoutrrrTemplates `yaml:"templates"`
+}
+
+type ShoutrrrTemplates struct {
+	Title string `yaml:"title"`
+	Body  string `yaml:"body"`
 }
 
 type DigestConfig struct {

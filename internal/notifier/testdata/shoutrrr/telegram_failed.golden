@@ -1,0 +1,11 @@
+POST /bot<telegram_token>/sendMessage
+TARGET https://api.telegram.org/bot<telegram_token>/sendMessage
+Content-Type: application/json
+
+{
+  "chat_id": "-100200",
+  "disable_notification": false,
+  "disable_web_page_preview": true,
+  "parse_mode": "HTML",
+  "text": "ROLLBACK: web\n\nregistry.example.com/app/web:1.2\n1.2.3 → 1.2.4\nstack: shop\n\nbecause"
+}
