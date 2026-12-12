@@ -352,7 +352,14 @@ Flags:`)
 		effective := loaded
 		effectiveClassifier := cfg
 		if configStore != nil {
-			effective = loaded.WithUISettings(configStore.Settings().ToUISettings())
+			// Without --config the dashboard settings layer onto the
+			// built-in defaults, the same base the settings API validates
+			// them against (a nil base here panicked the first scan).
+			base := loaded
+			if base == nil {
+				base = config.Defaults()
+			}
+			effective = base.WithUISettings(configStore.Settings().ToUISettings())
 			effectiveClassifier = effective.ClassifierConfig()
 		}
 		// Health settings: push the merged health.* values onto the

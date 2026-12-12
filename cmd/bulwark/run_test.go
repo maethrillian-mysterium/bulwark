@@ -338,3 +338,61 @@ func TestRun_NoInitialScanFlagDelaysFirstCycle(t *testing.T) {
 	cancel()
 	<-done
 }
+
+// `bulwark run --data-dir X` without --config: the dashboard settings layer
+// onto the built-in defaults, and the first scan cycle completes (it used to
+// panic on a nil config).
+func TestRun_DataDirWithoutConfigScans(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dockerStub := &runTestDocker{
+		containers: []docker.Container{{
+			ID: "c1", Name: "sonarr",
+			Image:   "lscr.io/linuxserver/sonarr:4.0.10-ls45",
+			ImageID: "sha256:local",
+			Labels:  map[string]string{},
+		}},
+		images: map[string]*docker.ImageInspect{
+			"sha256:local": {RepoDigests: []string{"lscr.io/linuxserver/sonarr@sha256:old"}},
+		},
+	}
+	regStub := &runTestRegistry{digestForTag: map[string]string{
+		"lscr.io/linuxserver/sonarr:4.0.10-ls45": "sha256:new",
+	}}
+	addr := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		var stdout, stderr bytes.Buffer
+		done <- cmdRunWith([]string{"--listen", addr, "--data-dir", dataDir, "--scan-interval", "1h", "--no-fetch-notes"},
+			&stdout, &stderr, runDeps{Docker: dockerStub, Registry: regStub, Store: st, Ctx: ctx})
+	}()
+	waitForReady(t, addr)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		scans, err := st.ListScans(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(scans) >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no scan recorded: the first cycle did not complete")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("run returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not shut down")
+	}
+}
