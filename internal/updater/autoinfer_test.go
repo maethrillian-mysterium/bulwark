@@ -366,7 +366,7 @@ func assertLeftStopped(t *testing.T, res Result, fd *fakeDocker, snap *fakeSnaps
 	if slices.Contains(fd.ops, "start:s-id") {
 		t.Fatalf("old container started on unrestored data: %v", fd.ops)
 	}
-	if strings.Contains(res.Err.Error(), "by hand before starting it") || strings.Contains(res.Err.Error(), "stop every container") {
+	if strings.Contains(res.Err.Error(), "by hand before starting it") || strings.Contains(res.Err.Error(), "stop every container") || strings.Contains(res.Err.Error(), "stop them") {
 		t.Fatalf("err tells the operator to restore unconditionally: %v", res.Err)
 	}
 }
@@ -374,8 +374,8 @@ func assertLeftStopped(t *testing.T, res Result, fd *fakeDocker, snap *fakeSnaps
 // A container that starts on the inferred dataset after the snapshot was
 // taken makes the rollback refuse the restore: restoring would revert
 // radarr's data while it runs. The outcome is rollback_failed, the old
-// container stays stopped and the snapshot is kept; the message says to
-// stop the sharer first rather than to restore by hand.
+// container stays stopped and the snapshot is kept; the message warns
+// against restoring while others use the dataset and gives no recipe.
 func TestAutoInfer_RecheckBeforeRestore(t *testing.T) {
 	u, fd, snap := rollbackFixture(func(*fakeDocker) *opsLister {
 		return &opsLister{late: "r-id", lateAfter: "start:new-"}
@@ -383,7 +383,7 @@ func TestAutoInfer_RecheckBeforeRestore(t *testing.T) {
 	res := applyInferred(t, u, "s-id", "example.com/sonarr:1.1", "sonarr")
 	assertLeftStopped(t, res, fd, snap)
 	if !errors.Is(res.Err, detect.ErrSharedTarget) || !strings.Contains(res.Err.Error(), "radarr") ||
-		!strings.Contains(res.Err.Error(), "rolls back the whole dataset") {
+		!strings.Contains(res.Err.Error(), "Do not restore it while other containers use the dataset") {
 		t.Fatalf("err = %v, want the shared-dataset refusal naming radarr", res.Err)
 	}
 }

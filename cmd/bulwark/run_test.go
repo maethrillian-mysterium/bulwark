@@ -364,12 +364,25 @@ func TestRun_DataDirWithoutConfigScans(t *testing.T) {
 	regStub := &runTestRegistry{digestForTag: map[string]string{
 		"lscr.io/linuxserver/sonarr:4.0.10-ls45": "sha256:new",
 	}}
+	// A dashboard classification edit saved earlier must drive the scan.
+	cs, err := configstore.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	breaking := "breaking"
+	all := &configstore.PolicyOverride{Patch: &breaking, Minor: &breaking, Major: &breaking,
+		Digest: &breaking, Latest: &breaking, LSIORebuild: &breaking, Prerelease: &breaking}
+	if err := cs.SetSettings(configstore.SettingsOverride{
+		Classification: &configstore.ClassificationOverride{DefaultRisk: &breaking, Policies: all},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	addr := freePort(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
+	var stdout, stderr bytes.Buffer
 	go func() {
-		var stdout, stderr bytes.Buffer
 		done <- cmdRunWith([]string{"--listen", addr, "--data-dir", dataDir, "--scan-interval", "1h", "--no-fetch-notes"},
 			&stdout, &stderr, runDeps{Docker: dockerStub, Registry: regStub, Store: st, Ctx: ctx})
 	}()
@@ -381,6 +394,14 @@ func TestRun_DataDirWithoutConfigScans(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(scans) >= 1 {
+			// ListScans strips results; read the full record.
+			full, err := st.GetScan(scans[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(full.Results) != 1 || full.Results[0].Level != types.RiskBreaking {
+				t.Fatalf("scan results = %+v, want sonarr classified breaking by the dashboard policy", full.Results)
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -393,6 +414,10 @@ func TestRun_DataDirWithoutConfigScans(t *testing.T) {
 	case err := <-done:
 		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Errorf("run returned error: %v", err)
+		}
+		if log := stderr.String(); !strings.Contains(log, "dashboard settings apply over the built-in defaults") ||
+			!strings.Contains(log, "classification") {
+			t.Errorf("startup did not warn that dashboard settings apply without --config:\n%s", log)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("daemon did not shut down")
