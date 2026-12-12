@@ -172,6 +172,16 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			markHeld(project, r.Container.Name)
 			continue
 		}
+		// Image cooldown, applied before verify: a digest bulwark has not
+		// known long enough waits, and the verify gate is not even evaluated.
+		// Like REVIEW awaiting approval it is not a hold: it holds no compose
+		// project and yields no outcome entry. A human approval of this exact
+		// digest (tierPinned) bypasses the cooldown: the operator vouches for it.
+		if r.Deferred() && tier != tierPinned {
+			logger.Info("apply: deferred by cooldown", "container", r.Container.Name, "image", r.Container.Image,
+				"reason", r.CooldownReason, "until", r.CooldownUntil.UTC().Format(time.RFC3339), "dry_run", rec.dryRun)
+			continue
+		}
 		// An unpinned SAFE update applies only when the gate VERIFIED a
 		// trusted signature; an unverified one stays REVIEW, like an update
 		// awaiting approval: not a hold, so it holds nothing (a break-glass

@@ -179,6 +179,10 @@ Flags:`)
 		CVE:           cveSource,
 		CVEThreshold:  cveThreshold,
 		TrustedLabels: trusted,
+		Now:           now,
+	}
+	if st != nil {
+		scn.FirstSeen = st.FirstSeen
 	}
 
 	var dispatcher *notifier.Dispatcher

@@ -304,12 +304,24 @@ overrides:
   # ./hooks:/hooks:ro mount in docker-compose.example.yaml). Until it exists, every approved *-db update
   # fails at this hook and is not applied (fail closed).
   #
+  # cooldown (e.g. "14d", "0" to disable) replaces cooldown.min_age for the
+  # matching container; the longest of several matching patterns wins. See
+  # docs/cooldown.md.
+  #
   # schedule, health_timeout, snapshot_dataset and classification_policy are
   # not implemented per container yet and are startup errors.
   containers:
     "*-db":
       risk_override:    review
       pre_update_hook:  /hooks/db-backup.sh
+
+# Supply-chain cooldown (off by default): an update is deferred until bulwark
+# has known its image digest for at least min_age (Go duration or whole days,
+# max 90d; "0" or empty = off). Measured from when bulwark first saw the
+# digest, not the image's own timestamp; a fresh data dir waits one full
+# cooldown. Approving an update bypasses it. Docs: docs/cooldown.md
+# cooldown:
+#   min_age: 7d
 
 # Which containers Bulwark manages.
 #   opt-out (default): every container, unless it carries bulwark.enable=false.

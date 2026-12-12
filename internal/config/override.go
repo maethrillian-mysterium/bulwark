@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/ranklancer/bulwark/internal/hooks"
@@ -201,12 +202,20 @@ func (c *Config) WithUISettings(o *UISettings) *Config {
 //     matching entries set the same hook to different paths, the hook is left
 //     empty and the clash is reported in Problems; the scanner then holds the
 //     container from auto-apply until the config is fixed (fail closed).
+//   - Cooldown is the LONGEST cooldown among the matching entries (fail safe).
 type ContainerOverride struct {
 	Risk           types.RiskLevel // RiskUnknown when no matching entry sets risk_override
 	RiskPattern    string          // the pattern that supplied Risk
 	PreUpdateHook  string
 	PostUpdateHook string
 	RollbackHook   string
+	// Cooldown is the longest per-container cooldown among the matching
+	// entries; CooldownSet is true when any matching entry sets one (including
+	// "0"). When set it replaces the global cooldown.min_age for this
+	// container, shorter or longer.
+	Cooldown        time.Duration
+	CooldownSet     bool
+	CooldownPattern string
 	// Patterns lists every matching overrides.containers key, sorted.
 	Patterns []string
 	// Problems lists conflicts between matching entries.
@@ -252,6 +261,12 @@ func (o Overrides) ForContainer(name string) ContainerOverride {
 		if lvl := types.ParseRiskLevel(ov.RiskOverride); lvl != types.RiskUnknown && lvl > out.Risk {
 			out.Risk = lvl
 			out.RiskPattern = pattern
+		}
+		if ov.Cooldown != "" {
+			// A value that fails to parse was rejected at load; skip it here.
+			if d, err := ParseCooldown(ov.Cooldown); err == nil && (!out.CooldownSet || d > out.Cooldown) {
+				out.Cooldown, out.CooldownSet, out.CooldownPattern = d, true, pattern
+			}
 		}
 		mergeHook("pre_update_hook", pattern, ov.PreUpdateHook, &out.PreUpdateHook)
 		mergeHook("post_update_hook", pattern, ov.PostUpdateHook, &out.PostUpdateHook)
@@ -313,6 +328,9 @@ func (c *Config) validateContainerOverrides() error {
 			case types.RiskSafe:
 				return fmt.Errorf("overrides.containers.%s.risk_override %q has no effect: overrides can only raise risk (use review or breaking)", key, ov.RiskOverride)
 			}
+		}
+		if _, err := ParseCooldown(ov.Cooldown); err != nil {
+			return fmt.Errorf("overrides.containers.%s.cooldown: %w", key, err)
 		}
 		for _, h := range []struct{ field, p string }{
 			{"pre_update_hook", ov.PreUpdateHook}, {"post_update_hook", ov.PostUpdateHook}, {"rollback_hook", ov.RollbackHook},

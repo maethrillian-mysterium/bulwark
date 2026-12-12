@@ -37,6 +37,7 @@ type Config struct {
 	Security       SecurityConfig       `yaml:"security"`
 	Verify         VerifyConfig         `yaml:"verify"`
 	Capture        CaptureConfig        `yaml:"capture"`
+	Cooldown       CooldownConfig       `yaml:"cooldown"`
 	Sources        []SourceConfig       `yaml:"sources"`
 }
 
@@ -291,6 +292,7 @@ type Overrides struct {
 
 type Override struct {
 	RiskOverride         string       `yaml:"risk_override"`
+	Cooldown             string       `yaml:"cooldown"`
 	Schedule             string       `yaml:"schedule"`
 	PreUpdateHook        string       `yaml:"pre_update_hook"`
 	PostUpdateHook       string       `yaml:"post_update_hook"`
@@ -561,6 +563,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.validateCapture(); err != nil {
+		return err
+	}
+	if err := c.validateCooldown(); err != nil {
 		return err
 	}
 	return nil
