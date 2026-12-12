@@ -187,13 +187,25 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      # Go for the image comes from go.mod's toolchain line, like every
+      # other job, so the shipped binary can't lag the tested toolchain.
+      - name: Go version from go.mod
+        id: gover
+        run: |
+          v="$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2 }' go.mod)"
+          [ -n "$v" ] || { echo "::error::no toolchain line in go.mod" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
       - name: Build image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           push: false
+          # Both release platforms, so a PR proves the cross-compiled arm64
+          # path too (only the small runtime stage runs under emulation).
+          platforms: linux/amd64,linux/arm64
           tags: bulwark:ci
           build-args: |
+            GO_VERSION=${{ steps.gover.outputs.version }}
             VERSION=ci
             COMMIT=${{ github.sha }}
             DATE=${{ github.event.repository.updated_at }}

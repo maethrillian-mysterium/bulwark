@@ -74,7 +74,7 @@ func TestApplyEligibleUpdates_SnapshotHold(t *testing.T) {
 		reason string
 		advice string
 	}{
-		{"auto no matching bind", map[string]string{"bulwark.snapshot.auto": "true"}, backend, &detect.MountTable{}, "no bind mount lives on a snapshot-capable filesystem", "set bulwark.snapshot.dataset explicitly or bulwark.snapshot.auto=false"},
+		{"auto no matching bind", map[string]string{"bulwark.snapshot.auto": "true"}, backend, &detect.MountTable{}, "no writable bind mount on a snapshot-capable filesystem", "set bulwark.snapshot.dataset explicitly or bulwark.snapshot.auto=false"},
 		{"auto nil mount table", map[string]string{"bulwark.snapshot.auto": "true"}, backend, nil, "mount table is unavailable", "set bulwark.snapshot.dataset explicitly or bulwark.snapshot.auto=false"},
 		{"dataset but no backend", map[string]string{"bulwark.snapshot.dataset": "tank/sonarr"}, nil, nil, "no snapshot backend is active", "remove or fix the bulwark.snapshot.dataset label"},
 		{"auto but no backend", map[string]string{"bulwark.snapshot.auto": "true"}, nil, &detect.MountTable{}, "no snapshot backend is active", "set bulwark.snapshot.dataset explicitly or bulwark.snapshot.auto=false"},
@@ -109,27 +109,36 @@ func auditDetails(t *testing.T, st *store.Store) []string {
 	return d
 }
 
-func TestApplyEligibleUpdates_SnapshotAutoResolvedPassesExplicitTarget(t *testing.T) {
-	prev := inferSnapshotTargetFromBinds
-	inferSnapshotTargetFromBinds = func([]detect.BindMount, *detect.MountTable) (string, bool) {
-		return "tank/appdata", true
+// autoFixture is holdFixture with sonarr bound into the ZFS dataset
+// tank/apps and that dataset in the mount table.
+func autoFixture(t *testing.T) ([]scanner.Result, *stubUpdaterDocker, *updater.Updater, *snapshot.FakeRunner) {
+	t.Helper()
+	results, stub := holdFixture(map[string]string{"bulwark.snapshot.auto": "true"})
+	stub.containers["sonarr-id"].HostConfig = []byte(`{"Binds":["/mnt/tank/apps/sonarr:/config"]}`)
+	stub.running = []docker.Container{{ID: "sonarr-id", Name: "sonarr"}}
+	fr := snapshot.NewFakeRunner()
+	upd := &updater.Updater{
+		Docker:     stub,
+		Snapshots:  snapshot.NewZFS(fr),
+		MountTable: detect.NewMountTable([]detect.Mount{{Source: "tank/apps", MountPoint: "/mnt/tank/apps", FSType: "zfs"}}),
+		Logger:     slog.Default(),
 	}
-	t.Cleanup(func() { inferSnapshotTargetFromBinds = prev })
+	return results, stub, upd, fr
+}
 
+func TestApplyEligibleUpdates_SnapshotAutoResolvedPassesExplicitTarget(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
-	results, stub := holdFixture(map[string]string{"bulwark.snapshot.auto": "true"})
-	fr := snapshot.NewFakeRunner()
-	upd := &updater.Updater{Docker: stub, Snapshots: snapshot.NewZFS(fr), MountTable: &detect.MountTable{}, Logger: slog.Default()}
+	results, _, upd, fr := autoFixture(t)
 	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
 	if oc := out["sonarr"]; !oc.Success || oc.Blocked {
 		t.Fatalf("resolved auto target must apply, got %+v", oc)
 	}
 	found := false
 	for _, c := range fr.Calls() {
-		if strings.HasPrefix(c, "zfs snapshot tank/appdata@bulwark-sonarr-") {
+		if strings.HasPrefix(c, "zfs snapshot tank/apps@bulwark-sonarr-") {
 			found = true
 		}
 	}
@@ -137,6 +146,46 @@ func TestApplyEligibleUpdates_SnapshotAutoResolvedPassesExplicitTarget(t *testin
 		t.Fatalf("expected a zfs snapshot of the inferred dataset, calls=%v", fr.Calls())
 	}
 }
+
+// Another running container binds into the same dataset: restoring it
+// would revert that container's data, so the apply pipeline holds.
+func TestApplyEligibleUpdates_SnapshotAutoSharedDatasetHolds(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	results, stub, upd, fr := autoFixture(t)
+	stub.containers["radarr-id"] = sampleUpdaterInspect("radarr-id", "radarr", "example.com/radarr:1")
+	stub.containers["radarr-id"].HostConfig = []byte(`{"Binds":["/mnt/tank/apps/radarr:/config"]}`)
+	stub.running = append(stub.running, docker.Container{ID: "radarr-id", Name: "radarr"})
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	assertSnapshotHold(t, st, out, stub, detect.ErrSharedTarget.Error())
+	if len(fr.Calls()) != 0 {
+		t.Fatalf("no zfs call expected on a hold, got %v", fr.Calls())
+	}
+}
+
+// A backend that cannot take an inferred target (restic) holds instead of
+// being handed a ZFS dataset name.
+func TestApplyEligibleUpdates_SnapshotAutoWrongBackendHolds(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	results, stub, upd, _ := autoFixture(t)
+	upd.Snapshots = namedSnapshotBackend{name: "restic"}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	assertSnapshotHold(t, st, out, stub, "does not support auto-inferred targets")
+}
+
+// namedSnapshotBackend is a snapshot.Backend that only reports a name; the
+// tests using it expect a hold before any snapshot call.
+type namedSnapshotBackend struct {
+	snapshot.Backend
+	name string
+}
+
+func (n namedSnapshotBackend) Name() string { return n.name }
 
 func TestApplyEligibleUpdates_NoSnapshotLabelsAppliesNormally(t *testing.T) {
 	st, err := store.Open(t.TempDir())
@@ -173,14 +222,9 @@ func TestResolveSnapshotTarget_NoBackendHoldNotesRestart(t *testing.T) {
 }
 
 func TestResolveSnapshotTarget_InvalidInferredTargetHolds(t *testing.T) {
-	prev := inferSnapshotTargetFromBinds
-	inferSnapshotTargetFromBinds = func([]detect.BindMount, *detect.MountTable) (string, bool) {
-		return "-oops", true
-	}
-	t.Cleanup(func() { inferSnapshotTargetFromBinds = prev })
-
-	results, stub := holdFixture(map[string]string{"bulwark.snapshot.auto": "true"})
-	upd := &updater.Updater{Docker: stub, Snapshots: snapshot.NewZFS(snapshot.NewFakeRunner()), MountTable: &detect.MountTable{}, Logger: slog.Default()}
+	results, stub, upd, _ := autoFixture(t)
+	stub.containers["sonarr-id"].HostConfig = []byte(`{"Binds":["/mnt/evil/sonarr:/config"]}`)
+	upd.MountTable = detect.NewMountTable([]detect.Mount{{Source: "-oevil", MountPoint: "/mnt/evil", FSType: "zfs"}})
 	target, hold := resolveSnapshotTarget(context.Background(), configstore.EffectiveSnapshotPlan{Auto: true, Reason: "label-auto"}, upd, results[0].Container.ID)
 	if target != "" || !strings.Contains(hold, "unusable target") {
 		t.Fatalf("an invalid inferred target must hold, got target=%q hold=%q", target, hold)

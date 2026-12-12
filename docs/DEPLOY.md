@@ -783,15 +783,18 @@ schedule:
       days:  [saturday, sunday]
 ```
 
-**Dry-run** runs the eligibility + notification pipeline but never
+**Dry-run** runs the eligibility + notification pipeline, including
+the trust gate, snapshot target and compose-stack holds, but never
 calls the updater:
 
 ```sh
 bulwark run --apply --dry-run --config /config/bulwark.yaml --data-dir /data
 ```
 
-Audit events get `"detail": "dry-run"` so you can grep for what
-*would* have happened without anything actually moving.
+Audit events get `"detail": "dry-run"` (other entries, such as holds,
+stack-skips, break-glass and would-block, start with `dry-run: `)
+so you can grep for what *would* have happened without anything
+actually moving.
 
 **Manual scan trigger** — POST `/api/v1/scans` runs a scan
 immediately, queue-jumping the next periodic firing:

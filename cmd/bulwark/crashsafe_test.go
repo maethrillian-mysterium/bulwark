@@ -95,6 +95,7 @@ func TestScanApply_OwnContainerHeldWithoutLabel(t *testing.T) {
 	stub := &stubUpdaterDocker{startupHealth: docker.HealthHealthy, containers: map[string]*docker.ContainerInspect{
 		selfID: {ID: selfID, Name: "/bulwark", Running: true, Config: json.RawMessage(`{"Image":"x"}`)},
 	}}
+	stub.running = []docker.Container{{ID: selfID, Name: "bulwark", State: "running"}}
 	upd := &updater.Updater{Docker: stub, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
 	deps := scanDeps{Docker: fd, Registry: fr, Notifiers: []notifier.Notifier{rec}, Store: st, Updater: upd}
 	var stdout, stderr bytes.Buffer
@@ -102,7 +103,7 @@ func TestScanApply_OwnContainerHeldWithoutLabel(t *testing.T) {
 		t.Fatalf("scan: %v\n%s", err, stderr.String())
 	}
 	if n := atomic.LoadInt32(&stub.inspects) + atomic.LoadInt32(&stub.pulls) + atomic.LoadInt32(&stub.stops); n != 0 {
-		t.Fatalf("the updater touched bulwark's own container (%d calls)", n)
+		t.Fatalf("the updater touched bulwark's own container (%d calls: inspects %d pulls %d stops %d)\n%s", n, stub.inspects, stub.pulls, stub.stops, stderr.String())
 	}
 	if len(rec.got) != 1 || rec.got[0].Action != types.ActionBlocked || !strings.Contains(rec.got[0].Rationale, "own container") {
 		t.Fatalf("want one held event naming the own container, got %+v", rec.got)
@@ -171,7 +172,7 @@ func TestRecoveryLine_NeedsHumanNamesSnapshotAndScrubs(t *testing.T) {
 	line := recoveryLine(updater.Recovery{
 		Action:     updater.RecoveryNeedsHuman,
 		SnapshotID: "tank/app@bulwark-1",
-		Err:        errString("pull https://user:hunter2@registry.example.com failed"),
+		Err:        errString("pull https://user:hunter2@example.com/v2 failed"),
 	})
 	if !strings.Contains(line, "needs a human") || !strings.Contains(line, "tank/app@bulwark-1") {
 		t.Errorf("line: %s", line)
@@ -204,5 +205,43 @@ func TestSelfContainerID_DisagreeingSourcesDetectNothing(t *testing.T) {
 	fd := &fakeDocker{containers: []docker.Container{{ID: selfID}, {ID: other}}}
 	if got := selfContainerID(context.Background(), fd); got != "" {
 		t.Fatalf("got %q, want none", got)
+	}
+}
+
+// Holding bulwark's own container does not hold its compose project: a
+// peer such as the socket proxy keeps updating.
+func TestScanApply_OwnContainerHoldDoesNotHoldItsStack(t *testing.T) {
+	withProc(t, mountinfoFor(selfID), "")
+	st, _ := store.Open(t.TempDir())
+	compose := func(svc string) map[string]string {
+		return map[string]string{"com.docker.compose.project": "bulwark", "com.docker.compose.service": svc}
+	}
+	fd := &fakeDocker{
+		containers: []docker.Container{
+			{ID: selfID, Name: "bulwark", Image: "ghcr.io/ranklancer/bulwark:0.9.0", ImageID: "sha256:l1", Labels: compose("bulwark")},
+			{ID: "proxy-id", Name: "socket-proxy", Image: "example.com/proxy:1.0", ImageID: "sha256:l2", Labels: compose("socket-proxy")},
+		},
+		images: map[string]*docker.ImageInspect{
+			"sha256:l1": {RepoDigests: []string{"ghcr.io/ranklancer/bulwark@sha256:old"}},
+			"sha256:l2": {RepoDigests: []string{"example.com/proxy@sha256:old"}},
+		},
+	}
+	fr := &fakeRegistry{digests: map[string]string{"ghcr.io/ranklancer/bulwark:0.9.0": "sha256:new", "example.com/proxy:1.0": "sha256:new"}}
+	stub := &stubUpdaterDocker{startupHealth: docker.HealthHealthy, containers: map[string]*docker.ContainerInspect{
+		selfID:     {ID: selfID, Name: "/bulwark", Running: true, Config: json.RawMessage(`{"Image":"x"}`)},
+		"proxy-id": {ID: "proxy-id", Name: "/socket-proxy", Running: true, Config: json.RawMessage(`{"Image":"x"}`)},
+	}}
+	stub.running = []docker.Container{{ID: selfID, Name: "bulwark", State: "running"}, {ID: "proxy-id", Name: "socket-proxy", State: "running"}}
+	upd := &updater.Updater{Docker: stub, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+	deps := scanDeps{Docker: fd, Registry: fr, Store: st, Updater: upd}
+	var stdout, stderr bytes.Buffer
+	if err := cmdScanWith(withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--apply"), &stdout, &stderr, deps); err != nil {
+		t.Fatalf("scan: %v\n%s", err, stderr.String())
+	}
+	if got := atomic.LoadInt32(&stub.pulls); got != 1 {
+		t.Fatalf("pulls = %d, want 1 (the proxy only)\n%s", got, stderr.String())
+	}
+	if !strings.Contains(stub.pullOrder[0], "proxy") {
+		t.Fatalf("pulled %v, want the proxy", stub.pullOrder)
 	}
 }

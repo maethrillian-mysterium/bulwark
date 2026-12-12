@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -302,5 +304,63 @@ func TestPinnedSettings(t *testing.T) {
 	}
 	if got := pinnedSettings(scheduleFlags{}, false, false); len(got) != 0 {
 		t.Errorf("nothing passed, pinned = %v", got)
+	}
+}
+
+// A dashboard health edit that fits its own timeout but not the timeout the
+// --health-timeout flag pins is refused with a message naming the flag,
+// instead of being saved and then ignored at every scan.
+func TestCheckHealthWithFlag_PinnedTimeout(t *testing.T) {
+	cfg := loadCfg(t, "health:\n  timeout: 90s\n  interval: 10s\n  threshold: 4\n")
+	if err := checkHealthWithFlag(cfg, 90*time.Second, false); err != nil {
+		t.Fatalf("unpinned: %v", err)
+	}
+	err := checkHealthWithFlag(cfg, 30*time.Second, true)
+	if err == nil || !strings.Contains(err.Error(), "--health-timeout") || !strings.Contains(err.Error(), "30s") {
+		t.Fatalf("pinned 30s with 4x10s must be refused naming the flag, got %v", err)
+	}
+}
+
+// Scan cycles never overlap: a second caller waits for the running one, and
+// gives up when its context ends.
+func TestSerializeScans(t *testing.T) {
+	var running, maxRunning int32
+	release := make(chan struct{})
+	scans := serializeScans(func(context.Context) error {
+		n := atomic.AddInt32(&running, 1)
+		for {
+			m := atomic.LoadInt32(&maxRunning)
+			if n <= m || atomic.CompareAndSwapInt32(&maxRunning, m, n) {
+				break
+			}
+		}
+		<-release
+		atomic.AddInt32(&running, -1)
+		return nil
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = scans.Run(context.Background()) }()
+	}
+	// A caller whose context ends while a scan runs gives up.
+	time.Sleep(20 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if err := scans.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting caller: err = %v, want deadline exceeded", err)
+	}
+	// A manual trigger does not queue behind the running scan.
+	if err := scans.TryRun(context.Background()); !errors.Is(err, errScanRunning) {
+		t.Fatalf("manual trigger during a scan: err = %v, want errScanRunning", err)
+	}
+	close(release)
+	wg.Wait()
+	if maxRunning != 1 {
+		t.Fatalf("%d scans ran at once, want 1", maxRunning)
+	}
+	// Idle: a manual trigger runs.
+	if err := scans.TryRun(context.Background()); err != nil {
+		t.Fatalf("manual trigger when idle: %v", err)
 	}
 }
