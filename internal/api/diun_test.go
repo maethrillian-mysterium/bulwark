@@ -563,3 +563,26 @@ func TestDIUN_ExactTagStillWinsOverRepositoryMatch(t *testing.T) {
 		t.Fatal("an exact tag match is not a new tag")
 	}
 }
+
+// A digest-only running reference (no tag) matched via the repository fallback
+// is still a new tag: never SAFE, and Reconcile must see NewTag.
+func TestDIUN_DigestOnlyRunningRefIsNewTag(t *testing.T) {
+	fr := &fakeReconciler{out: reconcile.Outcome{Queued: true, Decision: verify.DecisionAllow}}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = newTagContainers("registry.example.com/acme/app@sha256:" + strings.Repeat("a", 64))
+		h.Registry = &fakeRegistry{}
+		h.Reconciler = fr
+	})
+	resp := postJSON(h, map[string]any{"status": "new", "image": "registry.example.com/acme/app:1.2.4", "digest": "sha256:newdigest"})
+	var body diunResponse
+	_ = json.Unmarshal(resp.Body.Bytes(), &body)
+	if !body.ContainerMatched {
+		t.Fatalf("digest-only container should match via repository fallback: %+v", body)
+	}
+	if body.Level == "safe" {
+		t.Fatalf("digest-only fallback match must be capped at REVIEW, got %q", body.Level)
+	}
+	if len(fr.got) != 1 || !fr.got[0].NewTag {
+		t.Fatalf("reconcile must see NewTag=true, got %+v", fr.got)
+	}
+}

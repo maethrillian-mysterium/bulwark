@@ -221,8 +221,9 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	current := types.ImageInfo{Repository: ref.FullName(), Tag: ref.Tag}
 	available := types.ImageInfo{Repository: ref.FullName(), Tag: ref.Tag, Digest: payload.Digest}
 
-	matched := h.findLocalContainer(r.Context(), ref)
-	newTag := false // matched through the repository-level fallback (different tag)
+	matched, newTag := h.findLocalContainer(r.Context(), ref)
+	// newTag: matched through the repository-level fallback (no container runs
+	// the announced tag), including a digest-only running reference.
 	if matched != nil {
 		resp.ContainerMatched = true
 		resp.ContainerName = matched.Name
@@ -231,7 +232,6 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// digest check.
 		if got, perr := registry.Parse(matched.Image); perr == nil && got.Tag != "" {
 			current.Tag = got.Tag
-			newTag = got.Tag != ref.Tag
 		}
 		if h.Docker != nil && matched.ImageID != "" {
 			if insp, err := h.Docker.InspectImage(r.Context(), matched.ImageID); err == nil && insp != nil {
@@ -363,16 +363,17 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // findLocalContainer looks for a running container whose image reference
 // matches the webhook's. Returns nil if Docker is unavailable or no match
-// is found.
-func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Reference) *docker.Container {
+// is found. The bool is true when the match came from the repository-level
+// fallback (no container runs the announced tag).
+func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Reference) (*docker.Container, bool) {
 	if h.Docker == nil {
-		return nil
+		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	containers, err := h.Docker.ListContainers(ctx, false)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	wantFull := want.FullName()
 	wantTag := want.Tag
@@ -390,7 +391,7 @@ func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Refe
 		}
 		if got.Tag == wantTag {
 			c := c
-			return &c
+			return &c, false
 		}
 		sameRepo = append(sameRepo, c)
 	}
@@ -401,10 +402,10 @@ func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Refe
 	// no reconcile, logged.
 	switch len(sameRepo) {
 	case 0:
-		return nil
+		return nil, false
 	case 1:
 		c := sameRepo[0]
-		return &c
+		return &c, true
 	default:
 		names := make([]string, 0, len(sameRepo))
 		for _, c := range sameRepo {
@@ -416,7 +417,7 @@ func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Refe
 		}
 		logger.Warn("diun: new tag matches several containers running the same repository; not reconciling (ambiguous)",
 			"image", want.String(), "containers", strings.Join(names, ","))
-		return nil
+		return nil, false
 	}
 }
 
