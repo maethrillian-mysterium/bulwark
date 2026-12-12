@@ -215,7 +215,8 @@ func TestApply_HappyPath_NoHealthcheck(t *testing.T) {
 	}
 
 	// Expected operation order:
-	//   inspect old → inspect old image (create config) → pull → stop old →
+	//   inspect old → inspect old image (create config) → pull →
+	//   check the preserved name is free → stop old →
 	//   rename old → create new → start new → inspect new (health) ... →
 	//   remove old.
 	// Inspect runs first so we know OldImage for hook context before pulling.
@@ -223,6 +224,7 @@ func TestApply_HappyPath_NoHealthcheck(t *testing.T) {
 		"inspect:old-id",
 		"inspect-image:sha256:old-old-id",
 		"pull:lscr.io/linuxserver/sonarr:4.0.11-ls47",
+		"inspect:sonarr-bulwark-old",
 		"stop:old-id",
 		"rename:old-id->sonarr-bulwark-old",
 		"create:sonarr",

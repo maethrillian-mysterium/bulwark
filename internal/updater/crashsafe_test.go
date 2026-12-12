@@ -592,3 +592,15 @@ func lastIndexOf(ops []string, want string) int {
 	}
 	return -1
 }
+
+// A leftover under the preserved name refuses the update before the stop,
+// instead of bouncing the service on a rename that must fail.
+func TestApply_LeftoverPreservedNameRefusedBeforeStop(t *testing.T) {
+	d := newOutcomeDocker()
+	d.containers["app-bulwark-old"] = sampleInspect("left-id", "app-bulwark-old", "ghcr.io/owner/app:0.9")
+	res := fastUpdater(d).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeFailed)
+	if containsOp(d.ops, "stop:old-id") || !strings.Contains(res.Err.Error(), "app-bulwark-old") {
+		t.Fatalf("err %v ops %v", res.Err, d.ops)
+	}
+}

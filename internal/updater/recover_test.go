@@ -427,3 +427,49 @@ func TestRecover_InferredTargetRecheckedBeforeRestore(t *testing.T) {
 		t.Fatalf("old running %v policy %q", d.old().Running, d.old().RestartPolicy().Name)
 	}
 }
+
+// Review round 3 (H1): an update that passed health, whose old container
+// could not be removed (entry kept, snapshot already destroyed), and whose
+// new container is then removed by hand, must not bring the old image back
+// on data the new one may have migrated.
+func TestRecover_KeptHealthyEntry_NewGone_OldStaysStopped(t *testing.T) {
+	d := newPolicyDocker("always")
+	d.healthTimeline = healthyTimeline
+	d.failNth["remove"] = 1
+	j := newRecordingJournal()
+	snap := &fakeSnapshotBackend{}
+	u := fastUpdater(d)
+	u.Journal = j
+	u.Snapshots = snap
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{SnapshotTarget: "tank/app"})
+	assertOutcome(t, res, OutcomeApplied)
+	if len(snap.destroyed) != 1 {
+		t.Fatalf("snapshot not destroyed after a good update: %v", snap.destroyed)
+	}
+	delete(d.containers, res.NewContainerID) // the operator removed the new container
+
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryNeedsHuman {
+		t.Fatalf("action %s err %v", r.Action, r.Err)
+	}
+	if d.old().Running || d.old().NameWithoutSlash() != "app"+PreservedSuffix {
+		t.Fatalf("old image brought back on migrated data: %v", d.ops)
+	}
+}
+
+// The same kept entry with the new container still running is completed.
+func TestRecover_KeptHealthyEntry_NewRunning_Completed(t *testing.T) {
+	d := newPolicyDocker("")
+	d.healthTimeline = healthyTimeline
+	d.failNth["remove"] = 1
+	j := newRecordingJournal()
+	u := fastUpdater(d)
+	u.Journal = j
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeApplied)
+	d.containers[res.NewContainerID].Running = true
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryCompleted || !containsOp(d.ops, "remove:old-id") {
+		t.Fatalf("action %s err %v ops %v", r.Action, r.Err, d.ops)
+	}
+}

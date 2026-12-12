@@ -280,7 +280,14 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		}
 		return rollback(newID, false)
 
-	case PhaseStarted, PhaseHealthy: // healthy here means the new container is gone
+	case PhaseHealthy:
+		// The new container passed health and is gone now. Its image may
+		// have migrated the data and the snapshot may already be destroyed
+		// (a kept entry after a failed old-container removal), so starting
+		// the old image is never safe without a human.
+		return needsHuman("the new %s had passed its health check and is gone now; the old container %s was kept stopped because the new image may have changed its data", e.Container, preserved)
+
+	case PhaseStarted:
 		if foreign {
 			return needsHuman("bulwark stopped mid-update after starting the new %s; container %s holds the name and is not the one bulwark created", e.Container, holder.ID)
 		}

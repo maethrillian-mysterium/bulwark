@@ -456,6 +456,16 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		logger.Info("updater: filesystem snapshot taken", "id", snapID, "target", opts.SnapshotTarget)
 	}
 
+	// --- 2.8. The preserved name must be free -----------------------------
+	// A leftover <name>-bulwark-old (a failed removal, an interrupted
+	// update awaiting recovery) would make the rename fail after the stop,
+	// bouncing the service on every cycle. Refuse before touching it.
+	if left, err := u.Docker.InspectContainer(ctx, originalName+PreservedSuffix); err == nil && left != nil {
+		res.Err = fmt.Errorf("container %s from an earlier update still exists; remove it (or restart bulwark to recover it) before %s can be updated", originalName+PreservedSuffix, originalName)
+		u.tryDestroySnapshot(ctx, &res, logger)
+		return res
+	}
+
 	// --- 2.9. Journal the update, then detach from the caller's context --
 	// From the stop on, containers change. The journal lets startup recovery
 	// finish or undo an update a crash interrupts; an update that cannot be
