@@ -109,10 +109,15 @@ func parseDiscord(u *url.URL) (*ShoutrrrChannel, error) {
 		// An alarm refused with a 4xx (locked or deleted thread, refused
 		// username or avatar) is retried once as a plain post to the channel
 		// root, so a URL option cannot drop it.
-		if m.Urgent && code/100 == 4 && (thread != "" || username != "" || avatar != "") {
+		// A 429 is not retried: the same webhook bucket would refuse it again.
+		if m.Urgent && code/100 == 4 && code != 429 && (thread != "" || username != "" || avatar != "") {
+			firstCode, firstSnippet := code, snippet
 			code, snippet, err = post("", "", "")
 			if err != nil {
 				return err
+			}
+			if code/100 != 2 {
+				return c.fail("server returned HTTP %d: %s (plain retry after HTTP %d: %s)", firstCode, firstSnippet, code, snippet)
 			}
 		}
 		if code/100 != 2 {

@@ -213,10 +213,6 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 
-// rejectUnsupported refuses what the flat view never needs and what makes
-// execution unbounded: {{range}} (an integer range is a CPU hazard) and
-// {{template}}/{{block}}/{{define}} (recursion, e.g. a self-calling define,
-// can run far past any output cap without writing a byte).
 // formattingFuncs are the Go template built-ins that format arbitrary values
 // (whole structs, indexed arguments, runtime-built formats). Their memory cost
 // cannot be bounded before they allocate, so templates may not use them;
@@ -226,8 +222,20 @@ var formattingFuncs = map[string]bool{
 	"html": true, "js": true, "urlquery": true, "call": true,
 }
 
+// rejectUnsupported refuses what the flat view never needs and what makes
+// execution unbounded: {{range}} (an integer range is a CPU hazard),
+// {{template}}/{{block}}/{{define}} (recursion, e.g. a self-calling define,
+// can run far past any output cap without writing a byte), the formatting
+// built-ins, and any parse node hasNode does not know how to walk.
 func rejectUnsupported(tm *template.Template) error {
 	ts := tm.Templates()
+	for _, t := range ts {
+		// hasNode reports true for a node type it cannot descend into, so a
+		// match-nothing walk returning true means an unknown construct.
+		if t.Tree != nil && hasNode(t.Tree.Root, func(parse.Node) bool { return false }) {
+			return errors.New("unsupported template construct in notification templates")
+		}
+	}
 	for _, t := range ts {
 		if t.Tree != nil && hasNode(t.Tree.Root, func(n parse.Node) bool { _, ok := n.(*parse.RangeNode); return ok }) {
 			return errors.New("{{ range }} is not supported in notification templates")
@@ -259,6 +267,8 @@ func rejectUnsupported(tm *template.Template) error {
 	return nil
 }
 
+// hasNode reports whether match holds for n or any node under it. It fails
+// closed: a node type it does not know is reported as a match.
 func hasNode(n parse.Node, match func(parse.Node) bool) bool {
 	if n == nil || reflect.ValueOf(n).IsNil() {
 		return false
@@ -295,6 +305,18 @@ func hasNode(n parse.Node, match func(parse.Node) bool) bool {
 				return true
 			}
 		}
+	case *parse.ChainNode:
+		// (pipeline).Field: the parenthesised pipeline runs first.
+		return hasNode(n.Node, match)
+	case *parse.TextNode, *parse.CommentNode, *parse.DotNode, *parse.FieldNode,
+		*parse.VariableNode, *parse.IdentifierNode, *parse.StringNode,
+		*parse.NumberNode, *parse.BoolNode, *parse.NilNode,
+		*parse.BreakNode, *parse.ContinueNode:
+		// Leaves: nothing to descend into.
+	default:
+		// Fail closed: a node type this walk does not know could hide a
+		// banned call, so treat it as a match.
+		return true
 	}
 	return false
 }

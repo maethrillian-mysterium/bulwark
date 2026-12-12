@@ -138,3 +138,41 @@ func TestShoutrrrControlCharCredentialIsStartupError(t *testing.T) {
 		}
 	}
 }
+
+// A banned call inside a chain node, (printf ...).X, behind a branch the
+// startup dry run never takes, must still be a parse-time error.
+func TestShoutrrrFormattingBuiltinInChainRejected(t *testing.T) {
+	for _, tpl := range []string{
+		`{{ if false }}{{ (printf "x").X }}{{ end }}ok`,
+		`{{ if gt (len .Changelog) 100 }}{{ (printf "%01000000[1]d" 1).X }}{{ end }}ok`,
+		`{{ if (print .).X }}y{{ end }}`,
+		`{{ $v := (urlquery .Image).X }}`,
+	} {
+		if _, err := newShoutrrrTemplates("", tpl); err == nil || !strings.Contains(err.Error(), "not supported") {
+			t.Errorf("%q: %v", tpl, err)
+		}
+	}
+}
+
+func TestShoutrrrDiscordRetryKeepsFirstErrorAndSkips429(t *testing.T) {
+	var posts int
+	rs := newRecServer(t)
+	code := 403
+	rs.reply = func(w http.ResponseWriter, r *http.Request, b []byte) {
+		posts++
+		w.WriteHeader(code)
+		if r.URL.Query().Get("thread_id") != "" {
+			_, _ = w.Write([]byte("thread locked"))
+		}
+	}
+	ch := mustChannel(t, "discord://"+tokDiscord+"@"+idDiscord+"?thread_id=456")
+	ch.override = rs.URL
+	err := ch.Notify(context.Background(), []Event{testEvent(types.ActionFailed, types.RiskReview)})
+	if err == nil || !strings.Contains(err.Error(), "thread locked") || posts != 2 {
+		t.Errorf("want both errors after one retry: posts=%d err=%v", posts, err)
+	}
+	posts, code = 0, 429
+	if err := ch.Notify(context.Background(), []Event{testEvent(types.ActionFailed, types.RiskReview)}); err == nil || posts != 1 {
+		t.Errorf("429 must not be retried: posts=%d err=%v", posts, err)
+	}
+}

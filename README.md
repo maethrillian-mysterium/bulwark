@@ -539,7 +539,7 @@ the thread's members. If Discord refuses an alarm with a 4xx (locked or deleted
 thread, refused username or avatar), it is retried once as a plain post to the
 channel root. Usernames containing "discord" or "clyde", or longer than 80
 characters, are a startup error. A credential that decodes to a control
-character (for example `%0A`) is a startup error.
+character (for example `%0A`) is a startup error; this includes generic `$extra` values, which are treated as secrets.
 
 **Failures always alarm.** Rolled-back, failed and trust-gate-blocked events
 bypass `min_level` and are sent at the service's highest urgency whatever the
