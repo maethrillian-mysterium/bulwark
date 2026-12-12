@@ -188,7 +188,9 @@ Flags:`)
 	regClient := deps.Registry
 	if regClient == nil {
 		c := registry.New()
-		c.Auth = buildRegistryAuth(loaded, logger)
+		if err := configureRegistryClient(c, loaded, logger); err != nil {
+			return fmt.Errorf("%s: %w", "registries", err)
+		}
 		regClient = c
 	}
 	var notesFetcher scanner.NotesFetcher
@@ -363,7 +365,7 @@ Flags:`)
 		upd.Verify = verifyGate
 	}
 
-	scans := serializeScans(func(ctx context.Context) error {
+	scanCycleJob := func(ctx context.Context, only *api.ScanFilter) error {
 		if dockerClient == nil {
 			return nil
 		}
@@ -438,7 +440,13 @@ Flags:`)
 			Now:                deps.Now,
 			Logger:             logger,
 			All:                *all,
+			ApplyOnly:          applyOnlyFor(only),
 		})
+		for i := range cycle.Results {
+			if r := cycle.Results[i]; !r.Skipped && r.Err != nil {
+				logger.Warn("run: container scan failed", "container", r.Container.Name, "err", r.Err)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -462,8 +470,27 @@ Flags:`)
 			"digest_queued", cycle.DigestQueued,
 			"security_urgent", securityUrgent,
 		)
-		return nil
-	})
+		// A cycle that ran but is broken (see cycleHealthError) fails the
+		// job so the dead-man ping goes to fail_url.
+		return cycleHealthError(cycle, nil)
+	}
+	// Dead-man ping after every cycle (scheduled or triggered). Config errors
+	// were already rejected by Validate; a build failure here only disables
+	// the ping, loudly. The URL is never logged.
+	var deadman *notifier.Deadman
+	if loaded != nil && loaded.Notifications.Deadman.URL != "" {
+		dm, derr := notifier.NewDeadman(loaded.Notifications.Deadman.URL, loaded.Notifications.Deadman.FailURL, logger)
+		if derr != nil {
+			return fmt.Errorf("run: %w", derr)
+		}
+		deadman = dm
+		logger.Info("run: dead-man ping enabled", "fail_url", loaded.Notifications.Deadman.FailURL != "")
+	}
+	pinger := deadman
+	if dockerClient == nil {
+		pinger = nil
+	}
+	scans := serializeScans(withDeadman(scanCycleJob, pinger))
 	scanJob := scans.Run
 
 	// digestJob is the cron-driven flush that runs in its own scheduler
@@ -563,13 +590,16 @@ Flags:`)
 		Sessions:         sessions,
 		SessionInnerAuth: auth,         // bare; cookie can't renew itself
 		TriggerScan:      scans.TryRun, // POST /api/v1/scans queue-jumps the next periodic firing; skipped while a scan runs
-		Dispatcher:       dispatcher,
-		Registry:         notifierRegistry,
-		LoadedConfig:     loaded,
-		ConfigStore:      configStore,
-		SnapshotBackend:  buildSnapshotBackend(loaded, configStore, logger),
-		Events:           eventBus,
-		HostDetection:    &hostDetect,
+		// POST /api/v1/scans?image=...: same cycle, apply limited to matching containers.
+		TriggerScanFiltered: scans.TryRunFiltered,
+		ScanRunning:         scans.Running,
+		Dispatcher:          dispatcher,
+		Registry:            notifierRegistry,
+		LoadedConfig:        loaded,
+		ConfigStore:         configStore,
+		SnapshotBackend:     buildSnapshotBackend(loaded, configStore, logger),
+		Events:              eventBus,
+		HostDetection:       &hostDetect,
 		// ReloadConfig is fired by PATCH /api/v1/config/{section}.
 		// scanJob already re-reads the configstore per cycle, so
 		// classification changes propagate automatically; the only
@@ -649,6 +679,16 @@ Flags:`)
 	)
 
 	if dockerClient != nil && (cronSchedule != nil || *scanInterval > 0) {
+		// schedule.jitter delays scheduled cycles only; the API trigger runs
+		// scans.TryRun directly and is never delayed.
+		jitter, jerr := loaded.JitterDuration() // nil-safe: no config file means no jitter
+		if jerr == nil && cronSchedule == nil && jitter > 0 && *scanInterval > 0 && jitter >= *scanInterval {
+			jerr = fmt.Errorf("schedule.jitter %s must be shorter than the scan interval %s", jitter, *scanInterval)
+		}
+		if jerr != nil {
+			return fmt.Errorf("run: %w", jerr)
+		}
+		warnJitterPastWindow(logger, cronSchedule, jitter, parseMaintenanceWindows(loaded, logger), time.Now())
 		sch := &scheduler.Scheduler{
 			Interval:       *scanInterval,
 			Cron:           cronSchedule,
@@ -656,6 +696,7 @@ Flags:`)
 			Job:            scanJob,
 			Logger:         logger,
 			Name:           "run/scheduler",
+			Jitter:         jitter,
 		}
 		// Expose SetCron to ReloadConfig so PATCH /api/v1/config/schedule
 		// updates the running cron expression without restart.
@@ -964,11 +1005,33 @@ var errScanRunning = errors.New("a scan is already running; this trigger was ski
 // settings.
 type serializedScans struct {
 	sem chan struct{}
-	job func(context.Context) error
+	// job runs one cycle. A non-nil only limits the apply phase to matching
+	// containers (per-image API trigger); nil applies as configured.
+	job func(ctx context.Context, only *api.ScanFilter) error
 }
 
-func serializeScans(job func(context.Context) error) *serializedScans {
+func serializeScans(job func(ctx context.Context, only *api.ScanFilter) error) *serializedScans {
 	return &serializedScans{sem: make(chan struct{}, 1), job: job}
+}
+
+// withDeadman pings dm after every run of job with the job's error (nil
+// success: url; error: fail_url, or nothing when none is configured). A nil
+// dm is a no-op wrapper.
+func withDeadman(job func(context.Context, *api.ScanFilter) error, dm *notifier.Deadman) func(context.Context, *api.ScanFilter) error {
+	return func(ctx context.Context, only *api.ScanFilter) error {
+		err := job(ctx, only)
+		dm.Ping(ctx, err) // nil-safe; bounded by notifier.DeadmanTimeout
+		return err
+	}
+}
+
+// applyOnlyFor adapts a per-image filter to the cycle's apply predicate; nil
+// (no filter) yields nil, i.e. today's behaviour.
+func applyOnlyFor(f *api.ScanFilter) func(scanner.Result) bool {
+	if f == nil {
+		return nil
+	}
+	return func(r scanner.Result) bool { return f.Matches(r.Container.Image) }
 }
 
 // Run waits for a running cycle (the scheduler), giving up when ctx ends.
@@ -979,8 +1042,12 @@ func (s *serializedScans) Run(ctx context.Context) error {
 		return fmt.Errorf("waiting for the running scan: %w", ctx.Err())
 	}
 	defer func() { <-s.sem }()
-	return s.job(ctx)
+	return s.job(ctx, nil)
 }
+
+// Running reports whether a cycle holds the lock right now (a probe: the
+// answer can be stale by the time the caller acts on it).
+func (s *serializedScans) Running() bool { return len(s.sem) == cap(s.sem) }
 
 // TryRun runs a cycle only when none is running (a manual trigger): the
 // running cycle is already current, and queueing triggers behind it would
@@ -992,7 +1059,20 @@ func (s *serializedScans) TryRun(ctx context.Context) error {
 		return errScanRunning
 	}
 	defer func() { <-s.sem }()
-	return s.job(ctx)
+	return s.job(ctx, nil)
+}
+
+// TryRunFiltered is TryRun for a per-image trigger: the cycle scans everything
+// but applies only to containers matching f. It shares the same semaphore, so
+// it can never overlap a scheduled or manual cycle.
+func (s *serializedScans) TryRunFiltered(ctx context.Context, f api.ScanFilter) error {
+	select {
+	case s.sem <- struct{}{}:
+	default:
+		return errScanRunning
+	}
+	defer func() { <-s.sem }()
+	return s.job(ctx, &f)
 }
 
 // checkHealthWithFlag reports whether the health settings of c still work
@@ -1037,4 +1117,20 @@ func pinnedSettings(f scheduleFlags, healthTimeoutSet, verboseSet bool) []api.Pi
 		out = append(out, api.PinnedSetting{Field: "logging.level", Flag: "-v"})
 	}
 	return out
+}
+
+// warnJitterPastWindow logs a startup WARN (never an error) when a cron fire
+// inside a maintenance window plus schedule.jitter can land after that
+// window's end: the window is checked after the jitter delay, so such a cycle
+// does not apply. Fire the cron at the window start.
+func warnJitterPastWindow(logger *slog.Logger, cron *scheduler.CronSchedule, jitter time.Duration, windows []scheduler.Window, from time.Time) {
+	if logger == nil {
+		return
+	}
+	esc := scheduler.JitterEscapes(cron, windows, jitter, from)
+	if len(esc) == 0 {
+		return
+	}
+	logger.Warn("run: schedule.jitter can push a cron-fired cycle past its maintenance window, so it would not apply; fire the cron at the window start",
+		"cron", cron.String(), "jitter", jitter.String(), "affected_fires_next_7d", len(esc), "first", esc[0].Format(time.RFC3339))
 }

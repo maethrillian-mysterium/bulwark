@@ -284,6 +284,7 @@ func TestClient_BearerTokenRequestSendsBasicCreds(t *testing.T) {
 
 	client := New()
 	client.BaseURL = srv.URL
+	client.plainHTTP = map[string]bool{strings.TrimPrefix(tokenSrv.URL, "http://"): true}
 	client.Auth = MapAuth{
 		"private-bearer.example.com": {Username: "alice", Password: "secret"},
 	}
@@ -297,5 +298,59 @@ func TestClient_BearerTokenRequestSendsBasicCreds(t *testing.T) {
 	}
 	if !strings.HasPrefix(tokenSeenAuth, "Basic ") {
 		t.Errorf("token endpoint did not receive Basic auth: %q", tokenSeenAuth)
+	}
+}
+
+// Credentials must never go to a cleartext or non-http(s) token realm unless
+// the realm host is an operator-listed plain_http registry.
+func TestClient_RefusesCleartextOrOddTokenRealm(t *testing.T) {
+	tokenHits := 0
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenHits++
+		_ = json.NewEncoder(w).Encode(map[string]string{"token": "issued-token"})
+	}))
+	defer tokenSrv.Close()
+
+	for _, tc := range []struct {
+		name, realm string
+		plain       bool
+		wantErr     bool
+	}{
+		{"http unlisted host refused", tokenSrv.URL, false, true},
+		{"ftp scheme refused", "ftp://" + strings.TrimPrefix(tokenSrv.URL, "http://"), true, true},
+		{"empty scheme refused", "//" + strings.TrimPrefix(tokenSrv.URL, "http://"), true, true},
+		{"http plain_http host allowed", tokenSrv.URL, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tokenHits = 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") == "" {
+					w.Header().Set("WWW-Authenticate", `Bearer realm="`+tc.realm+`",service="example",scope="repository:myapp:pull"`)
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Docker-Content-Digest", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+			}))
+			defer srv.Close()
+			c := New()
+			c.BaseURL = srv.URL
+			if tc.plain {
+				c.plainHTTP = map[string]bool{strings.TrimPrefix(tokenSrv.URL, "http://"): true}
+			}
+			c.Auth = MapAuth{"private-bearer.example.com": {Username: "alice", Password: "secret"}}
+			_, err := c.Resolve(context.Background(), Reference{Registry: "private-bearer.example.com", Repository: "myapp", Tag: "1.0"})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected the realm to be refused")
+				}
+				if tokenHits != 0 {
+					t.Fatalf("token server received %d request(s); credentials must not be sent", tokenHits)
+				}
+				return
+			}
+			if err != nil || tokenHits != 1 {
+				t.Fatalf("allowed realm: err=%v hits=%d", err, tokenHits)
+			}
+		})
 	}
 }

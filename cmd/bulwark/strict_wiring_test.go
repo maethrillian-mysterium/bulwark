@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/updater"
@@ -331,7 +332,7 @@ func TestCheckHealthWithFlag_PinnedTimeout(t *testing.T) {
 func TestSerializeScans(t *testing.T) {
 	var running, maxRunning int32
 	release := make(chan struct{})
-	scans := serializeScans(func(context.Context) error {
+	scans := serializeScans(func(context.Context, *api.ScanFilter) error {
 		n := atomic.AddInt32(&running, 1)
 		for {
 			m := atomic.LoadInt32(&maxRunning)

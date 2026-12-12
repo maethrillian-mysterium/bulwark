@@ -88,6 +88,11 @@ func TestPruneRetainedSnapshots_CycleRules(t *testing.T) {
 	if len(rec.destroyed) != 0 {
 		t.Fatalf("pruned in an outside-window cycle: %v", rec.destroyed)
 	}
+	// A per-image trigger (ApplyOnly) applies part of the fleet: no prune.
+	pruneRetainedSnapshots(context.Background(), scanCycleConfig{Apply: true, Updater: u, ApplyOnly: func(scanner.Result) bool { return true }}, res, slog.Default())
+	if len(rec.destroyed) != 0 {
+		t.Fatalf("pruned in a per-image cycle: %v", rec.destroyed)
+	}
 	pruneRetainedSnapshots(context.Background(), scanCycleConfig{Apply: true, Updater: u}, res, slog.Default())
 	if len(rec.destroyed) != 1 || rec.destroyed[0] != "snap-ok" {
 		t.Fatalf("destroyed = %v, want only snap-ok", rec.destroyed)
