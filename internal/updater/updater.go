@@ -739,6 +739,11 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 			// Not fatal on its own: a forced remove kills it anyway.
 			logger.Warn("updater: rollback: stop new failed; forcing removal", "new_id", newID, "err", err)
 		}
+		cancel()
+		// The forced remove gets its own deadline: a stop that waited out a
+		// grace period longer than the recovery budget must not leave the
+		// remove with an expired context.
+		ctx, cancel = context.WithTimeout(context.Background(), recoveryTimeout)
 		if err := u.Docker.RemoveContainer(ctx, newID, true); err != nil {
 			newGone = false
 			fail("remove new: %w", err)

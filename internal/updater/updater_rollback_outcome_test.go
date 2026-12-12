@@ -700,3 +700,47 @@ func TestOutcome_BackendRefusesRestore_RollbackFailedSentinelKept(t *testing.T) 
 		t.Errorf("snapshot destroyed after a refused restore: %v", snap.destroyed)
 	}
 }
+
+// slowStopDocker records the context of the rollback's stop of the new
+// container and the context of the forced remove that follows it.
+type slowStopDocker struct {
+	*outcomeDocker
+	stopCtx   context.Context
+	removeCtx context.Context
+}
+
+func (s *slowStopDocker) StopContainer(ctx context.Context, id string, t int) error {
+	if strings.HasPrefix(id, "new-") {
+		// A stop that waited out a grace period longer than the recovery
+		// budget: the docker client gives up when its context expires.
+		s.stopCtx = ctx
+		return fmt.Errorf("docker: POST /containers/%s/stop: timed out: %w", id, context.DeadlineExceeded)
+	}
+	return s.outcomeDocker.StopContainer(ctx, id, t)
+}
+
+func (s *slowStopDocker) RemoveContainer(ctx context.Context, id string, force bool) error {
+	if strings.HasPrefix(id, "new-") {
+		s.removeCtx = ctx
+	}
+	return s.outcomeDocker.RemoveContainer(ctx, id, force)
+}
+
+// U07: with no blanket client timeout, the rollback's stop of the new
+// container can use its whole recovery context. The forced remove that
+// follows must not inherit that (by then expired) context.
+func TestOutcome_RollbackRemoveNewHasItsOwnDeadline(t *testing.T) {
+	d := &slowStopDocker{outcomeDocker: newOutcomeDocker()}
+	d.healthTimeline = unhealthyAfterStart
+	res := fastUpdater(d).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeRolledBack)
+	if d.stopCtx == nil || d.removeCtx == nil {
+		t.Fatalf("rollback did not stop and remove the new container: ops %v", d.ops)
+	}
+	if d.removeCtx == d.stopCtx {
+		t.Fatal("forced remove reused the stop's context; a stop that used up its deadline would strand the new container")
+	}
+	if d.stopCtx.Err() == nil {
+		t.Error("stop context not released")
+	}
+}
