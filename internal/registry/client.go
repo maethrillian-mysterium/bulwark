@@ -238,6 +238,17 @@ func (c *Client) fetchBearerToken(ctx context.Context, host string, params map[s
 	if err != nil {
 		return "", fmt.Errorf("registry: parse realm: %w", err)
 	}
+	// Fail closed: credentials go only to an https realm, or to a plain_http
+	// host the operator listed. Any other scheme is refused outright.
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+	case "http":
+		if !c.isPlainHTTP(u.Host) {
+			return "", fmt.Errorf("registry: refusing cleartext token realm host %q: not in plain_http", u.Host)
+		}
+	default:
+		return "", fmt.Errorf("registry: refusing token realm with scheme %q", u.Scheme)
+	}
 	q := u.Query()
 	if s := params["service"]; s != "" {
 		q.Set("service", s)

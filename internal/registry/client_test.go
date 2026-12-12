@@ -128,6 +128,7 @@ func TestResolve_BearerChallenge(t *testing.T) {
 
 	c := New()
 	c.BaseURL = srv.URL
+	c.plainHTTP = map[string]bool{strings.TrimPrefix(srv.URL, "http://"): true} // the http token realm is the test server
 
 	ref := Reference{Registry: "registry.example.com", Repository: "library/nginx", Tag: "1.25"}
 	digest, err := c.Resolve(context.Background(), ref)
