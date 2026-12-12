@@ -16,6 +16,9 @@ type Container struct {
 	Status    string            // human-readable status, e.g. "Up 2 hours"
 	Labels    map[string]string // never nil; empty map when no labels
 	CreatedAt time.Time
+	// NetworkMode is HostConfig.NetworkMode from the list response; for a
+	// container sharing another's network it is "container:<parent id>".
+	NetworkMode string
 }
 
 // ComposeProject returns the Docker Compose project this container belongs to,

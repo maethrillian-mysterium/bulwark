@@ -235,11 +235,11 @@ func TestU10e_SignedPath(t *testing.T) {
 	})
 	t.Run("dry-run runs the signature check", func(t *testing.T) {
 		st, _ := store.Open(t.TempDir())
-		out := applyEligibleDryRun(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, &updater.Updater{}, st, quietLogger(), signingGate(true), nil)
+		out := applyEligibleDryRun(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, u10eUpdater(u10eStub(docker.HealthHealthy)), st, quietLogger(), signingGate(true), nil)
 		if !out["sonarr"].Success {
 			t.Fatalf("dry-run should list a verified signed update, got %+v", out)
 		}
-		out = applyEligibleDryRun(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, &updater.Updater{}, st, quietLogger(), signingGate(false), nil)
+		out = applyEligibleDryRun(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, u10eUpdater(u10eStub(docker.HealthHealthy)), st, quietLogger(), signingGate(false), nil)
 		if len(out) != 0 {
 			t.Fatalf("dry-run must not list an unverified unpinned update, got %+v", out)
 		}
