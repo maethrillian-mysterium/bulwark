@@ -352,14 +352,7 @@ Flags:`)
 		effective := loaded
 		effectiveClassifier := cfg
 		if configStore != nil {
-			// Without --config the dashboard settings layer onto the
-			// built-in defaults, the same base the settings API validates
-			// them against (a nil base here panicked the first scan).
-			base := loaded
-			if base == nil {
-				base = config.Defaults()
-			}
-			effective = base.WithUISettings(configStore.Settings().ToUISettings())
+			effective = withDashboardSettings(loaded, configStore)
 			effectiveClassifier = effective.ClassifierConfig()
 		}
 		// Health settings: push the merged health.* values onto the
@@ -561,7 +554,7 @@ Flags:`)
 				return
 			}
 			reloadSchedule(&schedMu, func() *config.Config {
-				return loaded.WithUISettings(configStore.Settings().ToUISettings())
+				return withDashboardSettings(loaded, configStore)
 			}, schedFlags, &activeSched, schedulerSetCron, logger)
 		},
 	}
@@ -788,13 +781,23 @@ func resolveSchedule(cfg *config.Config, cronFlagSet, intervalFlagSet bool, cron
 // resolveStartupSchedule resolves the schedule the daemon starts with from the
 // raw flag state, the file config and the dashboard (configstore) override.
 func resolveStartupSchedule(loaded *config.Config, cs *configstore.Store, f scheduleFlags) (string, time.Duration) {
-	if loaded == nil {
-		return f.cron, f.interval
+	return resolveSchedule(withDashboardSettings(loaded, cs), f.cronSet, f.intervalSet, f.cron, f.interval)
+}
+
+// withDashboardSettings layers the dashboard (configstore) settings onto the
+// file config. Without --config they layer onto the built-in defaults, the
+// same base the settings API validates them against; a nil base used to
+// drop them silently (schedule) or panic the first scan (classifier).
+// With no configstore it returns loaded unchanged.
+func withDashboardSettings(loaded *config.Config, cs *configstore.Store) *config.Config {
+	if cs == nil {
+		return loaded
 	}
-	if cs != nil {
-		loaded = loaded.WithUISettings(cs.Settings().ToUISettings())
+	base := loaded
+	if base == nil {
+		base = config.Defaults()
 	}
-	return resolveSchedule(loaded, f.cronSet, f.intervalSet, f.cron, f.interval)
+	return base.WithUISettings(cs.Settings().ToUISettings())
 }
 
 // scheduleFlags is the command-line schedule state captured at startup, so a

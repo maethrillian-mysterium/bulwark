@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/registry"
@@ -394,5 +396,34 @@ func TestRun_DataDirWithoutConfigScans(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("daemon did not shut down")
+	}
+}
+
+// Without --config, dashboard settings still apply: a dashboard cron drives
+// the startup schedule, and a dashboard snapshot backend is honoured (here
+// a broken one is refused) instead of being silently dropped.
+func TestRun_DashboardSettingsApplyWithoutConfig(t *testing.T) {
+	cs, err := configstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cron := "0 3 * * *"
+	backend := "proxmox" // no URL/token: refused when built
+	if err := cs.SetSettings(configstore.SettingsOverride{
+		Schedule:  &configstore.ScheduleOverride{CheckCron: &cron},
+		Snapshots: &configstore.SnapshotsOverride{Backend: &backend},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := resolveStartupSchedule(nil, cs, scheduleFlags{interval: 6 * time.Hour})
+	if got != cron {
+		t.Fatalf("startup cron = %q, want the dashboard's %q", got, cron)
+	}
+	// An explicit --scan-interval still pins the schedule.
+	if got, _ := resolveStartupSchedule(nil, cs, scheduleFlags{intervalSet: true, interval: time.Hour}); got != "" {
+		t.Fatalf("--scan-interval must win over the dashboard cron, got cron %q", got)
+	}
+	if _, err := buildSnapshotBackendStrict(nil, cs, slog.Default()); err == nil {
+		t.Fatal("a dashboard snapshot backend must be built (and here refused) without --config, not ignored")
 	}
 }
