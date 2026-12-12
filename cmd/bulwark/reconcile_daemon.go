@@ -28,7 +28,13 @@ func manifestClientFor(r api.DigestResolver, cfg *config.Config, logger *slog.Lo
 		return c
 	}
 	c := registry.New()
-	c.Auth = buildRegistryAuth(cfg, logger)
+	if err := configureRegistryClient(c, cfg, logger); err != nil {
+		// Unreachable after Config.Validate; fail closed to the default
+		// HTTPS-only client rather than guess.
+		logger.Error("registries: ignoring invalid plain_http/insecure_tls", "err", err)
+		c = registry.New()
+		c.Auth = buildRegistryAuth(cfg, logger)
+	}
 	return c
 }
 

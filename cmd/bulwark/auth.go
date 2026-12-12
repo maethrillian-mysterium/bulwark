@@ -60,6 +60,18 @@ func buildRegistryAuth(cfg *config.Config, logger *slog.Logger) registry.Authent
 	return registry.CompositeAuth{Auths: sources}
 }
 
+// configureRegistryClient applies the registries block to c: credentials, and
+// the explicitly named plain-HTTP / insecure-TLS hosts (one loud WARN each).
+// Config.Validate already rejected a bad list at load, so an error here is a
+// programming error and is returned to the caller.
+func configureRegistryClient(c *registry.Client, cfg *config.Config, logger *slog.Logger) error {
+	c.Auth = buildRegistryAuth(cfg, logger)
+	if cfg == nil {
+		return nil
+	}
+	return c.SetInsecure(cfg.Registries.PlainHTTP, cfg.Registries.InsecureTLS, logger)
+}
+
 // hooksRoot pulls the configured Hooks.HooksRoot from the loaded YAML, or
 // returns "" when no config was supplied. Centralised here so scan.go and
 // run.go don't drift apart.

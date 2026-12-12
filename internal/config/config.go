@@ -17,6 +17,7 @@ import (
 
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -85,6 +86,13 @@ type RegistriesConfig struct {
 	UseDockerConfig  bool                              `yaml:"use_docker_config"`
 	DockerConfigPath string                            `yaml:"docker_config_path"`
 	Hosts            map[string]RegistryHostCredential `yaml:"hosts"`
+	// PlainHTTP lists registries (bare host[:port], named explicitly) that
+	// Bulwark speaks plain HTTP to instead of HTTPS. InsecureTLS lists
+	// registries whose TLS certificate is not verified. Both default to empty
+	// (off); no wildcards; a host may appear in only one list; Docker Hub is
+	// refused. Each listed host is logged at WARN on startup.
+	PlainHTTP   []string `yaml:"plain_http"`
+	InsecureTLS []string `yaml:"insecure_tls"`
 }
 
 // RegistryHostCredential is a single host's static credentials. Either
@@ -106,7 +114,12 @@ type HooksConfig struct {
 
 type DockerConfig struct {
 	Host string `yaml:"host"`
-	TLS  struct {
+	// IncludeRestarting scans and manages containers whose Docker state is
+	// "restarting" (a crash loop). Default false: they are skipped, because a
+	// crash-looping container cannot pass the post-update health verify and an
+	// update is unlikely to be the cause or the cure (Watchtower parity).
+	IncludeRestarting bool `yaml:"include_restarting"`
+	TLS               struct {
 		Enabled bool   `yaml:"enabled"`
 		Cert    string `yaml:"cert"`
 		Key     string `yaml:"key"`
@@ -115,8 +128,12 @@ type DockerConfig struct {
 }
 
 type ScheduleConfig struct {
-	Check              string              `yaml:"check"`
-	ScanInterval       string              `yaml:"scan_interval"`
+	Check        string `yaml:"check"`
+	ScanInterval string `yaml:"scan_interval"`
+	// Jitter, when set, delays each SCHEDULED cycle by a random duration in
+	// [0, jitter] so a fleet of instances does not hit registries in lockstep.
+	// Empty means no delay. API and manual triggers are never delayed.
+	Jitter             string              `yaml:"jitter"`
 	MaintenanceWindows []MaintenanceWindow `yaml:"maintenance_windows"`
 }
 
@@ -222,6 +239,21 @@ type NotificationsConfig struct {
 	Shoutrrr      ShoutrrrConfig  `yaml:"shoutrrr"`
 	Generic       []GenericConfig `yaml:"generic"`
 	Digest        DigestConfig    `yaml:"digest"`
+	Deadman       DeadmanConfig   `yaml:"deadman"`
+}
+
+// DeadmanConfig is the dead-man ping: after every scan cycle Bulwark GETs URL
+// (cycle healthy) or FailURL (cycle broken; when empty nothing is sent, so the
+// missing success ping is the alarm). Broken means: listing containers failed,
+// every scanned container errored, an apply ended rollback_failed or
+// stop_failed_restored, the scan could not be recorded, or notifications were dispatched
+// but no channel delivered any (including an undelivered rollback/failure alert; no
+// configured notifier is not a failure). Both URLs embed a secret
+// token (healthchecks.io / Uptime Kuma push style): use ${VAR} / VAR_FILE
+// substitution and never commit them. They are never logged.
+type DeadmanConfig struct {
+	URL     string `yaml:"url"`
+	FailURL string `yaml:"fail_url"`
 }
 
 // NtfyConfig configures the ntfy push-notification integration. ServerURL
@@ -595,6 +627,12 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.validateCapture(); err != nil {
+		return err
+	}
+	if err := c.validateDeadman(); err != nil {
+		return err
+	}
+	if _, _, err := registry.NormalizeInsecureHosts(c.Registries.PlainHTTP, c.Registries.InsecureTLS); err != nil {
 		return err
 	}
 	if err := c.validateCooldown(); err != nil {

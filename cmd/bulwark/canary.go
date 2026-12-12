@@ -145,6 +145,9 @@ func canaryStatus(args []string, stdout, stderr io.Writer) error {
 			state = store.CanaryCandidate
 		}
 		fmt.Fprintf(stdout, "%-28s %-11s %s@%s\n", k, state, p.Ref, p.IndexDigest)
+		if state == store.CanaryCandidate || state == store.CanaryActive {
+			writePinReview(stdout, p)
+		}
 	}
 	return nil
 }
@@ -236,4 +239,29 @@ func canaryRollback(args []string, stdout, stderr io.Writer) error {
 	auditCanary(*dataDir, store.ActionCanaryRolledBack, key, rec, "rolled back; compose restored from backup")
 	fmt.Fprintf(stdout, "canary: %s rolled back — restored %s\n", key, rec.ComposePath)
 	return nil
+}
+
+// writePinReview prints the pre-filled review of a candidate/canary pin
+// (signature, scan, changelog) under its status line. Data that was never
+// recorded reads "unknown" / "not scanned" / "none recorded", never clean.
+func writePinReview(w io.Writer, p store.PinRecord) {
+	r := p.ReviewOrDefault()
+	sig := r.Signature
+	if r.SignatureDetail != "" {
+		sig += " (" + r.SignatureDetail + ")"
+	}
+	scan := r.ScanDisplay()
+	if r.BlockingVulns > 0 {
+		scan = fmt.Sprintf("%s (%d blocking, highest %s)", r.Scan, r.BlockingVulns, r.HighestSeverity)
+	}
+	changelog := r.Changelog
+	if r.ChangelogText != "" {
+		if changelog == store.ReviewChangelogNone || changelog == "" {
+			changelog = r.ChangelogText
+		} else {
+			changelog += " - " + r.ChangelogText
+		}
+	}
+	changelog = strings.Join(strings.Fields(changelog), " ")
+	fmt.Fprintf(w, "    review: signature: %s | scan: %s | changelog: %s\n", sig, scan, changelog)
 }

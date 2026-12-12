@@ -137,3 +137,31 @@ func TestAnyActive(t *testing.T) {
 		t.Error("AnyActive over no windows must be false")
 	}
 }
+
+func TestJitterEscapes(t *testing.T) {
+	w, err := ParseWindow("02:00", "04:00", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name   string
+		cron   string
+		jitter time.Duration
+		want   int
+	}{
+		{"fires at window start, jitter fits", "0 2 * * *", 30 * time.Minute, 0},
+		{"fires near window end, jitter passes it", "30 3 * * *", 45 * time.Minute, 7},
+		{"outside window is not reported", "0 12 * * *", 30 * time.Minute, 0},
+		{"no jitter", "30 3 * * *", 0, 0},
+	}
+	for _, tc := range cases {
+		c, err := ParseCron(tc.cron)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := JitterEscapes(c, []Window{w}, tc.jitter, from); len(got) != tc.want {
+			t.Errorf("%s: %d escapes, want %d", tc.name, len(got), tc.want)
+		}
+	}
+}
