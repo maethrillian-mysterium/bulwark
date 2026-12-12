@@ -31,9 +31,6 @@ type notImplementedKey struct {
 
 // notImplemented is THE list of keys that parse but have no consumer yet.
 var notImplemented = []notImplementedKey{
-	// Docker TLS: the client only speaks unix sockets and plain tcp today.
-	{"docker.tls", "TLS to the Docker API"},
-
 	// Per-container overrides: risk_override and the three hooks are consumed
 	// (scanner and cmd/bulwark/apply.go); these are not yet.
 	{"overrides.containers.*.schedule", "per-container schedule"},
