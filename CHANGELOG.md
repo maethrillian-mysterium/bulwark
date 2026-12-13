@@ -141,4 +141,4 @@ Read these before upgrading an existing deployment.
   gitleaks scoped to the tested ref, gosec and govulncheck on pull requests
   (#64, #72, #73).
 
-[1.0.0-rc.1]: https://github.com/ranklancer/bulwark/compare/ea92a3d...main
+[1.0.0-rc.1]: https://github.com/ranklancer/bulwark/compare/ea92a3d...v1.0.0-rc.1

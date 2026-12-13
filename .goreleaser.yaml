@@ -5,7 +5,8 @@
 # bundle over checksums.txt (and thus, transitively, every archive).
 #
 # Driven only by .github/workflows/release.yml. Tool versions (goreleaser,
-# syft, cosign) are pinned there. The workflow builds the React bundle before
+# syft, cosign) are pinned in release.yml and the local install-release-tools
+# action. The workflow builds the React bundle (web job) before
 # GoReleaser runs, so the binaries embed the real dashboard. See
 # docs/release/README.md for the process and the verification commands.
 version: 2
@@ -87,6 +88,7 @@ signs:
 # docs/release/notes/<tag>.md via --release-notes.
 release:
   draft: true
+  replace_existing_draft: true
   prerelease: auto
 
 snapshot:

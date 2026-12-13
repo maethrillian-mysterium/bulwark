@@ -2,21 +2,32 @@ name: release
 
 # Release pipeline. Jobs by trigger:
 #
-#   * push of a v* tag (release or release candidate):
+#   * push of a v* tag (release or release candidate; real pushes only, a
+#     workflow_dispatch can never take the tag path):
 #       preflight -> build-and-push (multi-arch GHCR image, cosign by digest,
 #                                    BuildKit SBOM + provenance, attestation)
 #                 -> binaries       (GoReleaser: linux amd64/arm64 archives,
 #                                    checksums.txt, CycloneDX SBOMs, cosign
 #                                    bundle, provenance attestation; creates a
 #                                    DRAFT GitHub release)
+#       web builds the dashboard bundle first, in a job with no id-token, and
+#       binaries downloads it.
 #   * push to main: build-and-push only; updates ghcr.io/<owner>/bulwark:main
-#     and :latest.
-#   * pull_request touching the release files, or workflow_dispatch from a
-#     branch: dry-run only. It builds, signs and verifies everything the real
-#     release produces, but pushes nothing to GHCR and creates no release.
+#     and :latest. Push events only: a manual dispatch never publishes.
+#   * pull_request touching the release files, or workflow_dispatch from main
+#     or a branch: web + dry-run only. It builds, signs and verifies
+#     everything the real release produces, but pushes nothing to GHCR,
+#     creates no release and makes no GitHub provenance attestation.
+#
+# Only GitHub-owned actions, docker/*, and sigstore/cosign-installer are
+# allowed by the repository's Actions policy. GoReleaser and syft are
+# therefore installed by the local composite action
+# .github/actions/install-release-tools (pinned versions and sha256).
 #
 # Operators in production should pin to a versioned tag, not :latest.
 # Process and verification commands: docs/release/README.md.
+# A pull request runs the release.yml of its own merge ref; that "cannot
+# publish" is a property of this reviewed file, not of pull requests in general.
 on:
   push:
     branches: [main]
@@ -48,7 +59,7 @@ jobs:
   # main, or a tag with no committed release notes, before anything is built.
   preflight:
     name: tag preflight
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -80,18 +91,61 @@ jobs:
           fi
           echo "preflight ok: $TAG at $SHA"
 
+  # Builds the React dashboard bundle that the image Dockerfile builds itself
+  # and the GoReleaser binaries embed. Kept in its own job with read-only
+  # permissions and no id-token, so npm lifecycle scripts never run in a job
+  # that can mint signatures or write to GHCR or releases. Runs for the same
+  # triggers as the jobs that consume it: tag pushes (binaries) and dry runs.
+  web:
+    name: web bundle
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+      || (github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository)
+      || (github.event_name == 'workflow_dispatch'
+        && !startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      # v6: package-manager-cache exists here (it does not in v4.4.0) and
+      # keeps npm's cache out of a job whose artifact feeds signed releases.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Build web bundle
+        run: |
+          set -euo pipefail
+          cd web
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Upload web bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: web-dist
+          path: internal/api/ui-react/dist
+          retention-days: 1
+          if-no-files-found: error
+
   build-and-push:
     name: build & push image
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Only main and v* tags may produce a signed, attested image. A manual
-    # dispatch from any other branch must not mint project-signed images.
-    # On a tag push the preflight must have passed; on main it is skipped.
+    # Only real pushes to main and v* tags may produce a signed, attested
+    # image; a manual dispatch (from any ref) never publishes. On a tag push
+    # the preflight must have passed; on main it is skipped.
     needs: preflight
     if: >-
       !cancelled()
-      && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped')
-      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+      && github.event_name == 'push'
+      && (needs.preflight.result == 'success'
+        || (needs.preflight.result == 'skipped' && github.ref == 'refs/heads/main'))
     permissions:
       contents: read
       packages: write       # push to GHCR
@@ -114,11 +168,13 @@ jobs:
           v="$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2 }' go.mod)"
           [ -n "$v" ] || { echo "::error::no toolchain line in go.mod" >&2; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
-      # The commit time, not the repository's updated_at (which is when the
-      # repo was last touched), so a rebuild of one commit stamps the same date.
+      # The commit time in UTC, not the repository's updated_at, so a rebuild
+      # of one commit stamps the same date. GoReleaser's .CommitDate renders
+      # the same format, so image and binaries agree.
       - name: Commit timestamp
         id: stamp
-        run: echo "date=$(git log -1 --format=%cI)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "date=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -182,7 +238,10 @@ jobs:
 
       # GitHub artifact attestation (Sigstore-backed, SLSA v1 build
       # provenance), verifiable with:
-      #   gh attestation verify oci://ghcr.io/<owner>/bulwark@<digest> -R <owner>/bulwark
+      #   gh attestation verify oci://ghcr.io/ranklancer/bulwark@<digest> \
+      #     -R ranklancer/bulwark \
+      #     --cert-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
+      # (needs `gh auth login`; --cert-identity pins the exact workflow and tag.)
       - name: Attest build provenance
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:
@@ -214,10 +273,12 @@ jobs:
   # in the dry-run job below.
   binaries:
     name: binaries & draft release
-    needs: preflight
+    needs: [preflight, web]
     if: >-
       !cancelled()
       && needs.preflight.result == 'success'
+      && needs.web.result == 'success'
+      && github.event_name == 'push'
       && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -225,6 +286,8 @@ jobs:
       contents: write       # create the draft release and upload assets
       id-token: write       # keyless cosign signing + provenance attestation
       attestations: write   # store the build provenance attestation
+    env:
+      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -236,45 +299,34 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      # The binary embeds the React dashboard. Build the real bundle first,
-      # as the Dockerfile does. The build rewrites the committed placeholder
-      # internal/api/ui-react/dist/index.html; skip-worktree hides that from
-      # GoReleaser's clean-tree check without touching the commit.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      # The binary embeds the React dashboard, built by the web job (no npm
+      # here: this job holds id-token). The download overwrites the committed
+      # placeholder internal/api/ui-react/dist/index.html; skip-worktree hides
+      # that from GoReleaser's clean-tree check without touching the commit.
+      - name: Download web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          node-version: "22"
-          package-manager-cache: false
-      - name: Build web bundle
-        run: |
-          set -euo pipefail
-          (cd web && npm ci --no-audit --no-fund && npm run build)
-          git update-index --skip-worktree internal/api/ui-react/dist/index.html
+          name: web-dist
+          path: internal/api/ui-react/dist
+      - name: Hide the replaced placeholder from the clean-tree check
+        run: git update-index --skip-worktree internal/api/ui-react/dist/index.html
 
-      - name: Install syft
-        id: syft
-        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          syft-version: v1.57.2
-      - name: Put syft on PATH
-        env:
-          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
-        run: dirname "$SYFT_CMD" >> "$GITHUB_PATH"
+      - name: Install GoReleaser and syft (pinned, checksum-verified)
+        uses: ./.github/actions/install-release-tools # zizmor: ignore[self-repository] `$/` syntax unverified for actionlint/runners
 
       # Same cosign as the image job (the installer's default release).
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: GoReleaser (draft release)
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          distribution: goreleaser
-          version: v2.20.6
-          args: release --clean --release-notes docs/release/notes/${{ github.ref_name }}.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: goreleaser release --clean --release-notes "docs/release/notes/${TAG}.md"
 
       # GitHub build provenance for each archive and the checksums file.
-      # Verify with: gh attestation verify <file> -R <owner>/bulwark
+      # Verify with (needs `gh auth login`):
+      #   gh attestation verify <file> -R ranklancer/bulwark \
+      #     --cert-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
       - name: Attest build provenance (archives + checksums)
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:
@@ -282,26 +334,26 @@ jobs:
             dist/*.tar.gz
             dist/checksums.txt
 
-  # Pull requests touching the release files, and manual dispatch from any
-  # branch that is not main or a tag. Proves the release machinery works
-  # before a tag exists: builds, signs and verifies binaries, SBOMs and a
-  # multi-arch image. It cannot publish: no packages or contents write, a
-  # throwaway registry on localhost, no GitHub release. Fork PRs are skipped
-  # because they get no OIDC token to sign with.
+  # Pull requests touching the release files, and manual dispatch from main
+  # or any branch (not a tag). Proves the release machinery works before a
+  # tag exists: builds, signs and verifies binaries, SBOMs and a multi-arch
+  # image. It cannot publish: no packages, contents or attestations write, a
+  # throwaway registry on localhost, no GitHub release, and no GitHub
+  # provenance attestation (unreviewed code must not get public provenance).
+  # Fork PRs are skipped because they get no OIDC token to sign with.
   dry-run:
     name: dry run (build, sign, verify)
+    needs: web
     if: >-
       (github.event_name == 'pull_request'
         && github.event.pull_request.head.repo.full_name == github.repository)
       || (github.event_name == 'workflow_dispatch'
-        && github.ref != 'refs/heads/main'
         && !startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
-      id-token: write       # keyless cosign signing + provenance attestation
-      attestations: write   # store the (throwaway) build provenance attestation
+      id-token: write       # keyless cosign signing
     services:
       registry:
         # Throwaway local registry; the dry run never touches GHCR.
@@ -324,26 +376,17 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      # Same web-bundle build as the binaries job (kept in step by hand).
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      # Same web-bundle handling as the binaries job (no npm in this job).
+      - name: Download web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          node-version: "22"
-          package-manager-cache: false
-      - name: Build web bundle
-        run: |
-          set -euo pipefail
-          (cd web && npm ci --no-audit --no-fund && npm run build)
-          git update-index --skip-worktree internal/api/ui-react/dist/index.html
+          name: web-dist
+          path: internal/api/ui-react/dist
+      - name: Hide the replaced placeholder from the clean-tree check
+        run: git update-index --skip-worktree internal/api/ui-react/dist/index.html
 
-      - name: Install syft
-        id: syft
-        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          syft-version: v1.57.2
-      - name: Put syft on PATH
-        env:
-          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
-        run: dirname "$SYFT_CMD" >> "$GITHUB_PATH"
+      - name: Install GoReleaser and syft (pinned, checksum-verified)
+        uses: ./.github/actions/install-release-tools # zizmor: ignore[self-repository] `$/` syntax unverified for actionlint/runners
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -351,11 +394,7 @@ jobs:
       # --snapshot builds everything, writes SBOMs and still signs (the sign
       # step is not skipped in snapshot mode); it only skips publishing.
       - name: GoReleaser snapshot (binaries, archives, SBOMs, signature)
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          distribution: goreleaser
-          version: v2.20.6
-          args: release --snapshot --clean
+        run: goreleaser release --snapshot --clean
 
       - name: Verify checksums signature (exact identity)
         working-directory: dist
@@ -394,30 +433,8 @@ jobs:
           echo "$out"
           grep -qF "bulwark ${version} " <<<"$out" || { echo "::error::version not stamped" >&2; exit 1; }
           grep -qF "commit ${commit}," <<<"$out" || { echo "::error::full commit not stamped" >&2; exit 1; }
-
-      - name: Attest build provenance (archives)
-        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
-        with:
-          subject-path: dist/*.tar.gz
-
-      - name: Verify provenance attestation (gh attestation verify)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          for f in dist/*.tar.gz; do
-            # The attestation can take a moment to become queryable.
-            ok=0
-            for attempt in 1 2 3 4 5 6; do
-              if gh attestation verify "$f" -R "$REPO" \
-                  --signer-workflow "${REPO}/.github/workflows/release.yml"; then
-                ok=1; break
-              fi
-              sleep 10
-            done
-            [ "$ok" -eq 1 ] || { echo "::error::attestation for $f did not verify" >&2; exit 1; }
-          done
+          date="$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)"
+          grep -qF "$date" <<<"$out" || { echo "::error::commit date not stamped (want $date)" >&2; exit 1; }
 
       # --- Image: same build as build-and-push, against localhost:5000. ---
       # Duplicated on purpose: the real job pushes to GHCR and must not share
@@ -429,11 +446,18 @@ jobs:
           [ -n "$v" ] || { echo "::error::no toolchain line in go.mod" >&2; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
-      - name: Commit timestamp
+      # Same UTC commit date as the release job, and the snapshot version
+      # GoReleaser just computed (dist/metadata.json), so image and binary
+      # stamps can be compared directly.
+      - name: Commit timestamp and snapshot version
         id: stamp
         run: |
-          echo "date=$(git log -1 --format=%cI)" >> "$GITHUB_OUTPUT"
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          {
+            echo "date=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "version=$(jq -r .version dist/metadata.json)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -452,7 +476,7 @@ jobs:
           tags: localhost:5000/bulwark:dryrun
           build-args: |
             GO_VERSION=${{ steps.gover.outputs.version }}
-            VERSION=0.0.0-dryrun
+            VERSION=${{ steps.stamp.outputs.version }}
             COMMIT=${{ steps.stamp.outputs.commit }}
             DATE=${{ steps.stamp.outputs.date }}
           no-cache: true
@@ -477,6 +501,8 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           COMMIT: ${{ steps.stamp.outputs.commit }}
+          VERSION: ${{ steps.stamp.outputs.version }}
+          BUILD_DATE: ${{ steps.stamp.outputs.date }}
         run: |
           set -euo pipefail
           ref="localhost:5000/bulwark@${DIGEST}"
@@ -484,8 +510,9 @@ jobs:
           jq -e '(."linux/amd64" | length) > 0 and (."linux/arm64" | length) > 0' sbom.json > /dev/null
           out="$(docker run --rm "$ref" version)"
           echo "$out"
-          grep -qF "bulwark 0.0.0-dryrun " <<<"$out" || { echo "::error::image version not stamped" >&2; exit 1; }
+          grep -qF "bulwark ${VERSION} " <<<"$out" || { echo "::error::image version not stamped" >&2; exit 1; }
           grep -qF "commit ${COMMIT}," <<<"$out" || { echo "::error::image commit not stamped" >&2; exit 1; }
+          grep -qF "${BUILD_DATE}" <<<"$out" || { echo "::error::image date not stamped" >&2; exit 1; }
 
       - name: Upload dry-run artifacts
         if: ${{ !cancelled() }}
