@@ -50,7 +50,7 @@ func enableCrashSafety(ctx context.Context, u *updater.Updater, dataDir string, 
 // failure to run recovery at all is logged; the daemon still starts, and
 // later updates of an affected container fail on the name clash rather than
 // guess.
-func runStartupRecovery(ctx context.Context, u *updater.Updater, lister updater.ContainerLister, st *store.Store, bus *api.EventBus, dispatch func(context.Context, []notifier.Event) []notifier.DispatchResult, logger *slog.Logger) []updater.Recovery {
+func runStartupRecovery(ctx context.Context, u *updater.Updater, lister updater.ContainerLister, st *store.Store, bus *api.EventBus, dispatch func(context.Context, []notifier.Event) []notifier.DispatchResult, metrics *api.Metrics, logger *slog.Logger) []updater.Recovery {
 	if u == nil {
 		return nil
 	}
@@ -82,6 +82,7 @@ func runStartupRecovery(ctx context.Context, u *updater.Updater, lister updater.
 			ev.Action = store.ActionAppliedFailed
 		}
 		st.Audit(ev)
+		metrics.IncApply(recoveryMetricOutcome(r.Action))
 		bus.Publish(api.Event{Type: liveType, Container: r.Container, Image: r.OldImage, Detail: line})
 		events = append(events, notifier.Event{
 			Container:   r.Container,
@@ -101,6 +102,18 @@ func runStartupRecovery(ctx context.Context, u *updater.Updater, lister updater.
 		cancel()
 	}
 	return recs
+}
+
+// recoveryMetricOutcome maps a recovery action to the /metrics apply outcome
+// vocabulary shared with normal applies.
+func recoveryMetricOutcome(a updater.RecoveryAction) string {
+	switch a {
+	case updater.RecoveryCompleted:
+		return "success"
+	case updater.RecoveryRolledBack:
+		return "rolled_back"
+	}
+	return "failed"
 }
 
 // recoveryLine is the one-line, channel-safe description of a recovery.

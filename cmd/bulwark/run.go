@@ -321,6 +321,7 @@ Flags:`)
 	// Shared metrics instance so scan/apply/verdict counters and the HTTP
 	// /metrics endpoint observe the same counters.
 	metrics := api.NewMetrics()
+	metrics.SetAuditErrorSource(store.AuditWriteErrors)
 
 	// Deploy-time trust gate. Built once. With --apply it is on unless the
 	// config says verify.enabled: false (decision C: scan every update);
@@ -504,7 +505,8 @@ Flags:`)
 		if deps.Now != nil {
 			when = deps.Now().UTC()
 		}
-		flushDigest(ctx, digestBuf, dispatcher, st, when, logger)
+		fr := flushDigest(ctx, digestBuf, dispatcher, st, when, logger)
+		countDispatch(metrics, dispatcher, fr.Dispatch)
 		return nil
 	}
 
@@ -680,7 +682,7 @@ Flags:`)
 	// container. It holds the apply lock, so it cannot touch an update a
 	// `scan --apply` sharing the data directory is running.
 	if upd != nil && !*dryRun {
-		runStartupRecovery(ctx, upd, dockerLister(dockerClient), st, eventBus, notifierRegistry.Dispatcher().Dispatch, logger)
+		runStartupRecovery(ctx, upd, dockerLister(dockerClient), st, eventBus, notifierRegistry.Dispatcher().Dispatch, metrics, logger)
 	}
 
 	// --- Run scheduler + HTTP server in parallel ------------------------

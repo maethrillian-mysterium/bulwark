@@ -254,7 +254,7 @@ Flags:`)
 		// Recover only with a data directory: its lock is what keeps this
 		// one-shot run off an update the daemon is running.
 		if *dataDir != "" && !*dryRun {
-			runStartupRecovery(context.Background(), upd, dockerLister(dockerClient), st, nil, dispatcher.Dispatch, logger)
+			runStartupRecovery(context.Background(), upd, dockerLister(dockerClient), st, nil, dispatcher.Dispatch, nil, logger)
 		}
 	}
 

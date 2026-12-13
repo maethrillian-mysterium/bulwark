@@ -197,6 +197,12 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 	applyCtx := withScanStart(ctx, time.Now())
 	results, err := cfg.Scanner.Scan(ctx, cfg.All)
 	if err != nil {
+		res.FinishedAt = now()
+		cfg.Store.Audit(store.AuditEvent{
+			Action: store.ActionScanRecorded,
+			Note:   "scan failed",
+			Detail: fmt.Sprintf("errored=true duration_ms=%d", res.FinishedAt.Sub(res.StartedAt).Milliseconds()),
+		})
 		return res, err
 	}
 	res.Results = results
@@ -309,6 +315,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 				res.Dispatch = cfg.Dispatcher.Dispatch(dctx, toDispatch)
 				cancel()
 				markSentEvents(cfg.Store, withoutInterrupted(toDispatch, res.Applies), res.Dispatch, res.FinishedAt, logger)
+				countDispatch(cfg.Metrics, cfg.Dispatcher, res.Dispatch)
 			}
 		}
 	}
@@ -325,6 +332,13 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		}
 	}
 
+	cfg.Metrics.IncScan()
+	cfg.Store.Audit(store.AuditEvent{
+		Action: store.ActionScanRecorded,
+		Note:   scanID,
+		Detail: scanAuditDetail(res),
+	})
+
 	cfg.Events.Publish(api.Event{
 		Type:   api.EventScanCompleted,
 		ScanID: scanID,
@@ -335,6 +349,92 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 	cleanupSupersededImages(ctx, cfg, res, logger)
 
 	return res, nil
+}
+
+// scanAuditDetail is the audit detail of a completed scan: counts by
+// classification, per-container scan errors, notification failures and the
+// duration. Counts only, never registry error text or channel names.
+func scanAuditDetail(res scanCycleResult) string {
+	var scanned, skipped, errored, pending, breaking, review, safe int
+	for _, r := range res.Results {
+		switch {
+		case r.Skipped:
+			skipped++
+			continue
+		case r.Err != nil:
+			errored++
+			continue
+		}
+		scanned++
+		if !r.HasUpdate() || r.Assessment == nil {
+			continue
+		}
+		pending++
+		switch r.Assessment.Level.String() {
+		case "breaking":
+			breaking++
+		case "review":
+			review++
+		case "safe":
+			safe++
+		}
+	}
+	dispatchErrs := 0
+	for _, d := range res.Dispatch {
+		if d.Err != nil {
+			dispatchErrs++
+		}
+	}
+	return fmt.Sprintf("errored=%t containers=%d scanned=%d skipped=%d scan_errors=%d pending=%d breaking=%d review=%d safe=%d dispatch_errors=%d duration_ms=%d",
+		errored > 0 || res.RecordErr != nil, len(res.Results), scanned, skipped, errored, pending, breaking, review, safe, dispatchErrs,
+		res.FinishedAt.Sub(res.StartedAt).Milliseconds())
+}
+
+// countDispatch feeds the /metrics dispatch counters: one count per channel
+// that was actually handed events. The label is the channel's kind (ntfy,
+// slack, ...), never its operator-chosen name or URL, so cardinality stays
+// bounded. nil-safe.
+func countDispatch(m *api.Metrics, d *notifier.Dispatcher, results []notifier.DispatchResult) {
+	if m == nil {
+		return
+	}
+	kinds := map[string]string{}
+	for _, n := range d.Notifiers() {
+		kinds[n.Name()] = notifierKind(n)
+	}
+	for _, r := range results {
+		if r.Sent == 0 {
+			continue
+		}
+		kind, ok := kinds[r.Notifier]
+		if !ok {
+			kind = "unknown"
+		}
+		m.IncDispatch(kind, r.Err != nil)
+	}
+}
+
+// notifierKind maps a notifier to a fixed channel-type label.
+func notifierKind(n notifier.Notifier) string {
+	switch v := n.(type) {
+	case *notifier.DiscordNotifier:
+		return "discord"
+	case *notifier.HomeAssistantNotifier:
+		return "homeassistant"
+	case *notifier.GenericNotifier:
+		return "generic"
+	case *notifier.SlackNotifier:
+		return "slack"
+	case *notifier.TeamsNotifier:
+		return "teams"
+	case *notifier.NtfyNotifier:
+		return "ntfy"
+	case *notifier.SMTPNotifier:
+		return "smtp"
+	case *notifier.ShoutrrrChannel:
+		return "shoutrrr:" + v.Service()
+	}
+	return "unknown"
 }
 
 // scanCompletionDetail summarises the cycle's outcome as a one-line
