@@ -1,0 +1,301 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ranklancer/bulwark/internal/api"
+	"github.com/ranklancer/bulwark/internal/classifier"
+	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/scanner"
+	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/ranklancer/bulwark/internal/updater"
+)
+
+// A manual (API or dashboard) cycle in flight at shutdown: Drain cancels its
+// context, so it starts no further update, and does not return until the
+// cycle has.
+func TestSerializedScans_DrainCancelsAndWaitsForManualCycle(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var sawCancel atomic.Bool
+	scans := serializeScans(func(ctx context.Context, _ *api.ScanFilter) error {
+		close(started)
+		<-ctx.Done()
+		sawCancel.Store(true)
+		<-release // an update past its stop runs on to its own deadline
+		return ctx.Err()
+	})
+	cycleDone := make(chan error, 1)
+	// The API handler runs the trigger on a background context of its own.
+	go func() { cycleDone <- scans.TryRun(context.Background()) }()
+	<-started
+
+	drained := make(chan struct{})
+	go func() { scans.Drain(); close(drained) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for !sawCancel.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("Drain did not cancel the running manual cycle")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-drained:
+		t.Fatal("Drain returned while the manual cycle was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Drain did not return after the cycle finished")
+	}
+	if err := <-cycleDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cycle error = %v, want context.Canceled", err)
+	}
+}
+
+// After shutdown began no cycle starts, whichever way it is triggered.
+func TestSerializedScans_NoCycleStartsAfterDrain(t *testing.T) {
+	var calls atomic.Int32
+	scans := serializeScans(func(context.Context, *api.ScanFilter) error {
+		calls.Add(1)
+		return nil
+	})
+	scans.Drain() // nothing running: returns at once
+	scans.Drain() // idempotent
+	if err := scans.TryRun(context.Background()); !errors.Is(err, errShuttingDown) {
+		t.Fatalf("TryRun after Drain = %v, want errShuttingDown", err)
+	}
+	if err := scans.TryRunFiltered(context.Background(), api.ScanFilter{}); !errors.Is(err, errShuttingDown) {
+		t.Fatalf("TryRunFiltered after Drain = %v, want errShuttingDown", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := scans.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run after Drain = %v, want it to wait out its context", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("job ran %d times after Drain", n)
+	}
+	if !scans.Running() {
+		t.Fatal("Drain must keep the cycle lock for good")
+	}
+}
+
+// A trigger that won the lock in the instant shutdown began never runs its job.
+func TestSerializedScans_LockWonDuringDrainSkipsJob(t *testing.T) {
+	var calls atomic.Int32
+	scans := serializeScans(func(context.Context, *api.ScanFilter) error {
+		calls.Add(1)
+		return nil
+	})
+	scans.sem <- struct{}{} // the trigger won the lock...
+	scans.endLife()         // ...as shutdown began
+	if err := scans.runHeld(context.Background(), nil); !errors.Is(err, errShuttingDown) {
+		t.Fatalf("runHeld = %v, want errShuttingDown", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("job ran after shutdown began")
+	}
+	if scans.Running() {
+		t.Fatal("runHeld must release the lock it was handed")
+	}
+}
+
+// stopGateDocker blocks the first StopContainer until released, so a test can
+// begin shutdown while an update is in flight.
+type stopGateDocker struct {
+	*stubUpdaterDocker
+	once     sync.Once
+	stopping chan struct{}
+	release  chan struct{}
+}
+
+func (d *stopGateDocker) StopContainer(ctx context.Context, id string, t int) error {
+	d.once.Do(func() {
+		close(d.stopping)
+		<-d.release
+	})
+	return d.stubUpdaterDocker.StopContainer(ctx, id, t)
+}
+
+// End to end through the real cycle and updater: shutdown during a manual
+// cycle finishes the update that is stopping its container, starts none of
+// the others, and Drain returns only after the update is done.
+func TestSerializedScans_DrainFinishesInFlightUpdateAndStartsNoOther(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	fd := &fakeDocker{
+		containers: []docker.Container{
+			{ID: "id-s", Name: "sonarr", Image: "registry.example.com/acme/sonarr:4.0.10", ImageID: "sha256:ls", Labels: map[string]string{}},
+			{ID: "id-r", Name: "radarr", Image: "registry.example.com/acme/radarr:5.1.0", ImageID: "sha256:lr", Labels: map[string]string{}},
+		},
+		images: map[string]*docker.ImageInspect{
+			"sha256:ls": {RepoDigests: []string{"registry.example.com/acme/sonarr@sha256:old1"}},
+			"sha256:lr": {RepoDigests: []string{"registry.example.com/acme/radarr@sha256:old2"}},
+		},
+	}
+	fr := &fakeRegistry{digests: map[string]string{
+		"registry.example.com/acme/sonarr:4.0.10": "sha256:new1",
+		"registry.example.com/acme/radarr:5.1.0":  "sha256:new2",
+	}}
+	pinAll(t, st, fd, fr)
+	mk := func(id, name, img string) *docker.ContainerInspect {
+		return &docker.ContainerInspect{
+			ID: id, Name: "/" + name, Image: "sha256:old", ImageRef: img, Running: true,
+			Config:          json.RawMessage(`{"Image":"` + img + `"}`),
+			HostConfig:      json.RawMessage(`{}`),
+			NetworkSettings: json.RawMessage(`{"Networks":{"n":{}}}`),
+		}
+	}
+	stub := &stubUpdaterDocker{
+		startupHealth: docker.HealthHealthy,
+		containers: map[string]*docker.ContainerInspect{
+			"id-s": mk("id-s", "sonarr", "registry.example.com/acme/sonarr:4.0.10"),
+			"id-r": mk("id-r", "radarr", "registry.example.com/acme/radarr:5.1.0"),
+		},
+	}
+	gate := &stopGateDocker{stubUpdaterDocker: stub, stopping: make(chan struct{}), release: make(chan struct{})}
+	upd := &updater.Updater{Docker: gate, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+	cfg := config.Defaults()
+	cfg.Snapshots.Backend = "none"
+	cfg.Snapshots.AllowApplyWithoutBackend = true
+
+	var applies map[string]applyOutcome
+	scans := serializeScans(func(ctx context.Context, only *api.ScanFilter) error {
+		res, err := runScanCycle(ctx, scanCycleConfig{
+			Scanner: &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg},
+			Store:   st,
+			Updater: upd,
+			Apply:   true,
+			Gate:    scanGate(),
+			Now:     time.Now,
+		})
+		applies = res.Applies
+		return err
+	})
+	cycleDone := make(chan error, 1)
+	go func() { cycleDone <- scans.TryRun(context.Background()) }()
+	select {
+	case <-gate.stopping:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first update never reached its stop")
+	}
+
+	drained := make(chan struct{})
+	go func() { scans.Drain(); close(drained) }()
+	select {
+	case <-drained:
+		t.Fatal("Drain returned while an update was stopping its container")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(gate.release)
+	select {
+	case <-drained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Drain did not return after the in-flight update finished")
+	}
+	<-cycleDone
+
+	if n := atomic.LoadInt32(&stub.stops); n != 1 {
+		t.Fatalf("stops = %d, want 1: shutdown must not start the second update", n)
+	}
+	if n := atomic.LoadInt32(&stub.creates); n != 1 {
+		t.Fatalf("creates = %d, want 1: the in-flight update must be finished, not abandoned", n)
+	}
+	applied := 0
+	for _, a := range applies {
+		if a.Success && a.Outcome == updater.OutcomeApplied {
+			applied++
+		}
+	}
+	if applied != 1 {
+		t.Fatalf("applied updates = %d, want exactly the in-flight one; applies %+v", applied, applies)
+	}
+}
+
+// blockingListDocker blocks the first ListContainers (ignoring its context,
+// as an update past its stop does) until released, and records that context.
+type blockingListDocker struct {
+	runTestDocker
+	listing  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+	cycleCtx atomic.Value // context.Context
+}
+
+func (d *blockingListDocker) ListContainers(ctx context.Context, all bool) ([]docker.Container, error) {
+	d.once.Do(func() {
+		d.cycleCtx.Store(ctx)
+		close(d.listing)
+		<-d.release
+	})
+	return d.runTestDocker.ListContainers(ctx, all)
+}
+
+// The daemon does not exit while a cycle started from the API is in flight,
+// and that cycle sees the shutdown. Before the drain, `run` returned as soon
+// as the scheduler and HTTP server stopped, cutting the cycle off.
+func TestRun_ShutdownWaitsForAPITriggeredCycle(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dk := &blockingListDocker{listing: make(chan struct{}), release: make(chan struct{})}
+	reg := &runTestRegistry{digestForTag: map[string]string{}}
+	addr := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	var stdout, stderr bytes.Buffer
+	go func() {
+		done <- cmdRunWith([]string{"--listen", addr, "--data-dir", dataDir, "--scan-interval", "1h", "--no-initial-scan", "--no-fetch-notes"},
+			&stdout, &stderr, runDeps{Docker: dk, Registry: reg, Store: st, Ctx: ctx})
+	}()
+	waitForReady(t, addr)
+
+	resp, err := http.Post("http://"+addr+"/api/v1/scans", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /api/v1/scans = %d, want 202", resp.StatusCode)
+	}
+	select {
+	case <-dk.listing:
+	case <-time.After(5 * time.Second):
+		close(dk.release)
+		t.Fatal("the API-triggered cycle never started")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		close(dk.release)
+		t.Fatalf("run returned (%v) while the API-triggered cycle was in flight", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if c, _ := dk.cycleCtx.Load().(context.Context); c == nil || c.Err() == nil {
+		close(dk.release)
+		t.Fatal("shutdown did not cancel the API-triggered cycle's context")
+	}
+	close(dk.release)
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("run returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not exit after the cycle finished")
+	}
+}
