@@ -52,7 +52,7 @@ Read these before upgrading an existing deployment.
   `apply.lock`, `failed-applies.json`, `first-seen.json`, `image-cleanup.json`,
   `snapshot-retention.json` and `stack-holds.json`. Run `scan --apply` by hand
   only with the daemon's own `--data-dir`, or it will not see these.
-- **Bulwark never updates its own container by default.**
+- **Bulwark never updates its own container.**
 
 ### Added
 

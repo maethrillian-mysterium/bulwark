@@ -94,8 +94,13 @@ release:
 snapshot:
   version_template: '{{ incpatch .Version }}-dryrun+{{ .ShortCommit }}'
 
-# Release notes are hand-written and passed with --release-notes, which
-# bypasses changelog generation anyway; disabled so snapshot runs make no
-# GitHub API calls.
-changelog:
-  disable: true
+# No changelog: block. The release notes are hand-written and passed with
+# --release-notes, which replaces the generated changelog: with a notes file
+# set, GoReleaser's changelog step only loads the file and makes no git or
+# GitHub API call. (changelog.disable would skip that step and leave the
+# release body empty.)
+
+git:
+  # A tag with a "-" suffix (v1.0.0-rc.1) is a prerelease; a final v1.0.0 on
+  # the same commit is still selected by GORELEASER_CURRENT_TAG in the workflow.
+  prerelease_suffix: "-"

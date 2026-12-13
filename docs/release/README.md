@@ -20,7 +20,16 @@ Each archive holds the `bulwark` binary (with the web dashboard embedded),
 full commit SHA and the commit date.
 
 Tag pushes (`v1.2.3` or `v1.2.3-rc.1`) produce all of the above. Pushes to
-`main` update only the `:main` and `:latest` image tags.
+`main` update only the `:main` and `:latest` image tags. Image tags per event:
+
+| Event | Image tags |
+|---|---|
+| Push to `main` | `main`, `latest` |
+| Release candidate tag `v1.0.0-rc.1` | `1.0.0-rc.1`, `v1.0.0-rc.1` |
+| Stable tag `v1.0.0` | `1.0.0`, `1.0`, `v1.0.0` |
+
+`:latest` always means the tip of `main`, never a release; `:1.0` floats over
+the patch releases of a stable minor line. Pin production to a versioned tag.
 
 ## The workflow
 
@@ -28,7 +37,7 @@ Tag pushes (`v1.2.3` or `v1.2.3-rc.1`) produce all of the above. Pushes to
 |---|---|
 | Push of a `v*` tag (a real push only) | `preflight`, then `build-and-push` (image) and, after `web`, `binaries` (archives and a **draft** GitHub release) |
 | Push to `main` | `build-and-push` |
-| Pull request touching `release.yml`, `.goreleaser.yaml`, `Dockerfile` or `go.mod` | `web`, then `dry-run` (same-repository PRs only; forks get no OIDC token) |
+| Pull request touching `release.yml`, `.goreleaser.yaml`, the `install-release-tools` action, `Dockerfile`, `go.mod`, `web/package.json` or `web/package-lock.json` | `web`, then `dry-run` (same-repository PRs only; forks get no OIDC token) |
 | `workflow_dispatch` from `main` or a branch (not a tag) | `web`, then `dry-run` |
 
 A `workflow_dispatch` never publishes: `preflight`, `build-and-push` and
@@ -37,7 +46,9 @@ cannot republish a tag or move `:main`/`:latest`.
 
 The `web` job builds the dashboard bundle with only `contents: read` and no
 OIDC token, and uploads it as an artifact; `binaries` and `dry-run` download it.
-No job that can sign or publish runs npm. Only GitHub-owned actions, `docker/*`
+No job holding the OIDC token runs npm on the runner. (The image build runs
+`npm ci` inside BuildKit, which has no access to the runner environment or the
+OIDC request token.) Only GitHub-owned actions, `docker/*`
 and `sigstore/cosign-installer` are used (the repository's Actions allow-list);
 GoReleaser and syft are installed by the local composite action
 `.github/actions/install-release-tools`, which verifies each tarball against a
@@ -45,7 +56,9 @@ sha256 hard-coded in the action.
 
 `preflight` refuses a tag that is not `vMAJOR.MINOR.PATCH` or
 `vMAJOR.MINOR.PATCH-rc.N`, whose commit is not an ancestor of `origin/main`,
-or that has no `docs/release/notes/<tag>.md`.
+or that has no `docs/release/notes/<tag>.md`. This guards against maintainer
+mistakes only: whoever can push a tag controls the `release.yml` at that tag, so
+the [tag ruleset](#tag-ruleset-maintainer-one-time) is the real control.
 
 ## The dry run
 

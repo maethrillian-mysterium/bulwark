@@ -37,18 +37,23 @@ on:
     paths:
       - .github/workflows/release.yml
       - .goreleaser.yaml
+      - .github/actions/install-release-tools/**
       - Dockerfile
       - go.mod
+      - web/package.json
+      - web/package-lock.json
 
 # Nothing at the top level; the publishing job asks for exactly what it uses.
 permissions: {}
 
 # A newer main push supersedes an older one: cancel it, since the newer run
-# re-pushes and re-signs :main/:latest. Tag runs are never cancelled (each
-# tag is its own group, and a release build must finish).
+# re-pushes and re-signs :main/:latest. Only a push to main cancels, and the
+# event is part of the group, so a manual dry-run dispatch on main can neither
+# cancel nor be cancelled by a main publish. Tag runs are never cancelled
+# (each tag is its own group, and a release build must finish).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 env:
   REGISTRY: ghcr.io
@@ -93,9 +98,11 @@ jobs:
 
   # Builds the React dashboard bundle that the image Dockerfile builds itself
   # and the GoReleaser binaries embed. Kept in its own job with read-only
-  # permissions and no id-token, so npm lifecycle scripts never run in a job
-  # that can mint signatures or write to GHCR or releases. Runs for the same
-  # triggers as the jobs that consume it: tag pushes (binaries) and dry runs.
+  # permissions and no id-token, so npm lifecycle scripts never run on the
+  # runner in any job that holds the OIDC token. The image build also runs
+  # `npm ci`, but inside BuildKit, which has no access to the runner's
+  # environment or the OIDC request token. Runs for the same triggers as the
+  # jobs that consume it: tag pushes (binaries) and dry runs.
   web:
     name: web bundle
     if: >-
@@ -178,6 +185,9 @@ jobs:
 
       - name: Set up Docker buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # BuildKit pinned by index digest (v0.35.2), not the floating default.
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -186,15 +196,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # docker/metadata-action handles tag inference: semver from the
-      # git ref for "v*" tags, plus :latest only when the push is to
-      # the default branch (main). The is_default_branch guard keeps a
-      # tag push from also moving :latest.
+      # docker/metadata-action handles tag inference. flavor latest=false
+      # turns off its automatic :latest on stable tags; :latest is set only by
+      # the explicit raw entry on the default branch (main), so :latest means
+      # main. Tags per event:
+      #   push to main:  main, latest
+      #   v1.0.0-rc.1:   1.0.0-rc.1, v1.0.0-rc.1   (no :1.0, no :latest)
+      #   v1.0.0:        1.0.0, 1.0, v1.0.0        (:1.0 floats over patch releases)
       - name: Compute image metadata
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
           tags: |
             type=ref,event=branch
             type=ref,event=tag
@@ -232,8 +247,9 @@ jobs:
           # public repos.
           no-cache: true
           # BuildKit SBOM + max-mode SLSA provenance, attached to the image
-          # index as attestation manifests.
-          sbom: true
+          # index as attestation manifests. The scanner image is pinned by
+          # digest (docker/buildkit-syft-scanner 1.13.0, the stable-1 line).
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           provenance: mode=max
 
       # GitHub artifact attestation (Sigstore-backed, SLSA v1 build
@@ -288,6 +304,9 @@ jobs:
       attestations: write   # store the build provenance attestation
     env:
       TAG: ${{ github.ref_name }}
+      # Pin GoReleaser to the pushed tag, so a final v1.0.0 on the same commit
+      # as v1.0.0-rc.1 builds 1.0.0, not the rc.
+      GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -310,6 +329,13 @@ jobs:
           path: internal/api/ui-react/dist
       - name: Hide the replaced placeholder from the clean-tree check
         run: git update-index --skip-worktree internal/api/ui-react/dist/index.html
+      - name: Assert a clean working tree
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree is not clean after the web bundle download; GoReleaser would refuse or build a dirty version" >&2
+            git status --porcelain >&2
+            exit 1
+          fi
 
       - name: Install GoReleaser and syft (pinned, checksum-verified)
         uses: ./.github/actions/install-release-tools # zizmor: ignore[self-repository] `$/` syntax unverified for actionlint/runners
@@ -384,6 +410,13 @@ jobs:
           path: internal/api/ui-react/dist
       - name: Hide the replaced placeholder from the clean-tree check
         run: git update-index --skip-worktree internal/api/ui-react/dist/index.html
+      - name: Assert a clean working tree
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::working tree is not clean after the web bundle download; GoReleaser would refuse or build a dirty version" >&2
+            git status --porcelain >&2
+            exit 1
+          fi
 
       - name: Install GoReleaser and syft (pinned, checksum-verified)
         uses: ./.github/actions/install-release-tools # zizmor: ignore[self-repository] `$/` syntax unverified for actionlint/runners
@@ -462,9 +495,12 @@ jobs:
       - name: Set up Docker buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
-          # Lets the BuildKit container push to the registry service on the
-          # runner's localhost:5000.
-          driver-opts: network=host
+          # network=host lets the BuildKit container push to the registry
+          # service on the runner's localhost:5000. BuildKit is pinned by
+          # index digest (v0.35.2), as in build-and-push.
+          driver-opts: |
+            network=host
+            image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Build and push (local registry)
         id: build
@@ -480,7 +516,7 @@ jobs:
             COMMIT=${{ steps.stamp.outputs.commit }}
             DATE=${{ steps.stamp.outputs.date }}
           no-cache: true
-          sbom: true
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           provenance: mode=max
 
       - name: Sign image (keyless, by digest)
@@ -497,7 +533,7 @@ jobs:
             --certificate-oidc-issuer "$OIDC_ISSUER" \
             "localhost:5000/bulwark@${DIGEST}" > /dev/null
 
-      - name: Verify image SBOM attestation and stamping
+      - name: Verify image SBOM and provenance attestations and stamping
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           COMMIT: ${{ steps.stamp.outputs.commit }}
@@ -508,6 +544,9 @@ jobs:
           ref="localhost:5000/bulwark@${DIGEST}"
           docker buildx imagetools inspect "$ref" --format '{{ json .SBOM }}' > sbom.json
           jq -e '(."linux/amd64" | length) > 0 and (."linux/arm64" | length) > 0' sbom.json > /dev/null
+          docker buildx imagetools inspect "$ref" --format '{{ json .Provenance }}' > provenance.json
+          jq -e '(."linux/amd64" | length) > 0 and (."linux/arm64" | length) > 0' provenance.json > /dev/null \
+            || { echo "::error::provenance attestation missing for a platform" >&2; exit 1; }
           out="$(docker run --rm "$ref" version)"
           echo "$out"
           grep -qF "bulwark ${VERSION} " <<<"$out" || { echo "::error::image version not stamped" >&2; exit 1; }
