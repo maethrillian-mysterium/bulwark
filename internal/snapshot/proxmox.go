@@ -228,9 +228,11 @@ func (p *ProxmoxBackend) cleanupAbandoned(upid, pvName string) {
 	defer cancel()
 	path := fmt.Sprintf("/nodes/%s/tasks/%s/status", p.cfg.Node, url.PathEscape(upid))
 	stopped := false
+	exit := ""
 	for i := 0; i < 3 && !stopped; i++ {
 		if st, err := p.taskStatus(ctx, path); err == nil && st.Status == "stopped" {
 			stopped = true
+			exit = st.ExitStatus
 			break
 		}
 		select {
@@ -245,6 +247,13 @@ func (p *ProxmoxBackend) cleanupAbandoned(upid, pvName string) {
 	}
 	if !stopped {
 		log("proxmox: snapshot task did not finish; the snapshot may exist and must be removed by hand if it does", "snapshot", pvName, "upid", upid)
+		return
+	}
+	// Only a task that succeeded created the snapshot. A failed task (for
+	// example a name collision) may refer to a pre-existing snapshot that
+	// belongs to something else, so it must not be destroyed.
+	if exit != "OK" && !proxmoxWarningsRE.MatchString(exit) {
+		log("proxmox: snapshot task failed; not destroying the snapshot", "snapshot", pvName, "upid", upid, "exitstatus", exit)
 		return
 	}
 	if err := p.Destroy(ctx, pvName); err != nil {

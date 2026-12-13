@@ -430,3 +430,30 @@ func TestProxmox_Snapshot_FailedTaskIsNotDestroyed(t *testing.T) {
 		}
 	}
 }
+
+// A name collision fails the task; with a transient poll error before it the
+// cleanup must not destroy the pre-existing snapshot of that name.
+func TestProxmox_Snapshot_WaitFailureCollisionDoesNotDestroy(t *testing.T) {
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:7"}`)
+	})
+	var n int
+	fake.handle("GET /api2/json/nodes/pve01/tasks/UPID:pve01:7/status", func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if n == 1 {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{"status":"stopped","exitstatus":"snapshot name 'x' already used"}}`)
+	})
+	b := fastProxmox(t, fake, time.Second)
+	if _, err := b.Snapshot(context.Background(), "", "x"); err == nil {
+		t.Fatal("must fail closed")
+	}
+	for _, r := range fake.requests {
+		if r.Method == "DELETE" {
+			t.Fatalf("pre-existing snapshot destroyed: %+v", r)
+		}
+	}
+}
