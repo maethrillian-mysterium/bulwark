@@ -401,6 +401,15 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			out[r.Container.Name] = *c.held
 			continue
 		}
+		if err := ctx.Err(); err != nil && !rec.dryRun {
+			// The cycle was cancelled (shutdown drain, trigger timeout): no
+			// further update starts. Leave the rest unattempted rather than
+			// report each as a failed update (a false alarm that would also
+			// stack-skip its peers and hold its digest in failure memory).
+			// The next cycle picks them up.
+			logger.Info("apply: not started, the cycle was cancelled", "container", r.Container.Name, "reason", err)
+			continue
+		}
 		// bulwark.depends-on: never apply on top of a dependency that did not
 		// apply cleanly this cycle (failed, rolled back, held or skipped).
 		depSkipped := false

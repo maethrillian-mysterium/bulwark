@@ -195,15 +195,17 @@ func TestSerializedScans_DrainFinishesInFlightUpdateAndStartsNoOther(t *testing.
 	var applies map[string]applyOutcome
 	rec := &liveCtxRecorder{}
 	disp := notifier.NewDispatcher([]notifier.Notifier{rec}, nil, 0) // no per-call timeout: the cycle must bound it
+	digest := notifier.NewDigestBuffer()
 	scans := serializeScans(func(ctx context.Context, only *api.ScanFilter) error {
 		res, err := runScanCycle(ctx, scanCycleConfig{
-			Scanner:    &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg},
-			Store:      st,
-			Updater:    upd,
-			Dispatcher: disp,
-			Apply:      true,
-			Gate:       scanGate(),
-			Now:        time.Now,
+			Scanner:      &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg},
+			Store:        st,
+			Updater:      upd,
+			Dispatcher:   disp,
+			DigestBuffer: digest, // the scheduler that flushes it is gone at shutdown
+			Apply:        true,
+			Gate:         scanGate(),
+			Now:          time.Now,
 		})
 		applies = res.Applies
 		return err
@@ -252,12 +254,97 @@ func TestSerializedScans_DrainFinishesInFlightUpdateAndStartsNoOther(t *testing.
 	defer rec.mu.Unlock()
 	notified := false
 	for _, e := range rec.events {
-		if e.Action == types.ActionAutoUpdated {
+		switch e.Action {
+		case types.ActionAutoUpdated:
 			notified = true
+		case types.ActionFailed, types.ActionStackSkipped, types.ActionRolledBack:
+			// The update shutdown kept from starting is not a failure.
+			t.Errorf("false alarm for %s on shutdown: %s %q", e.Container, e.Action, e.Rationale)
 		}
 	}
 	if !notified {
-		t.Fatalf("the update finished during the drain was not notified; events %+v", rec.events)
+		t.Fatalf("the update finished during the drain was not notified (digest queued %d); events %+v", digest.Len(), rec.events)
+	}
+	if digest.Len() != 0 {
+		t.Fatalf("a cancelled cycle buffered %d events for a digest flush that will not come", digest.Len())
+	}
+	recs, err := st.FailedAppliesForContainer("id-r", "radarr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 0 {
+		t.Fatalf("shutdown recorded failure memory %+v for an update it did not start", recs)
+	}
+}
+
+// cancelOnNotify cancels the cycle's context from inside its first send, the
+// way a SIGTERM arriving during a slow webhook does, and records whether its
+// own context survived.
+type cancelOnNotify struct {
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	alive  []bool
+	acts   []types.UpdateAction
+}
+
+func (c *cancelOnNotify) Name() string              { return "cancel-on-notify" }
+func (c *cancelOnNotify) MinLevel() types.RiskLevel { return types.RiskSafe }
+func (c *cancelOnNotify) Notify(ctx context.Context, e []notifier.Event) error {
+	c.cancel()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.alive = append(c.alive, ctx.Err() == nil)
+	for _, ev := range e {
+		c.acts = append(c.acts, ev.Action)
+	}
+	return ctx.Err()
+}
+
+// The outcome send of a cycle that attempted an update does not ride on the
+// cycle's context: a shutdown that lands mid-send must not cut it off.
+func TestRunScanCycle_OutcomeSendSurvivesCancelDuringDispatch(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	fd := &fakeDocker{
+		containers: []docker.Container{{ID: "id-s", Name: "sonarr", Image: "registry.example.com/acme/sonarr:4.0.10", ImageID: "sha256:ls", Labels: map[string]string{}}},
+		images:     map[string]*docker.ImageInspect{"sha256:ls": {RepoDigests: []string{"registry.example.com/acme/sonarr@sha256:old1"}}},
+	}
+	fr := &fakeRegistry{digests: map[string]string{"registry.example.com/acme/sonarr:4.0.10": "sha256:new1"}}
+	pinAll(t, st, fd, fr)
+	stub := &stubUpdaterDocker{
+		startupHealth: docker.HealthHealthy,
+		containers: map[string]*docker.ContainerInspect{"id-s": {
+			ID: "id-s", Name: "/sonarr", Image: "sha256:old", ImageRef: "registry.example.com/acme/sonarr:4.0.10", Running: true,
+			Config:          json.RawMessage(`{"Image":"registry.example.com/acme/sonarr:4.0.10"}`),
+			HostConfig:      json.RawMessage(`{}`),
+			NetworkSettings: json.RawMessage(`{"Networks":{"n":{}}}`),
+		}},
+	}
+	upd := &updater.Updater{Docker: stub, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+	cfg := config.Defaults()
+	cfg.Snapshots.Backend = "none"
+	cfg.Snapshots.AllowApplyWithoutBackend = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n := &cancelOnNotify{cancel: cancel}
+	_, err := runScanCycle(ctx, scanCycleConfig{
+		Scanner:    &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg},
+		Store:      st,
+		Updater:    upd,
+		Dispatcher: notifier.NewDispatcher([]notifier.Notifier{n}, nil, 0),
+		Apply:      true,
+		Gate:       scanGate(),
+		Now:        time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.alive) != 1 || !n.alive[0] {
+		t.Fatalf("outcome send contexts alive = %v, want one live send", n.alive)
+	}
+	if len(n.acts) != 1 || n.acts[0] != types.ActionAutoUpdated {
+		t.Fatalf("sent actions = %v, want the auto-updated outcome", n.acts)
 	}
 }
 

@@ -286,7 +286,11 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 
 		if len(afterDedup) > 0 {
 			toDispatch := afterDedup
-			if cfg.DigestBuffer != nil {
+			// A cycle whose context ended (shutdown drain, trigger timeout)
+			// does not buffer: the digest scheduler may already have stopped
+			// and the buffer is lost at exit, so an update finished during
+			// the drain would never be reported.
+			if cfg.DigestBuffer != nil && ctx.Err() == nil {
 				urgent, buffered := notifier.SplitForDigest(afterDedup)
 				if len(buffered) > 0 {
 					cfg.DigestBuffer.Add(buffered)
@@ -394,12 +398,20 @@ const outcomeDispatchBudget = 30 * time.Second
 // on. An update runs to its end on a detached context even when the cycle's
 // context ends (a shutdown drain, a trigger timeout), and its journal entry
 // is cleared when it does, so startup recovery will not report it either: a
-// cancelled context here would silently drop the "updated" or "rolled back"
-// alarm. When the cycle attempted applies and its context has ended, the
-// notifications go out on a detached context with a bound of their own.
+// cancelled context, before or during the send, would silently drop the
+// "updated" or "rolled back" alarm. So when the cycle attempted an update,
+// its notifications go out on a detached context with a bound of their own,
+// whether or not the cycle's context has ended yet.
 func outcomeDispatchContext(ctx context.Context, applies map[string]applyOutcome) (context.Context, context.CancelFunc) {
-	if ctx.Err() == nil || len(applies) == 0 {
+	for _, oc := range applies {
+		if oc.Outcome != "" {
+			return context.WithTimeout(context.WithoutCancel(ctx), outcomeDispatchBudget)
+		}
+	}
+	if ctx.Err() == nil {
 		return ctx, func() {}
 	}
+	// No update was attempted, but a cycle that ended still reports what it
+	// found (holds, failures before any change) rather than nothing.
 	return context.WithTimeout(context.WithoutCancel(ctx), outcomeDispatchBudget)
 }
