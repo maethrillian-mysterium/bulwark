@@ -345,7 +345,17 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		// label does not stand in for a pin). This is settled before the
 		// label check, so a label problem is a hold only on an update that
 		// would otherwise auto-apply.
+		// From here on, checks call out (trust gate, snapshot auto-infer)
+		// on the cycle's context. A cancelled cycle (shutdown drain, trigger
+		// timeout) makes them fail, which is no verdict: the update is left
+		// not started, with no hold recorded and no alarm.
+		if notStartedOnCancel(ctx, rec, r, project, &candidates) {
+			continue
+		}
 		verdict := trustVerdict(ctx, r, gate, tier, rec, metrics)
+		if notStartedOnCancel(ctx, rec, r, project, &candidates) {
+			continue
+		}
 		if tier == tierSigned && !signatureVerified(verdict) {
 			summary := "no trust gate"
 			if verdict != nil {
@@ -373,6 +383,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			continue
 		}
 		c := prepareApply(ctx, r, u, rec, verdict, overrides, tier)
+		if notStartedOnCancel(ctx, rec, r, project, &candidates) {
+			continue
+		}
 		c.project = project
 		if c.held != nil {
 			markHeld(project, r.Container.Name)
@@ -414,7 +427,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			// stack-skip its peers and hold its digest in failure memory).
 			// The next cycle picks them up.
 			logger.Info("apply: not started, the cycle was cancelled", "container", r.Container.Name, "reason", err)
-			out[r.Container.Name] = applyOutcome{NotStarted: true, OldImage: r.Container.Image, NewImage: r.Reference.String()}
+			out[r.Container.Name] = notStartedOutcome(r)
 			continue
 		}
 		// bulwark.depends-on: never apply on top of a dependency that did not
@@ -690,6 +703,24 @@ func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec
 	return c
 }
 
+// notStartedOutcome is the outcome of an update a cancelled cycle never
+// started.
+func notStartedOutcome(r scanner.Result) applyOutcome {
+	return applyOutcome{NotStarted: true, OldImage: r.Container.Image, NewImage: r.Reference.String()}
+}
+
+// notStartedOnCancel, in a real (not dry-run) apply phase whose context has
+// ended, adds r as a not-started candidate and reports true.
+func notStartedOnCancel(ctx context.Context, rec applyRecorder, r scanner.Result, project string, candidates *[]applyCandidate) bool {
+	if rec.dryRun || ctx.Err() == nil {
+		return false
+	}
+	rec.logger.Info("apply: not started, the cycle was cancelled", "container", r.Container.Name, "reason", ctx.Err())
+	oc := notStartedOutcome(r)
+	*candidates = append(*candidates, applyCandidate{r: r, project: project, held: &oc})
+	return true
+}
+
 // applyOne runs the updater for one prepared update and records the
 // outcome.
 func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec applyRecorder, opts updater.ApplyOptions) applyOutcome {
@@ -728,14 +759,25 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		oc.Blocked = true
 		oc.HoldReason = "verify-before-pull: " + notifier.FailureReason(res.Err)
 	}
-	if res.Outcome == updater.OutcomeFailed && !res.VerifyBlocked && !res.DependentsBlocked &&
-		ctx.Err() != nil && (errors.Is(res.Err, context.Canceled) || errors.Is(res.Err, context.DeadlineExceeded)) {
-		// The cycle was cancelled before this update touched any container
-		// (OutcomeFailed: inspect, verify, hook, pull or snapshot): it did
-		// not fail, it never happened. See applyOutcome.NotStarted.
-		oc.NotStarted = true
+	// interrupted: the cycle was cancelled (shutdown drain, trigger timeout)
+	// and the update ended before it touched any container (OutcomeFailed:
+	// inspect, verify, hook, pull or snapshot). Whatever its error, it is no
+	// verdict on the image (a cancelled verify reads as a block, a killed
+	// hook as a hook failure): no failure memory, no remembered hold.
+	interrupted := res.Outcome == updater.OutcomeFailed && ctx.Err() != nil
+	if interrupted && opts.PreUpdateHook == "" {
+		// Nothing ran and nothing changed: not started. See
+		// applyOutcome.NotStarted.
 		logger.Info("apply: not started, the cycle was cancelled before the container was touched", "container", r.Container.Name, "reason", res.Err)
-		return oc
+		return notStartedOutcome(r) // not a hold either (a cancelled verify reads as a block)
+	}
+	if interrupted {
+		// The pre-update hook may have run (drained connections, set a
+		// maintenance mode) and no rollback hook follows: the operator must
+		// hear about it. Reported as a failure, never as a hold.
+		oc.Blocked, oc.HoldReason = false, ""
+		oc.Err = fmt.Errorf("interrupted by shutdown or the trigger deadline before the container was touched; the pre-update hook may have run: %w", res.Err)
+		res.VerifyBlocked, res.DependentsBlocked = false, false
 	}
 	ev := store.AuditEvent{
 		Container: r.Container.Name,
@@ -780,7 +822,9 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		logger.Error("apply: failed", "container", r.Container.Name, "err", res.Err)
 	}
 	rec.st.Audit(ev)
-	recordFailure(r, rec, oc, res, ev.Detail)
+	if !interrupted {
+		recordFailure(r, rec, oc, res, ev.Detail)
+	}
 	rec.bus.Publish(api.Event{
 		Type:      liveType,
 		Container: r.Container.Name,

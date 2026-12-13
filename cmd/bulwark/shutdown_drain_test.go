@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -17,11 +18,15 @@ import (
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/ranklancer/bulwark/internal/cve"
 	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/hooks"
 	"github.com/ranklancer/bulwark/internal/notifier"
+	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/internal/verify"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -475,11 +480,41 @@ func (d *pullGateDocker) PullImage(ctx context.Context, ref string) error {
 	return d.stubUpdaterDocker.PullImage(ctx, ref)
 }
 
-// Shutdown before an update touches its container (here, mid-pull) is not a
-// failure: no alarm, no failure memory, no stack-skip of its compose peer and
-// no notification at all for either. The next cycle applies both and reports
-// them as auto-updated (nothing was marked sent to silence it).
-func TestSerializedScans_DrainBeforeStopIsNotAFailure(t *testing.T) {
+// ctxBlockVulns waits for its context to end on its first call, the way a
+// vulnerability lookup is cut off by a shutdown.
+type ctxBlockVulns struct {
+	once    sync.Once
+	calling chan struct{}
+}
+
+func (v *ctxBlockVulns) Vulns(ctx context.Context, _ string) ([]cve.Vuln, error) {
+	var err error
+	v.once.Do(func() {
+		close(v.calling)
+		<-ctx.Done()
+		err = ctx.Err()
+	})
+	return nil, err
+}
+
+func blockingGate(v *ctxBlockVulns) *verify.Gate {
+	g := scanGate()
+	g.Vulns = v
+	return g
+}
+
+// beforeStopFixture is two pinned SAFE updates in one compose project, run
+// through the real cycle and updater.
+type beforeStopFixture struct {
+	st      *store.Store
+	stub    *stubUpdaterDocker
+	rec     *liveCtxRecorder
+	applies map[string]applyOutcome
+	job     func(ctx context.Context, _ *api.ScanFilter) error
+}
+
+func newBeforeStopFixture(t *testing.T, docker4upd func(*stubUpdaterDocker) updater.DockerClient, phase1Gate, updaterVerify *verify.Gate) *beforeStopFixture {
+	t.Helper()
 	st, _ := store.Open(t.TempDir())
 	project := map[string]string{"com.docker.compose.project": "media"}
 	fd := &fakeDocker{
@@ -492,9 +527,11 @@ func TestSerializedScans_DrainBeforeStopIsNotAFailure(t *testing.T) {
 			"sha256:lr": {RepoDigests: []string{"registry.example.com/acme/radarr@sha256:old2"}},
 		},
 	}
+	// Well-formed digests: the updater's verify-before-pull refuses a
+	// target that is not digest-pinned before it evaluates anything.
 	fr := &fakeRegistry{digests: map[string]string{
-		"registry.example.com/acme/sonarr:4.0.10": "sha256:new1",
-		"registry.example.com/acme/radarr:5.1.0":  "sha256:new2",
+		"registry.example.com/acme/sonarr:4.0.10": "sha256:" + strings.Repeat("1", 64),
+		"registry.example.com/acme/radarr:5.1.0":  "sha256:" + strings.Repeat("2", 64),
 	}}
 	pinAll(t, st, fd, fr)
 	mk := func(id, name, img string) *docker.ContainerInspect {
@@ -512,15 +549,21 @@ func TestSerializedScans_DrainBeforeStopIsNotAFailure(t *testing.T) {
 			"id-r": mk("id-r", "radarr", "registry.example.com/acme/radarr:5.1.0"),
 		},
 	}
-	gate := &pullGateDocker{stubUpdaterDocker: stub, pulling: make(chan struct{})}
-	upd := &updater.Updater{Docker: gate, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+	var dc updater.DockerClient = stub
+	if docker4upd != nil {
+		dc = docker4upd(stub)
+	}
+	upd := &updater.Updater{Docker: dc, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+	if updaterVerify != nil {
+		upd.Verify = updaterVerify
+	}
 	cfg := config.Defaults()
 	cfg.Snapshots.Backend = "none"
 	cfg.Snapshots.AllowApplyWithoutBackend = true
-	rec := &liveCtxRecorder{}
-	disp := notifier.NewDispatcher([]notifier.Notifier{rec}, nil, 0)
-	var applies map[string]applyOutcome
-	job := func(ctx context.Context, _ *api.ScanFilter) error {
+	f := &beforeStopFixture{st: st, stub: stub, rec: &liveCtxRecorder{}}
+	disp := notifier.NewDispatcher([]notifier.Notifier{f.rec}, nil, 0)
+	gate := phase1Gate
+	f.job = func(ctx context.Context, _ *api.ScanFilter) error {
 		res, err := runScanCycle(ctx, scanCycleConfig{
 			Scanner:    &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg},
 			Store:      st,
@@ -528,51 +571,64 @@ func TestSerializedScans_DrainBeforeStopIsNotAFailure(t *testing.T) {
 			Dispatcher: disp,
 			DedupTTL:   24 * time.Hour,
 			Apply:      true,
-			Gate:       scanGate(),
+			Gate:       gate,
 			Now:        time.Now,
 		})
-		applies = res.Applies
+		f.applies = res.Applies
+		gate = scanGate() // the restarted daemon's gate answers at once
+		upd.Verify = nil
 		return err
 	}
+	return f
+}
 
-	scans := serializeScans(job)
+// drainAt runs a manual cycle, drains once reached fires, and checks that
+// shutdown before any container was touched left no trace: no stop, no
+// notification, no failure memory, no remembered stack hold, every update
+// not started. Then the next start applies both and reports both.
+func (f *beforeStopFixture) drainAt(t *testing.T, reached <-chan struct{}) {
+	t.Helper()
+	scans := serializeScans(f.job)
 	cycleDone := make(chan error, 1)
 	go func() { cycleDone <- scans.TryRun(context.Background()) }()
 	select {
-	case <-gate.pulling:
+	case <-reached:
 	case <-time.After(5 * time.Second):
-		t.Fatal("the first update never reached its pull")
+		t.Fatal("the cycle never reached the point under test")
 	}
 	scans.Drain()
 	<-cycleDone
 
-	if n := atomic.LoadInt32(&stub.stops); n != 0 {
+	if n := atomic.LoadInt32(&f.stub.stops); n != 0 {
 		t.Fatalf("stops = %d, want 0", n)
 	}
-	for name, oc := range applies {
+	for name, oc := range f.applies {
 		if !oc.NotStarted {
 			t.Errorf("%s: outcome %+v, want NotStarted", name, oc)
 		}
 	}
-	rec.mu.Lock()
-	if len(rec.events) != 0 {
-		t.Errorf("shutdown before any change notified %+v, want nothing", rec.events)
+	f.rec.mu.Lock()
+	if len(f.rec.events) != 0 {
+		t.Errorf("shutdown before any change notified %+v, want nothing", f.rec.events)
 	}
-	rec.mu.Unlock()
+	f.rec.events = nil
+	f.rec.mu.Unlock()
 	for _, id := range [][2]string{{"id-s", "sonarr"}, {"id-r", "radarr"}} {
-		if recs, err := st.FailedAppliesForContainer(id[0], id[1]); err != nil || len(recs) != 0 {
+		if recs, err := f.st.FailedAppliesForContainer(id[0], id[1]); err != nil || len(recs) != 0 {
 			t.Fatalf("failure memory for %s = %+v (%v), want none", id[1], recs, err)
+		}
+		if holds, err := f.st.StackHoldsForContainer(id[0], id[1], "media"); err != nil || len(holds) != 0 {
+			t.Fatalf("stack holds for %s = %+v (%v), want none", id[1], holds, err)
 		}
 	}
 
-	// The next start: both apply, and both are reported.
-	if err := serializeScans(job).TryRun(context.Background()); err != nil {
+	if err := serializeScans(f.job).TryRun(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
+	f.rec.mu.Lock()
+	defer f.rec.mu.Unlock()
 	updated := map[string]bool{}
-	for _, e := range rec.events {
+	for _, e := range f.rec.events {
 		if e.Action == types.ActionAutoUpdated {
 			updated[e.Container] = true
 		} else {
@@ -581,5 +637,80 @@ func TestSerializedScans_DrainBeforeStopIsNotAFailure(t *testing.T) {
 	}
 	if !updated["sonarr"] || !updated["radarr"] {
 		t.Fatalf("auto-updated notices after restart = %v, want both", updated)
+	}
+}
+
+// Shutdown mid-pull is not a failure (and does not stack-skip the peer).
+func TestSerializedScans_DrainDuringPullIsNotAFailure(t *testing.T) {
+	pulling := make(chan struct{})
+	f := newBeforeStopFixture(t, func(s *stubUpdaterDocker) updater.DockerClient {
+		return &pullGateDocker{stubUpdaterDocker: s, pulling: pulling}
+	}, scanGate(), nil)
+	f.drainAt(t, pulling)
+}
+
+// Shutdown during the updater's verify-before-pull: the cancelled lookup
+// reads as a block, which is no verdict and must not become a hold.
+func TestSerializedScans_DrainDuringVerifyBeforePullIsNotAHold(t *testing.T) {
+	v := &ctxBlockVulns{calling: make(chan struct{})}
+	f := newBeforeStopFixture(t, nil, scanGate(), blockingGate(v))
+	f.drainAt(t, v.calling)
+}
+
+// Shutdown during the cycle's own trust gate, before any update starts.
+func TestSerializedScans_DrainDuringTrustGateIsNotAHold(t *testing.T) {
+	v := &ctxBlockVulns{calling: make(chan struct{})}
+	f := newBeforeStopFixture(t, nil, blockingGate(v), nil)
+	f.drainAt(t, v.calling)
+}
+
+// killedHook is a pre-update hook killed by the shutdown: like a real exec,
+// its error does not wrap the context's.
+type killedHook struct {
+	calls    atomic.Int32
+	shutdown context.CancelFunc
+}
+
+func (h *killedHook) Run(ctx context.Context, _ string, _ hooks.Context, _ time.Duration) ([]byte, error) {
+	h.calls.Add(1)
+	h.shutdown() // SIGTERM arrives while the hook runs
+	<-ctx.Done()
+	return nil, errors.New("hook /hooks/pre.sh failed: signal: killed")
+}
+
+// A cycle cancelled while the pre-update hook ran is reported (the hook's
+// side effects stay and no rollback hook runs), as an interruption: never a
+// hold, never failure memory that would need a human to re-approve.
+func TestApplyOne_InterruptedAfterPreUpdateHookIsReportedNotRemembered(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	stub := &stubUpdaterDocker{
+		startupHealth: docker.HealthHealthy,
+		containers: map[string]*docker.ContainerInspect{"id-s": {
+			ID: "id-s", Name: "/sonarr", Image: "sha256:old", ImageRef: "registry.example.com/acme/sonarr:4.0.10", Running: true,
+			Config:          json.RawMessage(`{"Image":"registry.example.com/acme/sonarr:4.0.10"}`),
+			HostConfig:      json.RawMessage(`{}`),
+			NetworkSettings: json.RawMessage(`{"Networks":{"n":{}}}`),
+		}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hook := &killedHook{shutdown: cancel}
+	upd := &updater.Updater{Docker: stub, Hooks: hook}
+	r := scanner.Result{
+		Container:      docker.Container{ID: "id-s", Name: "sonarr", Image: "registry.example.com/acme/sonarr:4.0.10"},
+		RegistryDigest: "sha256:new1",
+		Assessment:     &types.RiskAssessment{Level: types.RiskSafe},
+	}
+	r.Reference, _ = registry.Parse("registry.example.com/acme/sonarr:4.0.10")
+	rec := applyRecorder{st: st, logger: slog.Default()}
+	oc := applyOne(ctx, r, upd, rec, updater.ApplyOptions{PreUpdateHook: "/hooks/pre.sh"})
+	if hook.calls.Load() != 1 {
+		t.Fatalf("hook calls = %d, want 1", hook.calls.Load())
+	}
+	if oc.NotStarted || oc.Blocked || oc.Success || oc.Err == nil || !strings.Contains(oc.Err.Error(), "pre-update hook may have run") {
+		t.Fatalf("outcome %+v, want a reported interruption naming the hook", oc)
+	}
+	if recs, err := st.FailedAppliesForContainer("id-s", "sonarr"); err != nil || len(recs) != 0 {
+		t.Fatalf("failure memory = %+v (%v), want none", recs, err)
 	}
 }
