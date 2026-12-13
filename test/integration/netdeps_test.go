@@ -40,8 +40,17 @@ func netUpdater() *updater.Updater {
 		HealthInterval: 500 * time.Millisecond,
 		HealthTimeout:  30 * time.Second,
 		StopTimeoutSec: 2,
+		// short, so tests need not wait a minute for a fresh dependent to
+		// count as settled (see settle)
+		StabilityWindow: netWindow,
 	}
 }
+
+const netWindow = 4 * time.Second
+
+// settle waits out the stability window: a dependent started less than a
+// window ago holds its parent's update.
+func settle() { time.Sleep(netWindow + 500*time.Millisecond) }
 
 func rmAll(t *testing.T, names ...string) {
 	t.Helper()
@@ -93,6 +102,7 @@ func TestNetDeps_DependentRecreatedOnNewParent(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	settle()
 	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
 	if res.Err != nil || res.Outcome != updater.OutcomeApplied {
 		t.Fatalf("apply: outcome=%s err=%v", res.Outcome, res.Err)
@@ -125,6 +135,7 @@ func TestNetDeps_DependentUnhealthyRollsEverythingBack(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	settle()
 	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
 	if res.Outcome != updater.OutcomeRolledBack || !res.RolledBack {
 		t.Fatalf("outcome=%s rolledBack=%v err=%v", res.Outcome, res.RolledBack, res.Err)
@@ -190,6 +201,7 @@ func TestNetDeps_SharedMovingTagNeverMovesTheDependent(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	settle()
 	res := netUpdater().ApplyWithOptions(ctx, pid, ref, updater.ApplyOptions{})
 	if res.Outcome == updater.OutcomeApplied {
 		t.Fatalf("applied with the dependent on a different image: %+v", res)
@@ -232,6 +244,7 @@ func TestNetDeps_DependentExitingOnNetworkLossIsRunningAfterUpdate(t *testing.T)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	settle()
 	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
 	if res.Err != nil || res.Outcome != updater.OutcomeApplied {
 		t.Fatalf("apply: outcome=%s err=%v", res.Outcome, res.Err)
@@ -267,7 +280,7 @@ func TestNetDeps_CrashLoopingDependentHoldsTheParent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
-	if !res.DependentsBlocked || !errors.Is(res.Err, updater.ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "restart policy") {
+	if !res.DependentsBlocked || !errors.Is(res.Err, updater.ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "crash loop") {
 		t.Fatalf("want a crash-loop hold, got outcome=%s blocked=%v err=%v", res.Outcome, res.DependentsBlocked, res.Err)
 	}
 	if got := dockerCLI(t, "inspect", "-f", "{{.Id}} {{.State.Running}}", parent); got != pid+" true" {

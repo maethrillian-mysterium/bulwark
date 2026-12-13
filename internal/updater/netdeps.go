@@ -61,6 +61,7 @@ type netDependent struct {
 
 	healthTimeout time.Duration // the dependent's own bulwark.health.timeout; 0 = default
 	restartCount  int           // RestartCount at the pre-flight: a higher one later means a restart since
+	startedAt     time.Time     // StartedAt at the pre-flight: a different one later means a restart since
 
 	touched     bool   // a stop or rename was attempted: d.running is its live state from then
 	preserved   string // name the old container is to be (or was) renamed to
@@ -249,14 +250,12 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	if hc.AutoRemove {
 		return nil, errors.New("created with --rm (auto-remove): stopping it would delete it, so it cannot be preserved for a rollback; update the parent by hand")
 	}
-	// A crash-looping dependent can never pass the health wait's restart
-	// check, neither recreated nor restored, so the update would end
-	// rollback_failed with the parent down for nothing. Between restarts the
-	// engine reports a crash-looping container as running, so State.Restarting
-	// alone misses it most of the time: a restart-policy restart within the
-	// stability window counts too (the same window the health wait uses).
-	if crashLooping(insp, u.stabilityWindow()) {
-		return nil, errors.New("dependent is restarting or was restarted by its restart policy within the stability window (crash loop?); the update waits until it is stable")
+	// A dependent that cannot pass the health wait right now fails it twice,
+	// recreated and restored, so the update would end rollback_failed with
+	// the parent down for nothing. Hold instead; the hold clears on its own
+	// once the dependent has been up and healthy for the stability window.
+	if reason := u.notSettled(insp); reason != "" {
+		return nil, errors.New(reason)
 	}
 	// Never move a dependent to a different image as a side effect: the
 	// reference it was created from must still resolve to the image it runs.
@@ -279,7 +278,7 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	}
 	_ = json.Unmarshal(insp.Config, &cc)
 	ht := docker.ParseLabels(docker.OperatorLabels(cc.Labels, img.Labels).Labels).HealthTimeout
-	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, wasRunning: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht, restartCount: insp.RestartCount}, nil
+	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, wasRunning: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht, restartCount: insp.RestartCount, startedAt: insp.StartedAt}, nil
 }
 
 // checkDependentImage fails when the reference the dependent was created
@@ -414,8 +413,15 @@ func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.Containe
 			if live == nil {
 				return fmt.Errorf("%w: %s left the network of %s since the pre-flight", ErrDependentsUnverifiable, d.name, parent.NameWithoutSlash())
 			}
-			if c.State == "restarting" || live.Restarting || live.RestartCount > d.restartCount {
-				return fmt.Errorf("%w: %s: dependent is crash-looping (restarted since the pre-flight); fix it before the parent can be updated", ErrDependentsUnverifiable, d.name)
+			// A manual or tool-driven restart (autoheal, compose up) resets
+			// RestartCount to 0, so a changed start time counts as a restart
+			// too.
+			if c.State == "restarting" || live.Restarting || live.RestartCount > d.restartCount ||
+				!live.StartedAt.Equal(d.startedAt) {
+				return fmt.Errorf("%w: %s: dependent restarted since the pre-flight (crash loop?); %s", ErrDependentsUnverifiable, d.name, unsettledWayOut)
+			}
+			if reason := u.notSettled(live); reason != "" {
+				return fmt.Errorf("%w: %s: %s", ErrDependentsUnverifiable, d.name, reason)
 			}
 			d.wasRunning = d.wasRunning || c.State == "running"
 		} else {
@@ -714,12 +720,32 @@ func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*ne
 	return joinRollbackErrs(strayErr, u.rollbackPreserved(parent.ID, originalName, preservedName, newID, newRan, snapshotID, snapshotDestroyed, restoreGuard, hctx, rollbackHook, hookRunner, policy, logger))
 }
 
-// crashLooping reports whether a container is mid restart-policy restart, or
-// was restarted by its restart policy within window: either way it cannot
-// pass the health wait's restart check right now.
-func crashLooping(c *docker.ContainerInspect, window time.Duration) bool {
+// unsettledWayOut ends every not-settled hold: the hold clears on its own
+// once the dependent is stable, except when the parent's current version is
+// what breaks it, which only a manual update of the parent can fix.
+const unsettledWayOut = "the update waits until it is stable; if it fails because of the parent itself, update the parent by hand"
+
+// notSettled returns why a running dependent cannot pass the health wait's
+// checks right now, or "" when it can. The health wait fails a dependent
+// that restarts, or that is not healthy by its timeout, on the recreate and
+// again on the restore. Between restarts the engine reports a crash-looping
+// container as running with Restarting false, and a manual or tool-driven
+// restart resets RestartCount to 0, so the start time is what counts: a
+// dependent started within the stability window has not proved it stays up.
+// A HEALTHCHECK dependent must also be healthy now. A stopped dependent is
+// not started by the update, so it is never held here.
+func (u *Updater) notSettled(c *docker.ContainerInspect) string {
 	if c.Restarting {
-		return true
+		return "dependent is restarting (restart policy crash loop); " + unsettledWayOut
 	}
-	return c.RestartCount > 0 && !c.StartedAt.IsZero() && time.Since(c.StartedAt) < window
+	if !c.Running {
+		return ""
+	}
+	if !c.StartedAt.IsZero() && u.now().Sub(c.StartedAt) < u.stabilityWindow() {
+		return fmt.Sprintf("dependent started less than %s ago (restart count %d; crash loop?); %s", u.stabilityWindow(), c.RestartCount, unsettledWayOut)
+	}
+	if c.Health != docker.HealthNone && c.Health != docker.HealthHealthy {
+		return fmt.Sprintf("dependent's health check is %s, not healthy; %s", c.Health, unsettledWayOut)
+	}
+	return ""
 }
