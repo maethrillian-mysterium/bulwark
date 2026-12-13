@@ -307,9 +307,9 @@ func TestNetDeps_JustVerifiedDependentDoesNotHoldItsParent(t *testing.T) {
 
 			pid := dockerCLI(t, "run", "-d", "--name", parent, p1)
 			did := dockerCLI(t, "run", "-d", "--name", dep, "--network", "container:"+parent, d1)
-			// The health timeout clamps the health wait's window to ~3s, so the
-			// dependent's own update ends well inside the pre-flight's 15s
-			// window: only the verified record lets the parent through.
+			// The dependent's HEALTHCHECK passes within seconds, so its own
+			// update ends well inside the pre-flight's 15s window: only the
+			// verified record lets the parent through.
 			u := netUpdater()
 			u.StabilityWindow, u.HealthTimeout = 15*time.Second, 4*time.Second
 			time.Sleep(u.StabilityWindow + 500*time.Millisecond)

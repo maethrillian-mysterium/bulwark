@@ -201,3 +201,37 @@ func TestWaitForHealthy_FirstPollRestartCountFails(t *testing.T) {
 		t.Fatalf("healthy=%v err=%v, want restart failure", healthy, err)
 	}
 }
+
+// waitHealthy returns the engine's StartedAt at the passing poll on both
+// success branches (the verified record compares engine times only), and a
+// zero time on failure.
+func TestWaitHealthy_ReturnsEngineStartedAt(t *testing.T) {
+	started := time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC)
+	cases := map[string]struct {
+		health docker.HealthStatus
+		ok     bool
+	}{
+		"healthcheck healthy":    {docker.HealthHealthy, true},
+		"no healthcheck, stable": {docker.HealthNone, true},
+		"unhealthy":              {docker.HealthUnhealthy, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{
+				"new-x": {ID: "new-x", Running: true, StartedAt: started, Health: tc.health},
+			}}
+			u := &Updater{Docker: fd, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond,
+				StabilityWindow: 5 * time.Millisecond, HealthTimeout: time.Second}
+			ok, _, at, err := u.waitHealthy(context.Background(), "new-x", 0, 0)
+			if ok != tc.ok {
+				t.Fatalf("ok=%v err=%v, want %v", ok, err, tc.ok)
+			}
+			if tc.ok && !at.Equal(started) {
+				t.Errorf("StartedAt = %v, want the engine's %v", at, started)
+			}
+			if !tc.ok && !at.IsZero() {
+				t.Errorf("StartedAt = %v on failure, want zero", at)
+			}
+		})
+	}
+}
