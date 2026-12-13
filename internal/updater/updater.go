@@ -283,6 +283,10 @@ type Result struct {
 	// Warnings are non-fatal conditions the operator should act on.
 	Warnings []string
 
+	// PreUpdateHookRan is true once the pre-update hook was started: from
+	// then on an aborted update may have left the hook's side effects.
+	PreUpdateHookRan bool
+
 	Err error
 }
 
@@ -494,6 +498,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// level snapshots before any system mutations happen. Failure aborts.
 	if opts.PreUpdateHook != "" {
 		hctx.Action = hooks.ActionPreUpdate
+		res.PreUpdateHookRan = true
 		out, err := hookRunner.Run(ctx, opts.PreUpdateHook, hctx, 0)
 		if err != nil {
 			res.Err = fmt.Errorf("pre-update hook: %w", err)

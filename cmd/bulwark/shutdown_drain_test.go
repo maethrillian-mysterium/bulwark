@@ -513,7 +513,7 @@ type beforeStopFixture struct {
 	job     func(ctx context.Context, _ *api.ScanFilter) error
 }
 
-func newBeforeStopFixture(t *testing.T, docker4upd func(*stubUpdaterDocker) updater.DockerClient, phase1Gate, updaterVerify *verify.Gate) *beforeStopFixture {
+func newBeforeStopFixture(t *testing.T, docker4upd func(*stubUpdaterDocker) updater.DockerClient, phase1Gate, updaterVerify *verify.Gate, tweak ...func(*config.Config, *updater.Updater)) *beforeStopFixture {
 	t.Helper()
 	st, _ := store.Open(t.TempDir())
 	project := map[string]string{"com.docker.compose.project": "media"}
@@ -560,6 +560,9 @@ func newBeforeStopFixture(t *testing.T, docker4upd func(*stubUpdaterDocker) upda
 	cfg := config.Defaults()
 	cfg.Snapshots.Backend = "none"
 	cfg.Snapshots.AllowApplyWithoutBackend = true
+	for _, tw := range tweak {
+		tw(cfg, upd)
+	}
 	f := &beforeStopFixture{st: st, stub: stub, rec: &liveCtxRecorder{}}
 	disp := notifier.NewDispatcher([]notifier.Notifier{f.rec}, nil, 0)
 	gate := phase1Gate
@@ -657,6 +660,103 @@ func TestSerializedScans_DrainDuringVerifyBeforePullIsNotAHold(t *testing.T) {
 	f.drainAt(t, v.calling)
 }
 
+// A pre-update hook is configured but shutdown lands before it runs (here in
+// verify-before-pull): still not started, with no "hook may have run" alarm.
+func TestSerializedScans_DrainBeforeHookRanIsNotStarted(t *testing.T) {
+	v := &ctxBlockVulns{calling: make(chan struct{})}
+	hook := &gateHook{}
+	f := newBeforeStopFixture(t, nil, scanGate(), blockingGate(v), withRadarrHook(hook))
+	f.drainAt(t, v.calling)
+	if n := hook.calls.Load(); n != 1 {
+		t.Fatalf("hook calls = %d, want 1 (only on the restart cycle)", n)
+	}
+}
+
+// gateHook is a pre-update hook. With reached set, its first run signals,
+// waits for the cycle to be cancelled and fails as a killed exec does (not
+// wrapping the context's error); every other run succeeds.
+type gateHook struct {
+	calls   atomic.Int32
+	reached chan struct{}
+}
+
+func (h *gateHook) Run(ctx context.Context, _ string, _ hooks.Context, _ time.Duration) ([]byte, error) {
+	if h.calls.Add(1) == 1 && h.reached != nil {
+		close(h.reached)
+		<-ctx.Done()
+		return nil, errors.New("hook /hooks/pre.sh failed: signal: killed")
+	}
+	return nil, nil
+}
+
+func withRadarrHook(h hooks.Runner) func(*config.Config, *updater.Updater) {
+	return func(cfg *config.Config, upd *updater.Updater) {
+		cfg.Overrides.Containers = map[string]config.Override{"radarr": {PreUpdateHook: "/hooks/pre.sh"}}
+		upd.Hooks = h
+	}
+}
+
+// Shutdown while the pre-update hook runs: the hook's side effects stay and
+// no rollback hook follows, so it is reported, once, as an interruption. It
+// is no verdict on the image (no failure memory, no hold) and is not marked
+// sent: the next cycle applies it and its "Auto-updated" notice goes out.
+func TestSerializedScans_DrainDuringPreUpdateHookIsReportedOnce(t *testing.T) {
+	hook := &gateHook{reached: make(chan struct{})}
+	f := newBeforeStopFixture(t, nil, scanGate(), nil, withRadarrHook(hook))
+	scans := serializeScans(f.job)
+	cycleDone := make(chan error, 1)
+	go func() { cycleDone <- scans.TryRun(context.Background()) }()
+	select {
+	case <-hook.reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pre-update hook never ran")
+	}
+	scans.Drain()
+	<-cycleDone
+
+	if n := atomic.LoadInt32(&f.stub.stops); n != 0 {
+		t.Fatalf("stops = %d, want 0", n)
+	}
+	if oc := f.applies["radarr"]; !oc.Interrupted || oc.Blocked || oc.NotStarted {
+		t.Fatalf("radarr outcome %+v, want Interrupted", oc)
+	}
+	if oc := f.applies["sonarr"]; !oc.NotStarted {
+		t.Fatalf("sonarr outcome %+v, want NotStarted", oc)
+	}
+	f.rec.mu.Lock()
+	if len(f.rec.events) != 1 || f.rec.events[0].Container != "radarr" || f.rec.events[0].Action != types.ActionFailed ||
+		!strings.Contains(f.rec.events[0].Rationale, "after the pre-update hook ran") {
+		t.Fatalf("events %+v, want one interruption alarm for radarr", f.rec.events)
+	}
+	f.rec.events = nil
+	f.rec.mu.Unlock()
+	for _, id := range [][2]string{{"id-s", "sonarr"}, {"id-r", "radarr"}} {
+		if recs, err := f.st.FailedAppliesForContainer(id[0], id[1]); err != nil || len(recs) != 0 {
+			t.Fatalf("failure memory for %s = %+v (%v), want none", id[1], recs, err)
+		}
+		if holds, err := f.st.StackHoldsForContainer(id[0], id[1], "media"); err != nil || len(holds) != 0 {
+			t.Fatalf("stack holds for %s = %+v (%v), want none", id[1], holds, err)
+		}
+	}
+
+	if err := serializeScans(f.job).TryRun(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.rec.mu.Lock()
+	defer f.rec.mu.Unlock()
+	updated := map[string]bool{}
+	for _, e := range f.rec.events {
+		if e.Action == types.ActionAutoUpdated {
+			updated[e.Container] = true
+		} else {
+			t.Errorf("unexpected event after restart: %s %s", e.Container, e.Action)
+		}
+	}
+	if !updated["sonarr"] || !updated["radarr"] {
+		t.Fatalf("auto-updated notices after restart = %v, want both", updated)
+	}
+}
+
 // Shutdown during the cycle's own trust gate, before any update starts.
 func TestSerializedScans_DrainDuringTrustGateIsNotAHold(t *testing.T) {
 	v := &ctxBlockVulns{calling: make(chan struct{})}
@@ -707,7 +807,7 @@ func TestApplyOne_InterruptedAfterPreUpdateHookIsReportedNotRemembered(t *testin
 	if hook.calls.Load() != 1 {
 		t.Fatalf("hook calls = %d, want 1", hook.calls.Load())
 	}
-	if oc.NotStarted || oc.Blocked || oc.Success || oc.Err == nil || !strings.Contains(oc.Err.Error(), "pre-update hook may have run") {
+	if oc.NotStarted || oc.Blocked || oc.Success || oc.Err == nil || !strings.Contains(oc.Err.Error(), "after the pre-update hook ran") {
 		t.Fatalf("outcome %+v, want a reported interruption naming the hook", oc)
 	}
 	if recs, err := st.FailedAppliesForContainer("id-s", "sonarr"); err != nil || len(recs) != 0 {

@@ -38,6 +38,12 @@ type applyOutcome struct {
 	// no stack-skip of its peers, no notification this cycle (the next cycle
 	// picks the update up and reports it then).
 	NotStarted bool
+	// Interrupted: the cycle was cancelled after the pre-update hook ran
+	// but before any container was touched. Reported (the hook's side
+	// effects stay), but no verdict on the image: no failure memory, no
+	// hold, and its notification is not marked sent, so the notice of the
+	// cycle that does apply the update is not silenced.
+	Interrupted bool
 	// Outcome is the updater's classified outcome (empty when no apply was
 	// attempted). The dead-man ping reads rollback_failed and
 	// stop_failed_restored from it.
@@ -765,18 +771,18 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 	// verdict on the image (a cancelled verify reads as a block, a killed
 	// hook as a hook failure): no failure memory, no remembered hold.
 	interrupted := res.Outcome == updater.OutcomeFailed && ctx.Err() != nil
-	if interrupted && opts.PreUpdateHook == "" {
+	if interrupted && !res.PreUpdateHookRan {
 		// Nothing ran and nothing changed: not started. See
 		// applyOutcome.NotStarted.
 		logger.Info("apply: not started, the cycle was cancelled before the container was touched", "container", r.Container.Name, "reason", res.Err)
 		return notStartedOutcome(r) // not a hold either (a cancelled verify reads as a block)
 	}
 	if interrupted {
-		// The pre-update hook may have run (drained connections, set a
-		// maintenance mode) and no rollback hook follows: the operator must
-		// hear about it. Reported as a failure, never as a hold.
-		oc.Blocked, oc.HoldReason = false, ""
-		oc.Err = fmt.Errorf("interrupted by shutdown or the trigger deadline before the container was touched; the pre-update hook may have run: %w", res.Err)
+		// The pre-update hook ran (drained connections, set a maintenance
+		// mode) and no rollback hook follows: the operator must hear about
+		// it. Reported as a failure, never as a hold.
+		oc.Blocked, oc.HoldReason, oc.Interrupted = false, "", true
+		oc.Err = fmt.Errorf("interrupted by shutdown or the trigger deadline after the pre-update hook ran, before the container was touched: %w", res.Err)
 		res.VerifyBlocked, res.DependentsBlocked = false, false
 	}
 	ev := store.AuditEvent{
@@ -815,8 +821,8 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		logger.Warn("apply: blocked", "container", r.Container.Name, "reason", oc.HoldReason)
 	default:
 		ev.Action = store.ActionAppliedFailed
-		if res.Err != nil {
-			ev.Detail = res.Err.Error()
+		if oc.Err != nil {
+			ev.Detail = oc.Err.Error()
 		}
 		liveType = api.EventApplyFailed
 		logger.Error("apply: failed", "container", r.Container.Name, "err", res.Err)
