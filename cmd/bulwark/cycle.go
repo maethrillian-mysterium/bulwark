@@ -63,9 +63,14 @@ type scanCycleConfig struct {
 	// neighbours: fail closed, see withPeerHolds.
 	// nil is today's behaviour: every eligible update applies.
 	ApplyOnly func(scanner.Result) bool
-	Now       func() time.Time // injected for deterministic tests
-	Logger    *slog.Logger
-	All       bool // include stopped containers
+	// RecoveryReady, when non-nil, is asked before the apply phase whether
+	// startup recovery has succeeded (retrying it if not). A false answer
+	// holds the whole apply phase, fail closed: nothing is applied on top of
+	// a half-updated container. The scan and notifications still run.
+	RecoveryReady func(context.Context) bool
+	Now           func() time.Time // injected for deterministic tests
+	Logger        *slog.Logger
+	All           bool // include stopped containers
 }
 
 // scanCycleResult holds everything callers want to render afterwards. We
@@ -215,7 +220,13 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 	// of them, or the urgent-only subset outside the window). An approved
 	// one without an outcome was held and must keep notifying.
 	considered := map[string]bool{}
-	if cfg.Apply && cfg.Updater != nil {
+	recoveryHeld := false
+	if cfg.Apply && cfg.Updater != nil && cfg.RecoveryReady != nil && !cfg.RecoveryReady(ctx) {
+		recoveryHeld = true
+		res.ApplyGated = true
+		logger.Warn("apply: startup recovery has not succeeded; skipping the apply phase (scan only) until it does")
+	}
+	if cfg.Apply && cfg.Updater != nil && !recoveryHeld {
 		// Maintenance-window gate: when configured, only mutate
 		// containers during a permitted window. Scans still run
 		// (read-only); notifications still fire so operators see

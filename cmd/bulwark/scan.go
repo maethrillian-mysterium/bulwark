@@ -210,6 +210,7 @@ Flags:`)
 
 	var upd *updater.Updater
 	var verifyGate *verify.Gate
+	var recovery *recoveryGate // nil without a data dir or with --dry-run: no hold
 	noteImageCleanupNeedsApply(loaded, *apply, logger)
 	if *apply {
 		// scan.go's one-shot CLI doesn't have a daemon-owned configstore;
@@ -255,7 +256,8 @@ Flags:`)
 		// Recover only with a data directory: its lock is what keeps this
 		// one-shot run off an update the daemon is running.
 		if *dataDir != "" && !*dryRun {
-			runStartupRecovery(context.Background(), upd, dockerLister(dockerClient), st, nil, dispatcher.Dispatch, nil, logger)
+			recovery = newStartupRecoveryGate(upd, dockerLister(dockerClient), st, nil, dispatcher.Dispatch, nil, logger)
+			recovery.Ready(context.Background())
 		}
 	}
 
@@ -274,6 +276,7 @@ Flags:`)
 		Now:                now,
 		Logger:             logger,
 		All:                *all,
+		RecoveryReady:      recovery.Ready,
 	})
 	if err != nil {
 		return err

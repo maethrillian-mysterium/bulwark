@@ -372,6 +372,7 @@ Flags:`)
 		upd.Verify = verifyGate
 	}
 
+	var recovery *recoveryGate // set once startup recovery is wired; nil means no hold
 	scanCycleJob := func(ctx context.Context, only *api.ScanFilter) error {
 		if dockerClient == nil {
 			return nil
@@ -448,6 +449,7 @@ Flags:`)
 			Logger:             logger,
 			All:                *all,
 			ApplyOnly:          applyOnlyFor(only),
+			RecoveryReady:      recovery.Ready,
 		})
 		for i := range cycle.Results {
 			if r := cycle.Results[i]; !r.Skipped && r.Err != nil {
@@ -687,8 +689,11 @@ Flags:`)
 	// Before the first scan, so no update starts on a half-updated
 	// container. It holds the apply lock, so it cannot touch an update a
 	// `scan --apply` sharing the data directory is running.
+	// Recovery that cannot run holds the apply phase (retried before each
+	// one); scanning and notifying go on.
 	if upd != nil && !*dryRun {
-		runStartupRecovery(ctx, upd, dockerLister(dockerClient), st, eventBus, notifierRegistry.Dispatcher().Dispatch, metrics, logger)
+		recovery = newStartupRecoveryGate(upd, dockerLister(dockerClient), st, eventBus, notifierRegistry.Dispatcher().Dispatch, metrics, logger)
+		recovery.Ready(ctx)
 	}
 
 	// --- Run scheduler + HTTP server in parallel ------------------------

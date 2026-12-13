@@ -121,7 +121,10 @@ func TestStartupRecovery_AuditsAndCountsOutcome(t *testing.T) {
 	upd := u10eUpdater(stub)
 	left := docker.Container{ID: "left-id", Name: "sonarr" + updater.PreservedSuffix, Image: "img:1", State: "exited"}
 	stub.running = []docker.Container{left}
-	recs := runStartupRecovery(context.Background(), upd, nil, st, nil, nil, m, quietLogger())
+	recs, rerr := runStartupRecovery(context.Background(), upd, nil, st, nil, nil, m, quietLogger())
+	if rerr != nil {
+		t.Fatalf("recovery: %v", rerr)
+	}
 	if len(recs) != 1 {
 		t.Fatalf("recoveries = %d, want 1", len(recs))
 	}

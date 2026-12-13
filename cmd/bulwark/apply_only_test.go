@@ -21,6 +21,11 @@ import (
 // approved update, and returns the images the updater pulled.
 func runTwoUpdates(t *testing.T, only *api.ScanFilter) (pulled []string, results []scanner.Result) {
 	t.Helper()
+	return runTwoUpdatesReady(t, only, nil)
+}
+
+func runTwoUpdatesReady(t *testing.T, only *api.ScanFilter, ready func(context.Context) bool) (pulled []string, results []scanner.Result) {
+	t.Helper()
 	st, _ := store.Open(t.TempDir())
 	fd := &fakeDocker{
 		containers: []docker.Container{
@@ -64,6 +69,8 @@ func runTwoUpdates(t *testing.T, only *api.ScanFilter) (pulled []string, results
 		Gate:      scanGate(),
 		ApplyOnly: applyOnlyFor(only),
 		Now:       time.Now,
+
+		RecoveryReady: ready,
 	})
 	if err != nil {
 		t.Fatal(err)
