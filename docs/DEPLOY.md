@@ -975,6 +975,122 @@ don't explode.
 
 ---
 
+## Old image cleanup
+
+`cleanup.images` (default `false`) removes the image an update replaced, so
+repeated updates do not fill the disk. It is opt-in.
+
+```yaml
+# bulwark.yaml
+cleanup:
+  images: true
+```
+
+- It needs `--apply` and `--data-dir`. With `cleanup.images: true`, an
+  `--apply` start without `--data-dir` is refused with an error. Without
+  `--apply` nothing is recorded or removed (startup logs a line saying so).
+- Recording is always on for an `--apply` run that has a data dir, whether or
+  not `cleanup.images` is set: each superseded image, each pin (below) and
+  each in-flight update is written to `image-cleanup.json`. Only the sweep
+  (the removal) is gated by `cleanup.images`, so turning it on later finds
+  complete records. Images superseded by an older Bulwark were never
+  recorded, but one of them can still be removed: an image that Bulwark
+  recorded as superseded for one container may also be the unrecorded
+  rollback image of another container that no record protects. Bulwark keeps
+  every image a container (running or stopped) uses, but nothing else.
+- Every Bulwark process on one Docker daemon must share one `--data-dir`
+  when `cleanup.images` is on. A process with its own data dir does not see
+  the others' records, pins or in-flight updates and could remove an image
+  they still need.
+- Only images Bulwark itself superseded are removed, never anything else on
+  the host (no general prune). Removal passes `noprune=true`, so untagged
+  parent images are never removed with it.
+- The rollback image is the container's newest recorded superseded image
+  (order is the record sequence, never the clock). It is kept until the
+  *next* successful update of the same container. After two successful
+  updates only the current and previous images remain, once the snapshot
+  retention (`snapshots.retention`, default 24h) has passed when snapshots are
+  configured: an image behind a retained snapshot is kept as long as that
+  snapshot exists, because restoring it may need the image; a snapshot pruned
+  in a cycle releases its image in the same cycle.
+- A snapshot that a rollback keeps is pinned: after a failed rollback the
+  snapshot is kept for good, and after a clean rollback that restored it the
+  snapshot is never destroyed or retained either, so it stays on disk. The
+  image the container ran is recorded as pinned and is never removed. Removing
+  a pinned record (`"pinned": true` in `image-cleanup.json`) is a manual edit.
+  No pin is written when the snapshot was destroyed (an update aborted before
+  any new container ran). Startup recovery pins the old image the same way
+  for any snapshot it leaves on disk.
+- Failed-rollback snapshots from BEFORE this release were not pinned. If you
+  have such snapshots (or any kept snapshot you may still restore), add a
+  pinned record for the image each one needs BEFORE you enable
+  `cleanup.images`. Add an entry to the `images` array of
+  `image-cleanup.json` (use a `seq` higher than every existing one, and raise
+  `next_seq` above it; stop Bulwark while you edit). The image ID is the one
+  the container ran before the failed update. Take it from the restored
+  container or from the `<name>-bulwark-old` container
+  (`docker inspect --format '{{.Image}}' <container>`), or from the old image
+  in Bulwark's history/audit record of that update. Do NOT resolve a tag such
+  as `app:latest` (`docker image inspect <tag>`): the tag already points at the
+  newly pulled image, so you would pin the wrong one. Rollbacks during
+  `--apply` runs without `--data-dir` were never pinned either.
+
+  ```json
+  {
+    "container": "sonarr",
+    "image_id": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "seq": 7,
+    "superseded_at": "2026-01-02T03:04:05Z",
+    "pinned": true,
+    "snapshot_id": "tank/data/sonarr@bulwark-pre",
+    "backend": "zfs"
+  }
+  ```
+
+  A file that does not exist yet starts as
+  `{"version": 2, "next_seq": 8, "images": [ ...records... ]}`.
+- Retained snapshots written by an older Bulwark do not name their image.
+  While any exists, cleanup removes nothing: it logs a warning that lists
+  those records (container/snapshot id) each pass. It resumes when those
+  records are pruned (snapshot retention expiry) or when you remove them:
+  after confirming you no longer need the snapshot, delete it with your
+  backend and remove its entry from the retention file in the data dir.
+- Two safety markers stop the sweep entirely. (1) An `--apply` run writes a
+  lease record (naming the image the container runs) to `image-cleanup.json`
+  before it pulls and drops it when the update returns. Updates, startup
+  recovery and the sweep all hold the apply lock, so a lease the sweep sees
+  means a crashed update, never another process mid-update. Startup recovery
+  drops the leases of the updates it resolves (after pinning the image of a
+  snapshot it keeps); the sweep converts any other lease at once into a pin
+  of its image, which is never removed, and logs a warning. A lease that
+  names no image blocks
+  the sweep with the marker instead. (2) If a pin or a lease could not be
+  written, Bulwark logs an error and appends a line (UTC time and reason,
+  fsynced) to the file `image-cleanup.blocked` in the data dir; while it
+  exists the sweep removes nothing and logs a warning with its path. Check
+  `image-cleanup.json` and your kept snapshots, then delete the marker to
+  resume.
+- An image used by any container (running, stopped, created, held, or a
+  `*-bulwark-old` leftover) is never removed, nor one that is another
+  container's rollback image. A container whose update did not apply in the
+  cycle keeps all its images. Removal never uses force: Docker refuses an
+  image that is still in use or referenced in more than one repository
+  (several tags in one repository are untagged and the image is deleted),
+  and a reply that only untagged it does not count as removed; Bulwark keeps the record and retries
+  later. A container that reports no image ID makes the pass remove nothing.
+- Any doubt keeps the image: an unreadable record file, container list or
+  retention file removes nothing, and a corrupt `image-cleanup.json` is
+  reported as an error, never reset. At most 20 records are kept per
+  container; older ones are forgotten, not removed.
+- The sweep runs after any `--apply` scan cycle that returned no error, under
+  the same gate as snapshot pruning: not in a dry run, not outside the
+  maintenance window, and not for a per-image API trigger.
+- Behind a docker-socket-proxy, image DELETE must be allowed: `IMAGES=1` and
+  `POST=1` for tecnativa-style proxies (for example
+  `tcp://203.0.113.10:2375`).
+
+---
+
 ## Small options
 
 All are off by default; see `configs/bulwark.example.yaml` for the keys.

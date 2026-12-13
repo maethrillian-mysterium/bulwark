@@ -293,6 +293,7 @@ Flags:`)
 		return fmt.Errorf("run: %w", snapErr)
 	}
 	var upd *updater.Updater
+	noteImageCleanupNeedsApply(loaded, *apply, logger)
 	if *apply {
 		if dc, ok := dockerClient.(*docker.Client); ok {
 			var err error
