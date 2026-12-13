@@ -1012,7 +1012,8 @@ cleanup:
   image the container ran is recorded as pinned and is never removed. Removing
   a pinned record (`"pinned": true` in `image-cleanup.json`) is a manual edit.
   No pin is written when the snapshot was destroyed (an update aborted before
-  the new container was created).
+  any new container ran). Startup recovery pins the old image the same way
+  for any snapshot it leaves on disk.
 - Failed-rollback snapshots from BEFORE this release were not pinned. If you
   have such snapshots (or any kept snapshot you may still restore), add a
   pinned record for the image each one needs BEFORE you enable
@@ -1049,12 +1050,13 @@ cleanup:
   backend and remove its entry from the retention file in the data dir.
 - Two safety markers stop the sweep entirely. (1) An `--apply` run writes a
   lease record (naming the image the container runs) to `image-cleanup.json`
-  before it pulls and drops it when the update returns; the sweep removes
-  nothing while a fresh lease exists (another process is mid-update, `run`
-  and `scan --apply` can share a data dir). A stale lease (older than 24h,
-  undated, or dated more than five minutes in the future: a crashed process)
-  is not dropped: it is converted into a pin of its image, which is never
-  removed, and a warning is logged. A stale lease that names no image blocks
+  before it pulls and drops it when the update returns. Updates, startup
+  recovery and the sweep all hold the apply lock, so a lease the sweep sees
+  means a crashed update, never another process mid-update. Startup recovery
+  drops the leases of the updates it resolves (after pinning the image of a
+  snapshot it keeps); the sweep converts any other lease at once into a pin
+  of its image, which is never removed, and logs a warning. A lease that
+  names no image blocks
   the sweep with the marker instead. (2) If a pin or a lease could not be
   written, Bulwark logs an error and appends a line (UTC time and reason,
   fsynced) to the file `image-cleanup.blocked` in the data dir; while it

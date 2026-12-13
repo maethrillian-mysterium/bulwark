@@ -84,9 +84,11 @@ func TestCleanup_PinFailureWritesMarkerAndBlocksSweep(t *testing.T) {
 	}
 }
 
-// A fresh lease blocks the sweep (Info); a stale lease is ignored and dropped.
-func TestCleanup_LeaseBlocksSweepAndStaleLeaseIsDropped(t *testing.T) {
-	a, b := imgID("a"), imgID("b")
+// The sweep runs under the apply lock, so any lease it sees is orphaned (a
+// crashed update): it becomes a pin of its image at once, however fresh, and
+// the sweep goes on.
+func TestCleanup_OrphanLeaseBecomesPinImmediately(t *testing.T) {
+	a, b, y := imgID("a"), imgID("b"), imgID("y")
 	store := seedStore(t, rec("x", a, 0), rec("x", b, 1))
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	u, fd := sweeper(store)
@@ -94,27 +96,26 @@ func TestCleanup_LeaseBlocksSweepAndStaleLeaseIsDropped(t *testing.T) {
 	var logs strings.Builder
 	u.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 
-	if _, err := store.Lease("y", imgID("y"), now.Add(-time.Hour)); err != nil {
+	if _, err := store.Lease("y", y, now.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if removed, err := u.CleanupSupersededImages(context.Background(), nil); err != nil || len(removed) != 0 || len(fd.removedImages) != 0 {
-		t.Fatalf("fresh lease: removed=%v err=%v", removed, err)
-	}
-	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "in flight") {
-		t.Errorf("want a Warn line: %s", logs.String())
-	}
-	if len(leasesOf(t, store)) != 1 {
-		t.Fatal("a fresh lease must be kept")
-	}
-
-	// Age it past 24h: ignored, dropped, and the sweep proceeds.
-	u.Now = func() time.Time { return now.Add(24 * time.Hour) }
 	removed, err := u.CleanupSupersededImages(context.Background(), nil)
 	if err != nil || len(removed) != 1 || removed[0] != a {
-		t.Fatalf("stale lease: removed=%v err=%v", removed, err)
+		t.Fatalf("orphan lease: removed=%v err=%v", removed, err)
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "orphaned") {
+		t.Errorf("want a Warn line: %s", logs.String())
 	}
 	if len(leasesOf(t, store)) != 0 {
-		t.Error("stale lease not dropped")
+		t.Error("the lease must be converted")
+	}
+	if pins := pinsOf(t, store); len(pins) != 1 || pins[0].ImageID != y {
+		t.Fatalf("pins = %+v", pins)
+	}
+	for _, id := range fd.removedImages {
+		if id == y {
+			t.Fatal("removed the pinned image")
+		}
 	}
 }
 

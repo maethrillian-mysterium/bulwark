@@ -53,6 +53,9 @@ type Recovery struct {
 	// Journaled is true when the update was on record (a crash part way);
 	// false for a leftover found with no record.
 	Journaled bool
+	// snapDestroyed is true when recovery destroyed SnapshotID; a snapshot
+	// still on disk after recovery pins the old image (see Recover).
+	snapDestroyed bool
 }
 
 // Recover finishes or undoes updates that a crash, restart or OOM kill
@@ -109,9 +112,31 @@ func (u *Updater) Recover(ctx context.Context, lister ContainerLister) ([]Recove
 
 	var out []Recovery
 	handled := make(map[string]bool, len(entries))
+	// settled holds the containers whose journaled update recovery resolved
+	// and whose snapshot (if any) is destroyed or pinned: their image-cleanup
+	// leases are orphaned and are dropped at the end.
+	settled := map[string]bool{}
 	for _, e := range entries {
 		handled[e.OldID] = true
+		oldImageID := u.recoveryOldImageID(ctx, e, byID)
 		r := u.recoverEntry(e, byID, byName, logger)
+		pinOK := true
+		if u.ImageCleanup != nil && e.SnapshotID != "" && !r.snapDestroyed {
+			// The snapshot stays on disk (restored and kept, a failed
+			// recovery, or one left for a human): restoring it needs the
+			// old image, so that image must never be removed.
+			pinOK = u.pinSnapshotImage(e.Container, oldImageID, e.SnapshotID, "startup recovery", logger)
+			if !pinOK {
+				note := fmt.Sprintf("the image of kept snapshot %s could not be pinned, so image cleanup is blocked", e.SnapshotID)
+				if r.Note != "" {
+					note = r.Note + "; " + note
+				}
+				r.Note = note
+			}
+		}
+		if pinOK && e.Container != "" {
+			settled[e.Container] = true
+		}
 		if err := u.Journal.Delete(e.OldID); err != nil {
 			// Reported, not retried: the next start sees the same entry and
 			// re-runs a recovery that is safe to repeat.
@@ -131,10 +156,57 @@ func (u *Updater) Recover(ctx context.Context, lister ContainerLister) ([]Recove
 		}
 		out = append(out, u.recoverLeftover(c, byName, logger))
 	}
+	u.settleOrphanLeases(settled, logger)
 	for _, r := range out {
 		logger.Warn("updater: startup recovery", "container", r.Container, "action", string(r.Action), "old_id", r.OldID, "new_id", r.NewID, "snapshot", r.SnapshotID, "err", r.Err)
 	}
 	return out, nil
+}
+
+// recoveryOldImageID is the image ID the old container ran: the journal's,
+// else the old container's own, else "" (the caller then blocks the sweep).
+func (u *Updater) recoveryOldImageID(ctx context.Context, e JournalEntry, byID map[string]docker.Container) string {
+	if e.OldImageID != "" || u.ImageCleanup == nil || e.SnapshotID == "" {
+		return e.OldImageID
+	}
+	if _, ok := byID[e.OldID]; !ok {
+		return ""
+	}
+	ictx, cancel := context.WithTimeout(ctx, u.recoveryTimeout())
+	defer cancel()
+	insp, err := u.Docker.InspectContainer(ictx, e.OldID)
+	if err != nil || insp == nil {
+		return ""
+	}
+	return insp.Image
+}
+
+// settleOrphanLeases drops the image-cleanup leases of the containers
+// recovery resolved. Recovery holds the apply lock, so those leases belong
+// to the crashed update: a kept snapshot is already pinned, and a destroyed
+// or absent one needs nothing. A failure only leaves the lease for the
+// sweep, which turns it into a pin.
+func (u *Updater) settleOrphanLeases(settled map[string]bool, logger *slog.Logger) {
+	if u.ImageCleanup == nil || len(settled) == 0 {
+		return
+	}
+	recs, err := u.ImageCleanup.List()
+	if err != nil {
+		logger.Warn("updater: recovery could not read the image-cleanup leases; the sweep will pin them", "err", err)
+		return
+	}
+	var drop []SupersededImage
+	for _, r := range recs {
+		if r.Lease && settled[r.Container] {
+			drop = append(drop, r)
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	if err := u.ImageCleanup.Drop(drop); err != nil {
+		logger.Warn("updater: recovery could not drop orphaned image-cleanup leases; the sweep will pin them", "err", err)
+	}
 }
 
 // recoverEntry resolves one journaled update.
@@ -194,6 +266,8 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		if u.Snapshots != nil && e.SnapshotID != "" {
 			if err := u.Snapshots.Destroy(ctx, e.SnapshotID); err != nil {
 				r.Note = fmt.Sprintf("snapshot %s could not be destroyed (%s); remove it by hand", e.SnapshotID, err)
+			} else {
+				r.snapDestroyed = true
 			}
 		}
 		r.Action = RecoveryCompleted
@@ -237,7 +311,7 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		}
 	}
 	rollback := func(newID string, newRan bool) Recovery {
-		err := u.rollbackPreserved(e.OldID, e.Container, preserved, newID, newRan, e.SnapshotID, nil, restoreGuard, hctx, "", nil, e.RestartPolicy, logger)
+		err := u.rollbackPreserved(e.OldID, e.Container, preserved, newID, newRan, e.SnapshotID, &r.snapDestroyed, restoreGuard, hctx, "", nil, e.RestartPolicy, logger)
 		if err != nil {
 			r.Action = RecoveryFailed
 			r.Err = fmt.Errorf("%w: %w", ErrRollbackFailed, err)
@@ -270,6 +344,7 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		// the restart is a no-op on a container about to be killed.
 		res := Result{SnapshotID: e.SnapshotID}
 		u.recoverBeforeCreate(&res, insp, e.Container, errors.New("bulwark stopped mid-update"), true, e.RestartPolicy, logger)
+		r.snapDestroyed = res.SnapshotDestroyed
 		if res.Outcome != OutcomeStopFailedRestored {
 			r.Action = RecoveryFailed
 			r.Err = res.Err

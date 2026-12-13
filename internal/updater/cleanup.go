@@ -100,7 +100,7 @@ type ImageCleanupStorer interface {
 	// ConvertStaleLeases turns every stale lease with an image into a pinned
 	// record and removes every stale lease without one (returned in dropped:
 	// the caller must block the sweep for them).
-	ConvertStaleLeases(now time.Time) (pinned, dropped []SupersededImage, err error)
+	ConvertStaleLeases(now time.Time, all bool) (pinned, dropped []SupersededImage, err error)
 	// MarkBlocked appends a line to the marker that stops the sweep; Blocked
 	// reports whether it exists (an error to find out counts as blocked).
 	MarkBlocked(reason string) error
@@ -175,7 +175,7 @@ func (s *ImageCleanupStore) Put(r SupersededImage) error {
 	r.ImageID = normImageID(r.ImageID)
 	var pinned, dropped []SupersededImage
 	err := s.update(func(d *imageCleanupDoc) {
-		pinned, dropped = convertStaleLeases(d, s.now())
+		pinned, dropped = convertStaleLeases(d, s.now(), false)
 		if !(r.Pinned && hasPin(d, r)) {
 			appendRecord(d, &r)
 		}
@@ -232,11 +232,14 @@ func hasPin(d *imageCleanupDoc, r SupersededImage) bool {
 // image removable. A stale lease without an image cannot be turned into a
 // pin: it is removed and returned in dropped, for the caller to block the
 // sweep. Duplicate pins collapse.
-func convertStaleLeases(d *imageCleanupDoc, now time.Time) (pinned, dropped []SupersededImage) {
+//
+// With all set, every lease counts as stale: the caller holds the apply lock,
+// so no update is in flight and any lease seen belongs to a crashed one.
+func convertStaleLeases(d *imageCleanupDoc, now time.Time, all bool) (pinned, dropped []SupersededImage) {
 	kept := d.Images[:0:0]
 	seenPin := map[string]bool{}
 	for _, r := range d.Images {
-		if r.Lease && leaseStale(r, now) {
+		if r.Lease && (all || leaseStale(r, now)) {
 			if r.ImageID == "" {
 				dropped = append(dropped, r)
 				continue
@@ -311,9 +314,9 @@ func (s *ImageCleanupStore) afterConvert(pinned, dropped []SupersededImage) erro
 }
 
 // ConvertStaleLeases converts the stale leases under the lock (see
-// convertStaleLeases) and returns what it did. The caller logs and blocks.
-func (s *ImageCleanupStore) ConvertStaleLeases(now time.Time) (pinned, dropped []SupersededImage, err error) {
-	err = s.update(func(d *imageCleanupDoc) { pinned, dropped = convertStaleLeases(d, now) })
+// convertStaleLeases; all converts every lease) and returns what it did. The caller logs and blocks.
+func (s *ImageCleanupStore) ConvertStaleLeases(now time.Time, all bool) (pinned, dropped []SupersededImage, err error) {
+	err = s.update(func(d *imageCleanupDoc) { pinned, dropped = convertStaleLeases(d, now, all) })
 	return pinned, dropped, err
 }
 
@@ -326,7 +329,7 @@ func (s *ImageCleanupStore) Lease(container, image string, at time.Time) (Supers
 	r := SupersededImage{Container: container, ImageID: normImageID(image), Lease: true, LeasedAt: at, SupersededAt: at}
 	var pinned, dropped []SupersededImage
 	err := s.update(func(d *imageCleanupDoc) {
-		pinned, dropped = convertStaleLeases(d, s.now())
+		pinned, dropped = convertStaleLeases(d, s.now(), false)
 		appendRecord(d, &r)
 	})
 	if err != nil {
@@ -543,8 +546,9 @@ func (s *ImageCleanupStore) write(d imageCleanupDoc) error {
 // recordSupersededImage is called once the update is decided (the new
 // container is healthy and its dependents are re-pointed) and BEFORE the old
 // container is removed: once the old container is gone its image can look
-// unused to a sweep in another process (`run` and `scan --apply` can share a
-// data dir), so the record must already be there. Not recording is the safe
+// unused to a sweep, so the record must already be there. The apply lock
+// now keeps a sweep in another process (`run` and `scan --apply` can share a
+// data dir) out; the ordering stays as defence in depth. Not recording is the safe
 // direction (the image is simply never cleaned), so every doubt skips it: no
 // store, no old image ID, an unreadable new container, or a new container
 // that did not actually move off the old image. A store error is a warning
@@ -581,9 +585,11 @@ func (u *Updater) recordSupersededImage(ctx context.Context, res *Result, contai
 // update of container (which runs image) is in flight. It returns the func
 // that drops the lease (deferred by the caller so it runs on every return
 // path) and the func that stores the snapshot taken for this update in the
-// lease. The sweep removes nothing while a fresh lease exists: another
-// process's sweep could otherwise see this update's old image unused and
-// unrecorded. A lease left behind by a crash becomes a pin of its image. A
+// lease. The apply lock excludes a sweep in another process while the update
+// runs; the lease is kept as defence in depth (a sweep that did see it
+// would otherwise see this update's old image unused and unrecorded). A
+// lease left behind by a crash is settled by startup recovery, or becomes a
+// pin of its image in the next sweep. A
 // store failure aborts nothing but blocks the sweep via the marker file.
 func (u *Updater) holdImageCleanupLease(res *Result, container, image string, logger *slog.Logger) (drop func(), noteSnapshot func(snapshotID string)) {
 	if u.ImageCleanup == nil {
@@ -598,7 +604,7 @@ func (u *Updater) holdImageCleanupLease(res *Result, container, image string, lo
 	}
 	drop = func() {
 		if err := u.ImageCleanup.Drop([]SupersededImage{rec}); err != nil {
-			logger.Warn("updater: could not drop the image-cleanup lease; it becomes a pin after 24h", "container", container, "err", err)
+			logger.Warn("updater: could not drop the image-cleanup lease; the next sweep turns it into a pin", "container", container, "err", err)
 		}
 	}
 	noteSnapshot = func(snapshotID string) {
@@ -638,17 +644,45 @@ func (u *Updater) pinKeptSnapshotImage(res *Result, container string, insp *dock
 	if u.ImageCleanup == nil || insp == nil || insp.Image == "" || res.SnapshotID == "" || res.SnapshotDestroyed || res.SnapshotRetained || u.Snapshots == nil {
 		return
 	}
-	rec := SupersededImage{Container: container, ImageID: insp.Image, SupersededAt: u.now().UTC(), Pinned: true, SnapshotID: res.SnapshotID, Backend: u.Snapshots.Name()}
-	if id, ok := u.Snapshots.(snapshot.Identifier); ok {
-		rec.Identity = id.Identity()
+	if !u.pinSnapshotImage(container, insp.Image, res.SnapshotID, "", logger) {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("image cleanup: could not pin image %s of the kept snapshot %s; image cleanup is blocked", insp.Image, res.SnapshotID))
+	}
+}
+
+// pinSnapshotImage records imageID as pinned for a snapshot left on disk,
+// and blocks the sweep (marker) when it cannot: an empty imageID or a failed
+// write. It reports whether the pin is in place. reason names the caller's
+// situation for the marker.
+func (u *Updater) pinSnapshotImage(container, imageID, snapshotID, reason string, logger *slog.Logger) bool {
+	if u.ImageCleanup == nil {
+		return true
+	}
+	if imageID == "" {
+		logger.Error("updater: no image ID for a kept snapshot; image cleanup is blocked until the marker file is removed", "container", container, "snapshot", snapshotID)
+		u.blockImageCleanup(withReason(reason, fmt.Sprintf("the old image of %s is unknown, so the image behind kept snapshot %s could not be pinned", container, snapshotID)), logger)
+		return false
+	}
+	rec := SupersededImage{Container: container, ImageID: imageID, SupersededAt: u.now().UTC(), Pinned: true, SnapshotID: snapshotID}
+	if u.Snapshots != nil {
+		rec.Backend = u.Snapshots.Name()
+		if id, ok := u.Snapshots.(snapshot.Identifier); ok {
+			rec.Identity = id.Identity()
+		}
 	}
 	if err := u.ImageCleanup.Put(rec); err != nil {
-		logger.Error("updater: could not pin the image behind a kept snapshot; image cleanup is blocked until the marker file is removed", "container", container, "image", insp.Image, "snapshot", res.SnapshotID, "err", err)
-		res.Warnings = append(res.Warnings, fmt.Sprintf("image cleanup: could not pin image %s of the kept snapshot %s: %v; image cleanup is blocked", insp.Image, res.SnapshotID, err))
-		u.blockImageCleanup(fmt.Sprintf("could not pin image %s of kept snapshot %s for %s: %v", insp.Image, res.SnapshotID, container, err), logger)
-		return
+		logger.Error("updater: could not pin the image behind a kept snapshot; image cleanup is blocked until the marker file is removed", "container", container, "image", imageID, "snapshot", snapshotID, "err", err)
+		u.blockImageCleanup(withReason(reason, fmt.Sprintf("could not pin image %s of kept snapshot %s for %s: %v", imageID, snapshotID, container, err)), logger)
+		return false
 	}
-	logger.Info("updater: image behind the kept snapshot pinned (never cleaned up)", "container", container, "image", insp.Image, "snapshot", res.SnapshotID, "outcome", res.Outcome)
+	logger.Info("updater: image behind the kept snapshot pinned (never cleaned up)", "container", container, "image", imageID, "snapshot", snapshotID)
+	return true
+}
+
+func withReason(reason, msg string) string {
+	if reason == "" {
+		return msg
+	}
+	return reason + ": " + msg
 }
 
 // CleanupSupersededImages removes the images that updates superseded and
@@ -671,6 +705,11 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 	if u.ImageCleanup == nil {
 		return nil, nil
 	}
+	// A caller that has already given up gets no sweep. Checked first: when
+	// the lock is free, lockApply's select would otherwise pick at random.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	logger := u.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -683,17 +722,19 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 		return nil, err
 	}
 	defer unlock()
-	// A stale lease (a crashed update) becomes a pin of its image, never
-	// vanishes; one without an image blocks the sweep through the marker.
-	pinnedNow, droppedNow, err := u.ImageCleanup.ConvertStaleLeases(u.now())
+	// Every store writer runs under the apply lock, so a lease seen here
+	// belongs to a crashed update (recovery settles the ones it knows). It
+	// becomes a pin of its image at once, never vanishes; one without an
+	// image blocks the sweep through the marker.
+	pinnedNow, droppedNow, err := u.ImageCleanup.ConvertStaleLeases(u.now(), true)
 	if err != nil {
 		return nil, fmt.Errorf("convert stale leases: %w", err)
 	}
 	for _, r := range pinnedNow {
-		logger.Warn("updater: a stale image-cleanup lease was converted into a pin of its image (a crashed update may have left a snapshot that needs it)", "container", r.Container, "image", r.ImageID)
+		logger.Warn("updater: an orphaned image-cleanup lease (a crashed update) was converted into a pin of its image (it may have left a snapshot that needs it)", "container", r.Container, "image", r.ImageID)
 	}
 	for _, r := range droppedNow {
-		reason := fmt.Sprintf("a stale lease of %s named no image, so no pin could be written", r.Container)
+		reason := fmt.Sprintf("an orphaned lease of %s named no image, so no pin could be written", r.Container)
 		logger.Warn("updater: "+reason+"; image cleanup is blocked until the marker file is removed", "container", r.Container)
 		u.blockImageCleanup(reason, logger)
 	}
@@ -716,13 +757,13 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 	kept := recs[:0:0]
 	for _, r := range recs {
 		if r.Lease {
-			fresh++ // stale ones were converted above; any left is fresh
+			fresh++ // all were converted above; one here appeared since
 			continue
 		}
 		kept = append(kept, r)
 	}
 	if fresh > 0 {
-		logger.Warn("updater: an update is in flight (apply lease younger than 24h); image cleanup removes nothing this pass", "leases", fresh)
+		logger.Warn("updater: an image-cleanup lease appeared during the sweep; image cleanup removes nothing this pass", "leases", fresh)
 		return nil, nil
 	}
 	recs = kept

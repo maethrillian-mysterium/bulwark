@@ -384,8 +384,9 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		res.Err = errors.New("inspect: container has no name")
 		return res
 	}
-	// Registered BEFORE the pin defer so it runs AFTER it: a sweep in another
-	// process must never see neither the lease nor the pin.
+	// Registered BEFORE the pin defer so it runs AFTER it: a sweep must never
+	// see neither the lease nor the pin. The apply lock already excludes a
+	// sweep in another process; the ordering is defence in depth.
 	dropLease, noteLeaseSnapshot := u.holdImageCleanupLease(&res, originalName, insp.Image, logger)
 	defer dropLease()
 	// A rollback keeps its snapshot; pin the image it needs.
@@ -575,6 +576,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		Container:  originalName,
 		OldID:      insp.ID,
 		OldImage:   insp.ImageRef,
+		OldImageID: insp.Image,
 		NewImage:   targetImage,
 		SnapshotID: res.SnapshotID,
 		// SnapshotTarget and SnapshotInferred let recovery repeat the
@@ -1039,8 +1041,8 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 // Every phase runs on a fresh context, never the caller's: rollback must
 // complete even when the update's own context was cancelled.
 //
-// The snapshot is destroyed only in the unused case (no new container was
-// ever created), which sets *snapshotDestroyed. After a clean restore it is
+// The snapshot is destroyed only in the unused case (no new container ran,
+// newRan false: none was created, or it was never started), which sets *snapshotDestroyed. After a clean restore it is
 // KEPT, untracked: nothing destroys or retains it, so image cleanup pins the
 // image it needs (see pinKeptSnapshotImage).
 func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID string, newRan bool, snapshotID string, snapshotDestroyed *bool, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, policy docker.RestartPolicy, logger *slog.Logger) error {

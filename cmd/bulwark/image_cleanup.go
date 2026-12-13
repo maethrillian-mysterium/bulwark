@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/internal/updater"
@@ -46,6 +47,9 @@ func noteImageCleanupNeedsApply(loaded *config.Config, apply bool, logger *slog.
 	logger.Info("cleanup.images is enabled but this run is not --apply; no images will be recorded or removed")
 }
 
+// sweepTimeout bounds one sweep including its wait for the apply lock.
+const sweepTimeout = 10 * time.Minute
+
 // cleanupSupersededImages runs after pruneRetainedSnapshots, under the same
 // gate: only a real apply cycle that ran inside the maintenance window and
 // covered the whole fleet. It runs after the prune on purpose, so a snapshot
@@ -68,7 +72,13 @@ func cleanupSupersededImages(ctx context.Context, cfg scanCycleConfig, res scanC
 			skip[name] = true
 		}
 	}
-	if _, err := cfg.Updater.CleanupSupersededImages(ctx, skip); err != nil {
+	// The sweep must not inherit the scan's context: POST /scans carries a
+	// 5-minute one that a long apply cycle can have used up. It gets its own
+	// budget: the sweep's removal budget plus a margin for waiting on the
+	// apply lock.
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sweepTimeout)
+	defer cancel()
+	if _, err := cfg.Updater.CleanupSupersededImages(sctx, skip); err != nil {
 		logger.Warn("old image cleanup failed; will retry next cycle", "err", err)
 	}
 }
