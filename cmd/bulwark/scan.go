@@ -209,6 +209,7 @@ Flags:`)
 
 	var upd *updater.Updater
 	var verifyGate *verify.Gate
+	noteImageCleanupNeedsApply(loaded, *apply, logger)
 	if *apply {
 		// scan.go's one-shot CLI doesn't have a daemon-owned configstore;
 		// pass nil so only yaml is consulted. Enforced before the client

@@ -621,3 +621,14 @@ func TestRecreateBudget_CoversDependents(t *testing.T) {
 		t.Fatalf("budget %s, want %s", got, want)
 	}
 }
+
+// A journal write that fails at the healthy phase means recovery would roll
+// the update back: the superseded image is not recorded (it just stays).
+func TestApply_HealthyJournalWriteFailsRecordsNoSupersededImage(t *testing.T) {
+	f := newCleanupFixture(t, imgID("a"), imgID("b"))
+	f.u.Journal = &failOnPhase{recordingJournal: newRecordingJournal(), phase: PhaseHealthy}
+	f.update("old-id")
+	if recs := f.records(); len(recs) != 0 {
+		t.Fatalf("recorded %+v although the healthy phase was not journaled", recs)
+	}
+}

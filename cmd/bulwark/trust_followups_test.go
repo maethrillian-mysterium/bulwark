@@ -105,7 +105,14 @@ func TestU10n_ErroredScanFailedDependencyStackSkips(t *testing.T) {
 	// unless a case says otherwise.
 	historyAt := func(t *testing.T, st *store.Store, d string, at time.Time) {
 		t.Helper()
-		row := store.ScanResultRecord{ContainerID: "id-db", ContainerName: "db", UpdateAvailable: d != "", RegistryDigest: d, Level: types.RiskSafe}
+		// A recorded good scan knows both digests; with no update the
+		// registry digest is the running one.
+		running := "sha256:" + strings.Repeat("9", 64)
+		reg := d
+		if reg == "" {
+			reg = running
+		}
+		row := store.ScanResultRecord{ContainerID: "id-db", ContainerName: "db", UpdateAvailable: d != "", LocalDigest: running, RegistryDigest: reg, Level: types.RiskSafe}
 		if _, err := st.RecordScan(store.ScanRecord{StartedAt: at, Results: []store.ScanResultRecord{row}}); err != nil {
 			t.Fatal(err)
 		}
