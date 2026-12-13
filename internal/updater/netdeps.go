@@ -60,6 +60,8 @@ type netDependent struct {
 	cfg        docker.CreateContainerConfig
 
 	healthTimeout time.Duration // the dependent's own bulwark.health.timeout; 0 = default
+	restartCount  int           // RestartCount at the pre-flight: a higher one later means a restart since
+	startedAt     time.Time     // StartedAt at the pre-flight: a different one later means a restart since
 
 	touched     bool   // a stop or rename was attempted: d.running is its live state from then
 	preserved   string // name the old container is to be (or was) renamed to
@@ -248,6 +250,13 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	if hc.AutoRemove {
 		return nil, errors.New("created with --rm (auto-remove): stopping it would delete it, so it cannot be preserved for a rollback; update the parent by hand")
 	}
+	// A dependent that cannot pass the health wait right now fails it twice,
+	// recreated and restored, so the update would end rollback_failed with
+	// the parent down for nothing. Hold instead; the hold clears on its own
+	// once the dependent has been up and healthy for the stability window.
+	if reason := u.notSettled(insp); reason != "" {
+		return nil, errors.New(reason)
+	}
 	// Never move a dependent to a different image as a side effect: the
 	// reference it was created from must still resolve to the image it runs.
 	img, err := u.Docker.InspectImage(ctx, ref)
@@ -269,7 +278,7 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	}
 	_ = json.Unmarshal(insp.Config, &cc)
 	ht := docker.ParseLabels(docker.OperatorLabels(cc.Labels, img.Labels).Labels).HealthTimeout
-	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, wasRunning: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht}, nil
+	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, wasRunning: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht, restartCount: insp.RestartCount, startedAt: insp.StartedAt}, nil
 }
 
 // checkDependentImage fails when the reference the dependent was created
@@ -395,7 +404,37 @@ func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.Containe
 	}
 	for _, c := range joiners {
 		if d := knownDependent(deps, c.ID); d != nil {
-			d.wasRunning = d.wasRunning || c.State == "running"
+			// Started crash-looping during the hook or pull: a restart since
+			// the pre-flight, or one in progress now.
+			live, err := u.Docker.InspectContainer(ctx, d.oldID)
+			if err != nil {
+				return fmt.Errorf("%w: %s: re-inspect before stopping: %w", ErrDependentsUnverifiable, d.name, err)
+			}
+			if live == nil {
+				return fmt.Errorf("%w: %s left the network of %s since the pre-flight", ErrDependentsUnverifiable, d.name, parent.NameWithoutSlash())
+			}
+			// A manual or tool-driven restart (autoheal, compose up) resets
+			// RestartCount to 0, so a changed start time counts as a restart
+			// too.
+			// A dependent stopped then and stopped now is not started by the
+			// update, whatever it did in between.
+			stillStopped := !d.wasRunning && c.State != "running" && c.State != "restarting" && !live.Running && !live.Restarting
+			if !stillStopped && (c.State == "restarting" || live.Restarting || live.RestartCount > d.restartCount ||
+				!live.StartedAt.Equal(d.startedAt)) {
+				return fmt.Errorf("%w: %s: dependent started or restarted since the pre-flight (crash loop?); %s", ErrDependentsUnverifiable, d.name, unsettledWayOut)
+			}
+			// Stopped on its own (a crash with restart policy "no") or by
+			// hand during the hook or pull: the update would start it again.
+			if d.wasRunning && !live.Running && !live.Restarting {
+				return fmt.Errorf("%w: %s: dependent stopped since the pre-flight; the next cycle leaves it stopped", ErrDependentsUnverifiable, d.name)
+			}
+			if reason := u.notSettled(live); reason != "" {
+				return fmt.Errorf("%w: %s: %s", ErrDependentsUnverifiable, d.name, reason)
+			}
+			// The checks above already hold a dependent that was stopped at
+			// the pre-flight and runs now; kept as defence in depth, from the
+			// live state notSettled vetted, not the list's.
+			d.wasRunning = d.wasRunning || live.Running
 		} else {
 			return fmt.Errorf("%w: %s joined the network of %s since the pre-flight", ErrDependentsUnverifiable, c.Name, parent.NameWithoutSlash())
 		}
@@ -690,4 +729,84 @@ func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*ne
 		strayErr = u.strayJoinersOfNew(newID, originalName, deps)
 	}
 	return joinRollbackErrs(strayErr, u.rollbackPreserved(parent.ID, originalName, preservedName, newID, newRan, snapshotID, snapshotDestroyed, restoreGuard, hctx, rollbackHook, hookRunner, policy, logger))
+}
+
+// unsettledWayOut ends every not-settled hold: the hold clears on its own
+// once the dependent is stable, except when the parent's current version is
+// what breaks it, which only a manual update of the parent can fix.
+const unsettledWayOut = "held until it is stable; if the parent breaks it, update the parent by hand, else fix or stop the dependent"
+
+// notSettled returns why a running dependent cannot pass the health wait's
+// checks right now, or "" when it can. The health wait fails a dependent
+// that restarts, or that is not healthy by its timeout, on the recreate and
+// again on the restore. Between restarts the engine reports a crash-looping
+// container as running with Restarting false, and a manual or tool-driven
+// restart resets RestartCount to 0, so the start time is what counts: a
+// dependent started within the stability window has not proved it stays up.
+// A HEALTHCHECK dependent must also be healthy now. A stopped dependent is
+// not started by the update, so it is never held here.
+func (u *Updater) notSettled(c *docker.ContainerInspect) string {
+	if c.Restarting {
+		return "dependent is restarting (restart policy crash loop); " + unsettledWayOut
+	}
+	if !c.Running {
+		return ""
+	}
+	if c.StartedAt.IsZero() {
+		// Fail closed: without a start time there is no telling how long
+		// it has been up.
+		return "dependent is running but its start time is unknown; update the parent by hand"
+	}
+	if u.now().Sub(c.StartedAt) < u.stabilityWindow() && !u.verifiedSince(c) {
+		return fmt.Sprintf("dependent started less than %s ago (restarts %d; crash loop?); %s", u.stabilityWindow(), c.RestartCount, unsettledWayOut)
+	}
+	if c.Health != docker.HealthNone && c.Health != docker.HealthHealthy {
+		return fmt.Sprintf("dependent's health check is %s; %s, or fix its health check", c.Health, unsettledWayOut)
+	}
+	return ""
+}
+
+// verified records containers bulwark started and saw pass the health wait,
+// with the engine's StartedAt at the passing poll: a shared-network dependent
+// updated earlier in the same cycle has already proved it stays up, so its
+// parent's update need not wait out a stability window for it (see
+// notSettled). Comparing only engine timestamps keeps bulwark's clock out of
+// it. Process-wide and keyed by the engine's unique container ID, because
+// callers shallow-copy the Updater. A dependent's own health timeout may have
+// clamped the window the health wait used; the re-point waits with the same
+// timeout, and a later crash still shows as a restart or a new StartedAt.
+var verified = struct {
+	sync.Mutex
+	started map[string]time.Time
+}{started: map[string]time.Time{}}
+
+// markVerified records that bulwark started id and saw it pass the health
+// wait while the engine reported startedAt.
+func (u *Updater) markVerified(id string, startedAt time.Time) {
+	if id == "" || startedAt.IsZero() {
+		return
+	}
+	verified.Lock()
+	defer verified.Unlock()
+	if len(verified.started) >= 256 { // only the current cycle matters
+		clear(verified.started)
+	}
+	verified.started[id] = startedAt
+}
+
+// verifiedSince reports whether c is a container bulwark started and
+// verified, not restarted since: no restart-policy restart and the very start
+// it was verified in.
+func (u *Updater) verifiedSince(c *docker.ContainerInspect) bool {
+	verified.Lock()
+	at, ok := verified.started[c.ID]
+	verified.Unlock()
+	return ok && c.RestartCount == 0 && c.StartedAt.Equal(at)
+}
+
+// resetVerified forgets every verified container. Tests only.
+func resetVerified() {
+	verified.Lock()
+	clear(verified.started)
+	verified.Unlock()
 }

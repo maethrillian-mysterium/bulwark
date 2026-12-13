@@ -22,6 +22,7 @@ const (
 // ndFixture is a parent "app" (p-id) with one dependent "sidecar" (d-id)
 // that joins its network namespace.
 func ndFixture(depRunning bool) (*Updater, *fakeDocker) {
+	resetVerified()
 	parent := sampleInspect("p-id", "app", ndParentImg)
 	dep := sampleInspect("d-id", "sidecar", ndDepImg)
 	dep.Running = depRunning
@@ -244,6 +245,24 @@ func TestNetDeps_PreflightRefusals(t *testing.T) {
 		},
 		"image moved": func(fd *fakeDocker) { fd.imageIDs[ndDepImg] = "sha256:other" },
 		"image gone":  func(fd *fakeDocker) { delete(fd.imageIDs, ndDepImg) },
+		"crash-looping dependent": func(fd *fakeDocker) {
+			fd.containers["d-id"].Restarting = true
+		},
+		// between restarts the engine reports a crash loop as running
+		"recently restarted by policy": func(fd *fakeDocker) {
+			fd.containers["d-id"].RestartCount = 3
+			fd.containers["d-id"].StartedAt = time.Now().Add(-2 * time.Second)
+		},
+		// a manual or autoheal restart resets RestartCount to 0
+		"recently started, count reset": func(fd *fakeDocker) {
+			fd.containers["d-id"].StartedAt = time.Now().Add(-2 * time.Second)
+		},
+		"unhealthy dependent": func(fd *fakeDocker) {
+			fd.healthByID = map[string]docker.HealthStatus{"d-id": docker.HealthUnhealthy}
+		},
+		"dependent health still starting": func(fd *fakeDocker) {
+			fd.healthByID = map[string]docker.HealthStatus{"d-id": docker.HealthStarting}
+		},
 		"auto-remove dependent": func(fd *fakeDocker) {
 			fd.containers["d-id"].HostConfig = json.RawMessage(`{"NetworkMode":"container:p-id","AutoRemove":true}`)
 		},
@@ -414,6 +433,135 @@ func TestNetDeps_JoinerBeforeStopBlocksUntouched(t *testing.T) {
 	}
 }
 
+// A dependent that starts crash-looping during the hook or pull is held
+// before the parent is stopped.
+func TestNetDeps_DependentCrashLoopingBeforeStopBlocksUntouched(t *testing.T) {
+	u, fd := ndFixture(true)
+	base := fd.listFn
+	fd.listFn = func(n int) []docker.Container {
+		out := base(n)
+		if n < 2 {
+			return out
+		}
+		for i := range out {
+			if out[i].ID == "d-id" {
+				out[i].State = "restarting"
+			}
+		}
+		return out
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !errors.Is(res.Err, ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "restarted since the pre-flight") {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+	for _, o := range fd.ops {
+		if strings.HasPrefix(o, "stop:") || strings.HasPrefix(o, "rename:") || strings.HasPrefix(o, "create:") {
+			t.Errorf("side effect %q ran: %v", o, fd.ops)
+		}
+	}
+}
+
+// A dependent restarted by its policy during the hook or pull (it reads
+// "running" again by the pre-stop re-list) is held before the parent stop.
+func TestNetDeps_DependentRestartedSincePreflightBlocksUntouched(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			fd.containers["d-id"].RestartCount++
+		}
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "restarted since the pre-flight") {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "stop:p-id") >= 0 {
+		t.Errorf("parent stopped: %v", fd.ops)
+	}
+}
+
+// A dependent removed between the pre-stop re-list and its re-inspect (the
+// list is stale, the inspect 404s) holds the update with nothing touched.
+func TestNetDeps_DependentGoneAtPreStopInspectBlocksUntouched(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			delete(fd.containers, "d-id")
+		}
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "left the network") {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "stop:p-id") >= 0 {
+		t.Errorf("parent stopped: %v", fd.ops)
+	}
+}
+
+// A dependent restarted by hand or by a tool (autoheal, compose up) during
+// the hook or pull has RestartCount reset to 0: the changed start time still
+// holds the update before the parent stop.
+func TestNetDeps_DependentManuallyRestartedSincePreflightBlocks(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.containers["d-id"].RestartCount = 5
+	fd.containers["d-id"].StartedAt = time.Now().Add(-time.Hour)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			fd.containers["d-id"].RestartCount = 0
+			fd.containers["d-id"].StartedAt = time.Now().Add(-30 * time.Minute)
+		}
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "restarted since the pre-flight") {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "stop:p-id") >= 0 {
+		t.Errorf("parent stopped: %v", fd.ops)
+	}
+}
+
+// A dependent turning unhealthy during the hook or pull is held before the
+// parent stop.
+func TestNetDeps_DependentUnhealthyAtPreStopBlocks(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			fd.healthByID = map[string]docker.HealthStatus{"d-id": docker.HealthUnhealthy}
+		}
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "health check is unhealthy") || !strings.Contains(res.Err.Error(), "update the parent by hand") {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "stop:p-id") >= 0 {
+		t.Errorf("parent stopped: %v", fd.ops)
+	}
+}
+
+// The start-time window uses the updater's clock, not the wall clock.
+func TestNetDeps_StartWindowUsesUpdaterClock(t *testing.T) {
+	u, fd := ndFixture(true)
+	started := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	fd.containers["d-id"].StartedAt = started
+	u.Now = func() time.Time { return started.Add(10 * time.Second) }
+	// bounded: without the fix the frozen clock would stall the health wait
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if res := u.ApplyWithOptions(ctx, "p-id", ndTarget, ApplyOptions{}); !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "started less than") {
+		t.Fatalf("outcome %s blocked=%v err %v", res.Outcome, res.DependentsBlocked, res.Err)
+	}
+}
+
+// A restart long ago is not a crash loop: the update proceeds.
+func TestNetDeps_OldPolicyRestartIsNotACrashLoop(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.containers["d-id"].RestartCount = 5
+	fd.containers["d-id"].StartedAt = time.Now().Add(-time.Hour)
+	res := ndApply(u)
+	if res.Outcome != OutcomeApplied {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+}
+
 // A dependent removed during the hook or pull: the prepared set is stale, so
 // the update is held before the parent is stopped.
 func TestNetDeps_DependentGoneBeforeStopBlocksUntouched(t *testing.T) {
@@ -498,26 +646,119 @@ func TestNetDeps_ImageMovedByPullFailsAndRollsBack(t *testing.T) {
 }
 
 // A dependent started during the pull must not be left stopped.
-func TestNetDeps_DependentStartedDuringPullIsStarted(t *testing.T) {
+func TestNetDeps_DependentStartedDuringPullHolds(t *testing.T) {
 	u, fd := ndFixture(false)
 	fd.hook = func(op string) {
 		if op == "list" && fd.listCalls == 2 {
 			fd.containers["d-id"].Running = true
+			fd.containers["d-id"].StartedAt = time.Now()
+		}
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "restarted since the pre-flight") {
+		t.Fatalf("outcome %s blocked=%v err %v", res.Outcome, res.DependentsBlocked, res.Err)
+	}
+	if opIndex(fd.ops, "stop:p-id") >= 0 {
+		t.Errorf("parent stopped: %v", fd.ops)
+	}
+}
+
+// A dependent stopped at the pre-flight and stopped again at the pre-stop
+// re-check is not started by the update, whatever it did in between: no hold.
+func TestNetDeps_StoppedDependentThatRanInBetweenDoesNotHold(t *testing.T) {
+	u, fd := ndFixture(false)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			fd.containers["d-id"].StartedAt = time.Now().Add(-time.Minute)
+			fd.containers["d-id"].RestartCount = 2
+		}
+	}
+	if res := ndApply(u); res.Outcome != OutcomeApplied {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+}
+
+// The pre-stop list says running but the inspect a moment later says
+// exited (started during the pull, then crashed): the update would start it,
+// so the changed start time holds.
+func TestNetDeps_ListRunningInspectExitedAtPreStopHolds(t *testing.T) {
+	u, fd := ndFixture(false)
+	base := fd.listFn
+	fd.listFn = func(n int) []docker.Container {
+		out := base(n)
+		if n == 2 {
+			for i := range out {
+				if out[i].ID == "d-id" {
+					out[i].State = "running"
+				}
+			}
+			fd.containers["d-id"].StartedAt = time.Now()
+		}
+		return out
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || opIndex(fd.ops, "start:new-sidecar") >= 0 {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+}
+
+// A dependent stopped at both checks but started before the repoint is
+// still started on the new parent, not left stopped.
+func TestNetDeps_DependentStartedAfterPreStopIsStarted(t *testing.T) {
+	u, fd := ndFixture(false)
+	// inspects of d-id: pre-flight (0), pre-stop (1), repoint (2)
+	fd.inspectMutate = func(id string, n int, c *docker.ContainerInspect) {
+		if id == "d-id" && n >= 2 {
+			c.Running = true
 		}
 	}
 	res := ndApply(u)
 	if res.Outcome != OutcomeApplied {
-		t.Fatalf("outcome %s err %v", res.Outcome, res.Err)
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
 	}
 	if opIndex(fd.ops, "start:new-sidecar") < 0 || !res.Dependents[0].Restarted {
 		t.Errorf("dependent left stopped: %v / %+v", fd.ops, res.Dependents)
 	}
 }
 
+// A dependent running at the pre-flight that stopped during the hook or
+// pull (a crash under restart policy "no", or docker stop) is not started
+// again by the update: held before the parent stop.
+func TestNetDeps_DependentStoppedSincePreflightHolds(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			fd.containers["d-id"].Running = false
+		}
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "stopped since the pre-flight") {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "stop:p-id") >= 0 || opIndex(fd.ops, "start:new-sidecar") >= 0 {
+		t.Errorf("side effects ran: %v", fd.ops)
+	}
+}
+
+// A running dependent with no readable start time holds (fail closed).
+func TestNetDeps_RunningDependentWithoutStartTimeHolds(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.containers["d-id"].StartedAt = time.Time{}
+	if res := ndApply(u); !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "start time is unknown") {
+		t.Fatalf("outcome %s blocked=%v err %v", res.Outcome, res.DependentsBlocked, res.Err)
+	}
+}
+
 // The restarted dependent must pass its health wait, not just run.
 func TestNetDeps_RestartedDependentMustBeHealthy(t *testing.T) {
 	u, fd := ndFixture(true)
-	fd.healthByID = map[string]docker.HealthStatus{"new-app": docker.HealthUnhealthy, "d-id": docker.HealthUnhealthy}
+	fd.healthByID = map[string]docker.HealthStatus{"new-app": docker.HealthUnhealthy}
+	// healthy at the pre-flight; unhealthy once restarted by the rollback
+	fd.hook = func(op string) {
+		if op == "start:d-id" {
+			fd.healthByID["d-id"] = docker.HealthUnhealthy
+		}
+	}
 	res := ndApply(u)
 	if res.Outcome != OutcomeRollbackFailed || res.RolledBack || !strings.Contains(res.Err.Error(), "sidecar") {
 		t.Fatalf("outcome %s rolledBack %v err %v", res.Outcome, res.RolledBack, res.Err)
@@ -783,8 +1024,9 @@ func TestNetDeps_JoinerOfNewParentFailsRollback(t *testing.T) {
 func TestNetDeps_UntouchedDependentUninspectableIsRollbackFailed(t *testing.T) {
 	u, fd := ndFixture(true)
 	fd.healthByID = map[string]docker.HealthStatus{"new-app": docker.HealthUnhealthy}
+	// gone after the parent stop (the pre-stop re-check would hold it earlier)
 	fd.hook = func(op string) {
-		if op == "list" && fd.listCalls == 2 {
+		if op == "start:new-app" {
 			delete(fd.containers, "d-id")
 		}
 	}
@@ -871,5 +1113,39 @@ func TestNetDeps_LeftoverOldDependentWarns(t *testing.T) {
 	u2, _ := ndFixture(false)
 	if res := ndApply(u2); len(res.Warnings) != 0 {
 		t.Errorf("clean update warned: %v", res.Warnings)
+	}
+}
+
+// A dependent bulwark itself started and verified (updated earlier in the
+// same cycle) does not wait out the window again, unless it restarted since.
+func TestNetDeps_VerifiedDependentSkipsWindowUnlessRestarted(t *testing.T) {
+	cases := map[string]struct {
+		startedAgo time.Duration
+		restarts   int
+		wantHold   bool
+	}{
+		"verified, not restarted":         {startedAgo: 20 * time.Second, wantHold: false},
+		"restarted after verification":    {startedAgo: 5 * time.Second, wantHold: true},
+		"policy restart since (count up)": {startedAgo: 20 * time.Second, restarts: 1, wantHold: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			u, fd := ndFixture(true)
+			id := "verified-" + strings.ReplaceAll(name, " ", "-")
+			d := fd.containers["d-id"]
+			delete(fd.containers, "d-id")
+			d.ID = id
+			fd.containers[id] = d
+			fd.listed[1].ID = id
+			t.Cleanup(resetVerified)
+			now := time.Now()
+			u.markVerified(id, now.Add(-20*time.Second)) // the start it was verified in
+			d.StartedAt = now.Add(-tc.startedAgo)
+			d.RestartCount = tc.restarts
+			res := ndApply(u)
+			if res.DependentsBlocked != tc.wantHold {
+				t.Fatalf("blocked=%v want %v: outcome %s err %v", res.DependentsBlocked, tc.wantHold, res.Outcome, res.Err)
+			}
+		})
 	}
 }

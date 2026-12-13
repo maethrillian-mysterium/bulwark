@@ -42,6 +42,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/cve"
@@ -251,6 +252,7 @@ func sampleUpdaterInspect(id, name, imageRef string) *docker.ContainerInspect {
 		Image:           "sha256:old",
 		ImageRef:        imageRef,
 		Running:         true,
+		StartedAt:       time.Now().Add(-time.Hour), // settled: up longer than the stability window
 		Health:          docker.HealthNone,
 		Config:          []byte(`{"Image":"` + imageRef + `","Env":["TZ=UTC"]}`),
 		HostConfig:      []byte(`{"Binds":["/data:/data"]}`),

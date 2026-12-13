@@ -283,6 +283,10 @@ type Result struct {
 	// Warnings are non-fatal conditions the operator should act on.
 	Warnings []string
 
+	// PreUpdateHookRan is true once the pre-update hook was started: from
+	// then on an aborted update may have left the hook's side effects.
+	PreUpdateHookRan bool
+
 	Err error
 }
 
@@ -494,6 +498,12 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// level snapshots before any system mutations happen. Failure aborts.
 	if opts.PreUpdateHook != "" {
 		hctx.Action = hooks.ActionPreUpdate
+		if err := ctx.Err(); err != nil {
+			// The caller gave up before the hook started: nothing ran.
+			res.Err = fmt.Errorf("not started: %w", err)
+			return res
+		}
+		res.PreUpdateHookRan = true
 		out, err := hookRunner.Run(ctx, opts.PreUpdateHook, hctx, 0)
 		if err != nil {
 			res.Err = fmt.Errorf("pre-update hook: %w", err)
@@ -690,7 +700,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// back because Bulwark's 5s daemon default fired too early. The
 	// per-container value is read from the inspect we already did in
 	// step 2, so there's no extra Docker round-trip.
-	healthy, finalStatus, healthErr := u.waitForHealthyWithTimeout(ctx, newID, graceOverride, opts.HealthTimeout)
+	healthy, finalStatus, verifiedStart, healthErr := u.waitHealthy(ctx, newID, graceOverride, opts.HealthTimeout)
 	res.HealthStatus = finalStatus
 	if !healthy {
 		cause := fmt.Errorf("health check failed: status=%s", finalStatus)
@@ -786,6 +796,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		hooks.Invoke(ctx, hookRunner, opts.PostUpdateHook, hctx, logger)
 	}
 	res.Outcome = OutcomeApplied
+	u.markVerified(newID, verifiedStart)
 	logger.Info("updater: update applied", "container", originalName, "new_id", newID, "old_id", insp.ID)
 	return res
 }
@@ -1347,6 +1358,13 @@ func (w *restartWatch) observe(insp *docker.ContainerInspect, at time.Time) stri
 // timeout (from the bulwark.health.timeout label) that wins over the
 // daemon-wide u.HealthTimeout when positive.
 func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, graceOverride, timeoutOverride time.Duration) (bool, docker.HealthStatus, error) {
+	ok, st, _, err := u.waitHealthy(ctx, id, graceOverride, timeoutOverride)
+	return ok, st, err
+}
+
+// waitHealthy is waitForHealthyWithTimeout that also returns, on success,
+// the engine's StartedAt for the container at the passing poll.
+func (u *Updater) waitHealthy(ctx context.Context, id string, graceOverride, timeoutOverride time.Duration) (bool, docker.HealthStatus, time.Time, error) {
 	now := u.Now
 	if now == nil {
 		now = time.Now
@@ -1392,16 +1410,16 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 	for {
 		select {
 		case <-ctx.Done():
-			return false, lastStatus, ctx.Err()
+			return false, lastStatus, time.Time{}, ctx.Err()
 		default:
 		}
 
 		insp, err := u.Docker.InspectContainer(ctx, id)
 		if err != nil {
-			return false, lastStatus, err
+			return false, lastStatus, time.Time{}, err
 		}
 		if insp == nil {
-			return false, lastStatus, errors.New("container disappeared during health wait")
+			return false, lastStatus, time.Time{}, errors.New("container disappeared during health wait")
 		}
 		lastStatus = insp.Health
 
@@ -1409,7 +1427,7 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 		// HEALTHCHECK: fail now rather than wait out the timeout (or, for a
 		// container without a HEALTHCHECK, accept a flickering Running).
 		if reason := watch.observe(insp, now()); reason != "" {
-			return false, insp.Health, errors.New(reason)
+			return false, insp.Health, time.Time{}, errors.New(reason)
 		}
 
 		if insp.Health != docker.HealthHealthy {
@@ -1419,10 +1437,10 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 		case docker.HealthHealthy:
 			healthyRun++
 			if healthyRun >= u.HealthThreshold {
-				return true, insp.Health, nil
+				return true, insp.Health, insp.StartedAt, nil
 			}
 		case docker.HealthUnhealthy:
-			return false, insp.Health, nil
+			return false, insp.Health, time.Time{}, nil
 		case docker.HealthNone:
 			if !clampLogged {
 				clampLogged = true
@@ -1432,19 +1450,19 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 			// for the stability window (measured from the first Running
 			// poll) and the startup grace has passed.
 			if insp.Running && !now().Before(graceUntil) && !now().Before(watch.runningAt.Add(window)) {
-				return true, insp.Health, nil
+				return true, insp.Health, insp.StartedAt, nil
 			}
 		}
 
 		if now().After(deadline) {
-			return false, lastStatus, fmt.Errorf("health check timed out after %s", timeout)
+			return false, lastStatus, time.Time{}, fmt.Errorf("health check timed out after %s", timeout)
 		}
 
 		t := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return false, lastStatus, ctx.Err()
+			return false, lastStatus, time.Time{}, ctx.Err()
 		case <-t.C:
 		}
 	}

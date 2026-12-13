@@ -119,6 +119,7 @@ func (s *stubUpdaterDocker) StartContainer(_ context.Context, id string) error {
 	atomic.AddInt32(&s.starts, 1)
 	if c, ok := s.containers[id]; ok {
 		c.Running = true
+		c.StartedAt = time.Now() // as an engine reports a fresh start
 		c.Health = s.startupHealth
 	}
 	return nil
