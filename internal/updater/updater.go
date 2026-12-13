@@ -691,6 +691,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// per-container value is read from the inspect we already did in
 	// step 2, so there's no extra Docker round-trip.
 	healthy, finalStatus, healthErr := u.waitForHealthyWithTimeout(ctx, newID, graceOverride, opts.HealthTimeout)
+	healthyAt := u.now()
 	res.HealthStatus = finalStatus
 	if !healthy {
 		cause := fmt.Errorf("health check failed: status=%s", finalStatus)
@@ -786,6 +787,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		hooks.Invoke(ctx, hookRunner, opts.PostUpdateHook, hctx, logger)
 	}
 	res.Outcome = OutcomeApplied
+	u.markVerified(newID, healthyAt)
 	logger.Info("updater: update applied", "container", originalName, "new_id", newID, "old_id", insp.ID)
 	return res
 }

@@ -431,7 +431,9 @@ func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.Containe
 			if reason := u.notSettled(live); reason != "" {
 				return fmt.Errorf("%w: %s: %s", ErrDependentsUnverifiable, d.name, reason)
 			}
-			// the live state notSettled vetted, not the list's
+			// The checks above already hold a dependent that was stopped at
+			// the pre-flight and runs now; kept as defence in depth, from the
+			// live state notSettled vetted, not the list's.
 			d.wasRunning = d.wasRunning || live.Running
 		} else {
 			return fmt.Errorf("%w: %s joined the network of %s since the pre-flight", ErrDependentsUnverifiable, c.Name, parent.NameWithoutSlash())
@@ -732,7 +734,7 @@ func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*ne
 // unsettledWayOut ends every not-settled hold: the hold clears on its own
 // once the dependent is stable, except when the parent's current version is
 // what breaks it, which only a manual update of the parent can fix.
-const unsettledWayOut = "held until it is stable; if the parent breaks it, update the parent by hand"
+const unsettledWayOut = "held until it is stable; if the parent breaks it, update the parent by hand, else fix or stop the dependent"
 
 // notSettled returns why a running dependent cannot pass the health wait's
 // checks right now, or "" when it can. The health wait fails a dependent
@@ -755,11 +757,47 @@ func (u *Updater) notSettled(c *docker.ContainerInspect) string {
 		// it has been up.
 		return "dependent is running but its start time is unknown; update the parent by hand"
 	}
-	if u.now().Sub(c.StartedAt) < u.stabilityWindow() {
+	if u.now().Sub(c.StartedAt) < u.stabilityWindow() && !u.verifiedSince(c) {
 		return fmt.Sprintf("dependent started less than %s ago (restarts %d; crash loop?); %s", u.stabilityWindow(), c.RestartCount, unsettledWayOut)
 	}
 	if c.Health != docker.HealthNone && c.Health != docker.HealthHealthy {
 		return fmt.Sprintf("dependent's health check is %s; %s, or fix its health check", c.Health, unsettledWayOut)
 	}
 	return ""
+}
+
+// verified records containers bulwark started and saw pass the health wait,
+// with when: a shared-network dependent updated earlier in the same cycle has
+// already proved it stays up, so its parent's update need not wait out a
+// stability window for it (see notSettled). Process-wide and keyed by the
+// engine's unique container ID, because callers shallow-copy the Updater.
+var verified = struct {
+	sync.Mutex
+	at map[string]time.Time
+}{at: map[string]time.Time{}}
+
+// markVerified records that bulwark started id and saw it pass the health
+// wait at at.
+func (u *Updater) markVerified(id string, at time.Time) {
+	if id == "" {
+		return
+	}
+	verified.Lock()
+	defer verified.Unlock()
+	for k, t := range verified.at { // keep it small: only recent ones matter
+		if at.Sub(t) > time.Hour {
+			delete(verified.at, k)
+		}
+	}
+	verified.at[id] = at
+}
+
+// verifiedSince reports whether c is a container bulwark started and
+// verified, not restarted since: no restart-policy restart and a start time
+// no later than the verification.
+func (u *Updater) verifiedSince(c *docker.ContainerInspect) bool {
+	verified.Lock()
+	at, ok := verified.at[c.ID]
+	verified.Unlock()
+	return ok && c.RestartCount == 0 && !c.StartedAt.After(at)
 }

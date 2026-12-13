@@ -1114,3 +1114,36 @@ func TestNetDeps_LeftoverOldDependentWarns(t *testing.T) {
 		t.Errorf("clean update warned: %v", res.Warnings)
 	}
 }
+
+// A dependent bulwark itself started and verified (updated earlier in the
+// same cycle) does not wait out the window again, unless it restarted since.
+func TestNetDeps_VerifiedDependentSkipsWindowUnlessRestarted(t *testing.T) {
+	cases := map[string]struct {
+		startedAgo time.Duration
+		restarts   int
+		wantHold   bool
+	}{
+		"verified, not restarted":         {startedAgo: 20 * time.Second, wantHold: false},
+		"restarted after verification":    {startedAgo: 5 * time.Second, wantHold: true},
+		"policy restart since (count up)": {startedAgo: 20 * time.Second, restarts: 1, wantHold: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			u, fd := ndFixture(true)
+			id := "verified-" + strings.ReplaceAll(name, " ", "-")
+			d := fd.containers["d-id"]
+			delete(fd.containers, "d-id")
+			d.ID = id
+			fd.containers[id] = d
+			fd.listed[1].ID = id
+			now := time.Now()
+			u.markVerified(id, now.Add(-10*time.Second))
+			d.StartedAt = now.Add(-tc.startedAgo)
+			d.RestartCount = tc.restarts
+			res := ndApply(u)
+			if res.DependentsBlocked != tc.wantHold {
+				t.Fatalf("blocked=%v want %v: outcome %s err %v", res.DependentsBlocked, tc.wantHold, res.Outcome, res.Err)
+			}
+		})
+	}
+}
