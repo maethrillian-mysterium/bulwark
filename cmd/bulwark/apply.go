@@ -283,10 +283,25 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			candidates = append(candidates, applyCandidate{r: r, project: project, held: &applyOutcome{Blocked: true, HoldReason: selfHoldReason, OldImage: r.Container.Image, NewImage: pinnedRef(r)}})
 			continue
 		}
+		// keepRemembered: a check on this good scan could not run, so it
+		// is no verdict; a hold remembered from its last evaluation keeps
+		// holding its stack this cycle, as on an errored scan.
+		keepRemembered := func(check string) {
+			if rec.st == nil {
+				return
+			}
+			if why := rememberedHold(r, rec.st); why != "" {
+				logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "reason", check+" could not run, and "+why, "dry_run", rec.dryRun)
+				markHeld(project, r.Container.Name)
+				memHeld[r.Container.Name] = true
+			}
+		}
 		tier, why := applyEligibility(r, rec.st, gate)
 		if tier == tierHold {
 			if !unknownEligibility(why) {
 				judged[r.Container.Name] = r
+			} else {
+				keepRemembered("an eligibility check")
 			}
 			if why != "" {
 				logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "reason", why, "dry_run", rec.dryRun)
@@ -313,6 +328,8 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 				"reason", r.CooldownReason, "until", r.CooldownUntil.UTC().Format(time.RFC3339), "dry_run", rec.dryRun)
 			if !r.CooldownUntil.IsZero() {
 				judged[r.Container.Name] = r // a measured age; a cooldown that could not be checked is no verdict
+			} else {
+				keepRemembered("the cooldown check")
 			}
 			continue
 		}
@@ -332,6 +349,8 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 				"reason", "not pinned and no trusted signature verified: "+summary, "dry_run", rec.dryRun)
 			if verdict != nil && verdict.Signature.Evaluated && verdict.Signature.Err == nil {
 				judged[r.Container.Name] = r // definitely unsigned, not a check that errored
+			} else {
+				keepRemembered("the signature check")
 			}
 			continue
 		}
@@ -974,7 +993,18 @@ func carryPeers(subset, all []scanner.Result, st *store.Store, gate *verify.Gate
 			}
 			continue
 		}
-		if !r.HasUpdate() || r.Assessment == nil || r.MonitorOnly {
+		if r.MonitorOnly {
+			continue
+		}
+		if st != nil && rememberedHold(r, st) != "" {
+			// Held when it was last evaluated, and outside the subset this
+			// cycle does not re-judge it: it rides along as a hold, never
+			// applied or evaluated.
+			r.HoldOnly = true
+			out = append(out, r)
+			continue
+		}
+		if !r.HasUpdate() || r.Assessment == nil {
 			continue
 		}
 		tier, _ := applyEligibility(r, st, gate)
@@ -1085,16 +1115,25 @@ func erroredScanHold(r scanner.Result, st *store.Store, gate *verify.Gate, hist 
 	// Any other hold (trust gate, snapshot, labels, crash-looping) it carried
 	// when it was last evaluated keeps holding: the scan that could re-judge
 	// it did not run, and a check that cannot run never releases a hold.
+	if why := rememberedHold(r, st); why != "" {
+		return fmt.Sprintf("scan failed (%s), and %s", cause, why)
+	}
+	return ""
+}
+
+// rememberedHold returns why r was held when it was last evaluated (the
+// stack-hold memory, file or in-process backstop), or "" when it was not.
+// Unreadable memory is a hold (fail closed).
+func rememberedHold(r scanner.Result, st *store.Store) string {
 	project := r.Container.ComposeProject()
 	holds, err := st.StackHoldsForContainer(r.Container.ID, r.Container.Name, project)
 	if err != nil {
-		return fmt.Sprintf("scan failed (%s) and the stack-hold memory is unreadable: %v", cause, err)
+		return fmt.Sprintf("the stack-hold memory is unreadable: %v", err)
 	}
 	holds = append(holds, unrecordedHolds.forContainer(st, r.Container.ID, r.Container.Name, project)...)
 	if len(holds) > 0 {
 		h := holds[0]
-		return fmt.Sprintf("scan failed (%s), and it was held when last evaluated at %s: %s",
-			cause, h.HeldAt.UTC().Format(time.RFC3339), h.Reason)
+		return fmt.Sprintf("it was held when last evaluated at %s: %s", h.HeldAt.UTC().Format(time.RFC3339), h.Reason)
 	}
 	return ""
 }

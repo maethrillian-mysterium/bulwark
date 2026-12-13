@@ -1038,3 +1038,78 @@ func TestU10o_PhaseTwoRefusalWrittenAtOnce(t *testing.T) {
 		t.Fatal("db's refusal must be on disk before solo's pull")
 	}
 }
+
+// Review round 7, major 1: a check that cannot run on a good scan (the
+// signature check errored, the cooldown could not be measured) is no
+// verdict, and the remembered hold keeps holding: a pinned db stays behind.
+func TestU10o_CheckThatCannotRunKeepsHolding(t *testing.T) {
+	cases := map[string]func(*scanner.Result) *verify.Gate{
+		"signature check errored": func(*scanner.Result) *verify.Gate {
+			g := sigGate(verify.ModeBlock, "")
+			g.Signature = errSigVerifier{}
+			return g
+		},
+		"cooldown unmeasured": func(r *scanner.Result) *verify.Gate {
+			r.CooldownReason = "first-seen memory unreadable or unwritable: boom"
+			return sigGate(verify.ModeBlock, "")
+		},
+	}
+	for name, arrange := range cases {
+		t.Run(name, func(t *testing.T) {
+			st := openStore(t)
+			seedHold(t, st, "app-id", "app", "media")
+			results, stub := stackFixture(nil)
+			pinResults(t, st, results[1:]) // db pinned; app unpinned SAFE
+			gate := arrange(&results[0])
+			out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), gate, api.NewMetrics(), nil)
+			if oc := out["db"]; !oc.StackSkipped || oc.StackPeer != "app" || len(stub.pullOrder) != 0 {
+				t.Fatalf("db must stay behind app, got %+v pulls %v", out, stub.pullOrder)
+			}
+		})
+	}
+}
+
+// Review round 7, major 1 (subsets): a peer outside the subset that was
+// held when last evaluated rides along as a hold, even with a good scan.
+func TestU10o_SubsetCarriesRememberedPeer(t *testing.T) {
+	st := openStore(t)
+	seedHold(t, st, "app-id", "app", "media")
+	results, stub := stackFixture(nil)
+	pinResults(t, st, results)
+	sub := withFailedHolds(results[1:], results, st, scanGate())
+	out := applyEligibleUpdates(context.Background(), sub, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if oc := out["db"]; !oc.StackSkipped || oc.StackPeer != "app" || len(stub.pullOrder) != 0 {
+		t.Fatalf("urgent subset: db must stay behind remembered app, got %+v pulls %v", out, stub.pullOrder)
+	}
+	if holds, _ := st.StackHoldsForContainer("app-id", "app", "media"); len(holds) != 1 {
+		t.Fatalf("a carried hold-only peer keeps its record, got %v", holds)
+	}
+	// A monitor-only peer is never carried.
+	results[0].MonitorOnly = true
+	if sub := withFailedHolds(results[1:], results, st, scanGate()); len(sub) != 1 {
+		t.Fatalf("a monitor-only peer must not be carried, got %d", len(sub))
+	}
+	erroredAt(&results[0])
+	if sub := withFailedHolds(results[1:], results, st, scanGate()); len(sub) != 1 {
+		t.Fatalf("an errored monitor-only peer must not be carried, got %d", len(sub))
+	}
+}
+
+// Review round 7, minor 2: a depends-on chain outside any compose project
+// through an incomplete scan behind a dependency that failed this cycle.
+func TestU10o_ChainBehindFailedDependency(t *testing.T) {
+	st := openStore(t)
+	_, stub := stackFixture(nil)
+	f, i := standalone(stub, "f"), standalone(stub, "i", "f")
+	erroredAt(&i)
+	results := []scanner.Result{f, i, standalone(stub, "d", "i")}
+	pinResults(t, st, results)
+	stub.failPull = true
+	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if out["f"].Success || out["f"].StackSkipped {
+		t.Fatalf("test setup: f must fail, got %+v", out)
+	}
+	if oc := out["d"]; !oc.StackSkipped || oc.StackPeer != "i" {
+		t.Fatalf("d must stay behind i -> failed f, got %+v", out)
+	}
+}

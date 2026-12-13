@@ -141,7 +141,11 @@ running and its registry digest, it keeps holding its compose project and its
 fixed label). An incomplete scan that would have been stack-skipped this
 cycle (its compose project held or failed, or a dependency held, failed or
 itself such a scan, to any depth) also holds its own `bulwark.depends-on`
-dependents, as that stack-skip would have.
+dependents, as that stack-skip would have. The same holds when its scan succeeds
+but a check on it cannot run (a signature check that errored, a cooldown that
+could not be measured, unreadable failure or approval state). In an
+urgent-only or per-image run, a container outside the selection that has
+such a record rides along as a hold, whatever its scan says.
 
 A record is cleared only by a cycle that reaches a definite verdict on the
 container that is not a hold: no update (both digests known), BREAKING,

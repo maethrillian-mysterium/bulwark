@@ -38,9 +38,9 @@ type StackHoldRecord struct {
 	ContainerName  string `json:"container_name"`
 	ComposeProject string `json:"compose_project,omitempty"`
 	RegistryDigest string `json:"registry_digest,omitempty"`
-	// Kind names the hold's source (the apply phase's own vocabulary), so a
-	// reader can tell a hold that depends on the registry scan from one the
-	// current cycle re-checked without it.
+	// Kind names the hold's source in the apply phase's own vocabulary
+	// (trust-gate, labels, failed, apply-refused, stack-skipped, ...), for
+	// whoever reads the file.
 	Kind   string    `json:"kind,omitempty"`
 	Reason string    `json:"reason"`
 	HeldAt time.Time `json:"held_at"`
