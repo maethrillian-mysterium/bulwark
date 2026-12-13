@@ -1018,9 +1018,14 @@ cleanup:
   pinned record for the image each one needs BEFORE you enable
   `cleanup.images`. Add an entry to the `images` array of
   `image-cleanup.json` (use a `seq` higher than every existing one, and raise
-  `next_seq` above it; stop Bulwark while you edit). The image ID is the
-  `Image` of the container as it ran before the failed update
-  (`docker image inspect --format '{{.Id}}' <image>`):
+  `next_seq` above it; stop Bulwark while you edit). The image ID is the one
+  the container ran before the failed update. Take it from the restored
+  container or from the `<name>-bulwark-old` container
+  (`docker inspect --format '{{.Image}}' <container>`), or from the old image
+  in Bulwark's history/audit record of that update. Do NOT resolve a tag such
+  as `app:latest` (`docker image inspect <tag>`): the tag already points at the
+  newly pulled image, so you would pin the wrong one. Rollbacks during
+  `--apply` runs without `--data-dir` were never pinned either.
 
   ```json
   {
@@ -1043,12 +1048,16 @@ cleanup:
   after confirming you no longer need the snapshot, delete it with your
   backend and remove its entry from the retention file in the data dir.
 - Two safety markers stop the sweep entirely. (1) An `--apply` run writes a
-  lease record to `image-cleanup.json` before it pulls and drops it when the
-  update returns; the sweep removes nothing while a lease younger than 24h
-  exists (another process is mid-update, `run` and `scan --apply` can share a
-  data dir). A lease older than 24h (a crashed process) is ignored and
-  dropped. (2) If a pin or a lease could not be written, Bulwark logs an
-  error and creates the file `image-cleanup.blocked` in the data dir; while it
+  lease record (naming the image the container runs) to `image-cleanup.json`
+  before it pulls and drops it when the update returns; the sweep removes
+  nothing while a fresh lease exists (another process is mid-update, `run`
+  and `scan --apply` can share a data dir). A stale lease (older than 24h,
+  undated, or dated more than five minutes in the future: a crashed process)
+  is not dropped: it is converted into a pin of its image, which is never
+  removed, and a warning is logged. A stale lease that names no image blocks
+  the sweep with the marker instead. (2) If a pin or a lease could not be
+  written, Bulwark logs an error and appends a line (UTC time and reason,
+  fsynced) to the file `image-cleanup.blocked` in the data dir; while it
   exists the sweep removes nothing and logs a warning with its path. Check
   `image-cleanup.json` and your kept snapshots, then delete the marker to
   resume.
@@ -1056,8 +1065,9 @@ cleanup:
   `*-bulwark-old` leftover) is never removed, nor one that is another
   container's rollback image. A container whose update did not apply in the
   cycle keeps all its images. Removal never uses force: Docker refuses an
-  image that is still in use or tagged elsewhere, and a reply that only
-  untagged it does not count as removed; Bulwark keeps the record and retries
+  image that is still in use or referenced in more than one repository
+  (several tags in one repository are untagged and the image is deleted),
+  and a reply that only untagged it does not count as removed; Bulwark keeps the record and retries
   later. A container that reports no image ID makes the pass remove nothing.
 - Any doubt keeps the image: an unreadable record file, container list or
   retention file removes nothing, and a corrupt `image-cleanup.json` is

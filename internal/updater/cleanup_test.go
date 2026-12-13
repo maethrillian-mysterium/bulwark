@@ -70,6 +70,7 @@ func newCleanupFixture(t *testing.T, startImage string, newImages ...string) *cl
 		HealthInterval: time.Millisecond, HealthTimeout: 100 * time.Millisecond,
 		Now: func() time.Time { return t0.Add(time.Since(base)) },
 	}
+	store.Now = u.Now // leases are dated by u.Now: the store must judge them by the same clock
 	return &cleanupFixture{t: t, fd: fd, store: store, u: u}
 }
 
@@ -844,7 +845,16 @@ func TestCleanup_CapKeepsRetentionProtectedRecords(t *testing.T) {
 	if err := ret.Put(RetainedSnapshot{Container: "x", SnapshotID: "s1", Backend: "fake", RetainedAt: t0, Image: recs[1].ImageID}); err != nil {
 		t.Fatal(err)
 	}
-	store := seedStore(t, recs...)
+	// Written straight to the file: Put itself trims unreferenced records
+	// beyond the cap (TestImageCleanupStore_PutTrimsOnlyUnreferenced).
+	store := NewImageCleanupStore(t.TempDir())
+	if err := store.update(func(d *imageCleanupDoc) {
+		for _, r := range recs {
+			appendRecord(d, &r)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
 	u, fd := sweeper(store)
 	u.Retention = ret
 	for _, r := range recs {

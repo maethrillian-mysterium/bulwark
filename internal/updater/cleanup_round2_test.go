@@ -94,14 +94,14 @@ func TestCleanup_LeaseBlocksSweepAndStaleLeaseIsDropped(t *testing.T) {
 	var logs strings.Builder
 	u.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 
-	if _, err := store.Lease("y", now.Add(-time.Hour)); err != nil {
+	if _, err := store.Lease("y", imgID("y"), now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if removed, err := u.CleanupSupersededImages(context.Background(), nil); err != nil || len(removed) != 0 || len(fd.removedImages) != 0 {
 		t.Fatalf("fresh lease: removed=%v err=%v", removed, err)
 	}
-	if !strings.Contains(logs.String(), "level=INFO") || !strings.Contains(logs.String(), "in flight") {
-		t.Errorf("want an Info line: %s", logs.String())
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "in flight") {
+		t.Errorf("want a Warn line: %s", logs.String())
 	}
 	if len(leasesOf(t, store)) != 1 {
 		t.Fatal("a fresh lease must be kept")
@@ -126,7 +126,7 @@ func TestCleanup_LeaseIsNeverCandidateNewestOrTrimmed(t *testing.T) {
 	// Many stale-but-not-yet-expired leases would block; use ones that are
 	// stale so the sweep runs, and check the records for x are intact.
 	for i := 0; i < maxSupersededPerContainer+3; i++ {
-		if _, err := store.Lease("x", now.Add(-48*time.Hour)); err != nil {
+		if _, err := store.Lease("x", imgID("x"), now.Add(-48*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -136,7 +136,9 @@ func TestCleanup_LeaseIsNeverCandidateNewestOrTrimmed(t *testing.T) {
 	if err != nil || len(removed) != 1 || removed[0] != a {
 		t.Fatalf("removed=%v err=%v; the newest real record %s must stay", removed, err, b)
 	}
-	if got := store2List(t, store); len(got) != 1 || got[0].ImageID != b {
+	// The stale leases became ONE pin of their image (deduplicated).
+	got := store2List(t, store)
+	if len(got) != 2 || got[0].ImageID != b || !got[1].Pinned || got[1].ImageID != imgID("x") {
 		t.Fatalf("records = %+v", got)
 	}
 }
@@ -195,7 +197,7 @@ func TestApply_LeaseFailureBlocksSweepButUpdates(t *testing.T) {
 
 type leaseFails struct{ ImageCleanupStorer }
 
-func (leaseFails) Lease(string, time.Time) (SupersededImage, error) {
+func (leaseFails) Lease(string, string, time.Time) (SupersededImage, error) {
 	return SupersededImage{}, errors.New("disk full")
 }
 

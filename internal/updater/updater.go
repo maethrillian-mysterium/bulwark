@@ -347,7 +347,8 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	}
 	// Registered BEFORE the pin defer so it runs AFTER it: a sweep in another
 	// process must never see neither the lease nor the pin.
-	defer u.holdImageCleanupLease(originalName, logger)()
+	dropLease, noteLeaseSnapshot := u.holdImageCleanupLease(&res, originalName, insp.Image, logger)
+	defer dropLease()
 	// A rollback keeps its snapshot; pin the image it needs.
 	defer func() { u.pinKeptSnapshotImage(&res, originalName, insp, logger) }()
 
@@ -491,6 +492,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}
 		res.SnapshotID = snapID
 		hctx.SnapshotID = snapID
+		noteLeaseSnapshot(snapID)
 		logger.Info("updater: filesystem snapshot taken", "id", snapID, "target", opts.SnapshotTarget)
 	}
 

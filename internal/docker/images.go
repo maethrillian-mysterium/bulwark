@@ -16,8 +16,10 @@ import (
 var ErrImageNotFound = errors.New("docker: image not found")
 
 // ErrImageConflict is returned by RemoveImage when the daemon refuses the
-// removal (409): the image is used by a container, or is referenced by more
-// than one repository or tag. bulwark never forces it.
+// removal (409): the image is used by a container, or is referenced in more
+// than one repository (removal by ID is refused then; several tags in ONE
+// repository are only untagged and the image is deleted). bulwark never
+// forces it.
 var ErrImageConflict = errors.New("docker: image is in use or referenced by several repositories")
 
 // ErrImageNotDeleted is returned by RemoveImage when the daemon answered 200
@@ -26,8 +28,8 @@ var ErrImageConflict = errors.New("docker: image is in use or referenced by seve
 var ErrImageNotDeleted = errors.New("docker: image was only untagged, not deleted")
 
 // RemoveImage deletes the image with the given ID. It never forces: the
-// daemon refuses an image a container uses or that carries several tags, so
-// a mistaken call cannot take down a running service. noprune=true: untagged
+// daemon refuses an image a container uses or that is referenced in more than
+// one repository, so a mistaken call cannot take down a running service. noprune=true: untagged
 // parent images are never removed with it.
 func (c *Client) RemoveImage(ctx context.Context, id string) error {
 	if id == "" {

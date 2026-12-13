@@ -28,6 +28,8 @@ type imgCycleHarness struct {
 	scn   *scanner.Scanner
 	upd   *updater.Updater
 	cur   string // the container's current image ID
+	// overrides, when set, is the per-container snapshot override lookup.
+	overrides snapshotOverrideLookup
 }
 
 func newImgCycleHarness(t *testing.T, health docker.HealthStatus, startImage string) *imgCycleHarness {
@@ -78,7 +80,7 @@ func (h *imgCycleHarness) next(id, newImage string) {
 func (h *imgCycleHarness) cycle() scanCycleResult {
 	h.t.Helper()
 	res, err := runScanCycle(context.Background(), scanCycleConfig{
-		Scanner: h.scn, Updater: h.upd, Apply: true, Store: h.st, Gate: scanGate(),
+		Scanner: h.scn, Updater: h.upd, Apply: true, Store: h.st, Gate: scanGate(), SnapshotOverrides: h.overrides,
 		Now: func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) }, Logger: slog.Default(),
 	})
 	if err != nil {
