@@ -331,15 +331,16 @@ Flags:`)
 	}
 	configPath := fs.String("config", "", "path to bulwark.yaml (optional)")
 	skipNotes := fs.Bool("no-fetch-notes", false, "skip GitHub release-notes fetch")
-	githubTokenDefault, err := config.SecretEnv("BULWARK_GITHUB_TOKEN")
-	if err != nil {
-		return err
-	}
-	githubToken := fs.String("github-token", githubTokenDefault, "GitHub PAT for higher rate limits")
+	githubToken := fs.String("github-token", "", "GitHub PAT for higher rate limits")
 	verbose := fs.Bool("v", false, "verbose progress logging on stderr")
 	if err := fs.Parse(args); err != nil {
 		return errUsage
 	}
+	githubTok, secErr := secretFlagFallback(fs, "github-token", *githubToken, "BULWARK_GITHUB_TOKEN")
+	if secErr != nil {
+		return secErr
+	}
+	*githubToken = githubTok
 	if fs.NArg() != 2 {
 		fs.Usage()
 		return errors.New("check: expected exactly two positional arguments")
@@ -457,4 +458,20 @@ func levelFor(verbose bool) slog.Level {
 		return slog.LevelDebug
 	}
 	return slog.LevelInfo
+}
+
+// secretFlagFallback returns the flag's value when it was set on the command
+// line (even to ""), else the env / _FILE secret. The env value is never a
+// flag default so --help and usage errors cannot print it.
+func secretFlagFallback(fs *flag.FlagSet, flagName, flagVal, envName string) (string, error) {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == flagName {
+			set = true
+		}
+	})
+	if set {
+		return flagVal, nil
+	}
+	return config.SecretEnv(envName)
 }

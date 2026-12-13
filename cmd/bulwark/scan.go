@@ -71,11 +71,7 @@ Flags:`)
 	all := fs.Bool("all", false, "include stopped containers")
 	jsonOut := fs.Bool("json", false, "emit JSON instead of human-readable text")
 	skipNotes := fs.Bool("no-fetch-notes", false, "skip GitHub release-notes fetch")
-	githubTokenDefault, err := config.SecretEnv("BULWARK_GITHUB_TOKEN")
-	if err != nil {
-		return err
-	}
-	githubToken := fs.String("github-token", githubTokenDefault, "GitHub PAT for higher rate limits")
+	githubToken := fs.String("github-token", "", "GitHub PAT for higher rate limits")
 	concurrency := fs.Int("concurrency", 4, "number of containers to inspect in parallel")
 	noColor := fs.Bool("no-color", false, "disable ANSI colour codes in text output")
 	notify := fs.Bool("notify", false, "after scanning, dispatch notifications to channels enabled in config")
@@ -88,6 +84,11 @@ Flags:`)
 	if err := fs.Parse(args); err != nil {
 		return errUsage
 	}
+	githubTok, secErr := secretFlagFallback(fs, "github-token", *githubToken, "BULWARK_GITHUB_TOKEN")
+	if secErr != nil {
+		return secErr
+	}
+	*githubToken = githubTok
 	if fs.NArg() != 0 {
 		fs.Usage()
 		return errors.New("scan: unexpected positional arguments")
