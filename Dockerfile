@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.6
+# syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # Multi-stage build: Node compiles the React dashboard, Go embeds the
 # resulting bundle and produces the daemon binary. The committed
@@ -67,7 +67,7 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
 # correctly when the operator sets TZ. zfs, btrfs-progs and restic are the
 # userspace tools the CLI snapshot backends shell out to; the proxmox
 # backend is HTTP and needs nothing.
-FROM alpine:3.20
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 RUN apk add --no-cache ca-certificates tzdata zfs btrfs-progs restic && \
     addgroup -S bulwark && adduser -S -G bulwark bulwark && \
     mkdir -p /config /data && chown -R bulwark:bulwark /config /data
