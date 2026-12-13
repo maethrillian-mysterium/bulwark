@@ -195,6 +195,11 @@ jobs:
           v="$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2 }' go.mod)"
           [ -n "$v" ] || { echo "::error::no toolchain line in go.mod" >&2; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
+      # Commit time in UTC (same format as the release workflow), not the
+      # repository's updated_at.
+      - name: Commit timestamp
+        id: stamp
+        run: echo "date=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" >> "$GITHUB_OUTPUT"
       - name: Build image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
@@ -208,7 +213,7 @@ jobs:
             GO_VERSION=${{ steps.gover.outputs.version }}
             VERSION=ci
             COMMIT=${{ github.sha }}
-            DATE=${{ github.event.repository.updated_at }}
+            DATE=${{ steps.stamp.outputs.date }}
 
   # Flags newly-added dependencies with known vulnerabilities or
   # disallowed licenses in the PR diff. Free on public repos.
