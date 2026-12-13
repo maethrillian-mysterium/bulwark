@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ranklancer/bulwark/pkg/types"
@@ -66,10 +68,27 @@ const (
 // auditPath is where the JSONL log lives.
 func (s *Store) auditPath() string { return filepath.Join(s.DataDir, "audit.jsonl") }
 
+// auditWriteErrors counts audit events that could not be marshalled or
+// written. Process-wide; exported on /metrics via AuditWriteErrors.
+var auditWriteErrors atomic.Int64
+
+// AuditWriteErrors returns how many audit events were lost to a failed write
+// since the process started.
+func AuditWriteErrors() int64 { return auditWriteErrors.Load() }
+
+// auditFailed counts and logs a lost audit event at ERROR. Only the action
+// name and the error are logged, never the event's fields (they may carry
+// operator-supplied text); os errors name the audit file path only.
+func auditFailed(action, stage string, err error) {
+	auditWriteErrors.Add(1)
+	slog.Error("store: audit event lost", "action", action, "stage", stage, "err", err)
+}
+
 // Audit appends an event to the log. Errors are non-fatal as far as the
 // caller's primary work is concerned — we don't want a full disk to take
-// down the daemon mid-update — so this method ALWAYS returns nil after
-// best-effort write. Errors land in stderr via the slog default logger.
+// down the daemon mid-update — so this method returns nothing and never
+// panics or blocks on failure. A failed write is logged at ERROR (action and
+// error only) and counted (see AuditWriteErrors).
 //
 // A nil receiver is a no-op so callers can pass nil unconditionally to
 // opt out of audit logging.
@@ -86,15 +105,21 @@ func (s *Store) Audit(e AuditEvent) {
 	if err != nil {
 		// Marshal failures should be impossible for our schema; log
 		// and move on so the caller's primary action isn't affected.
+		auditFailed(e.Action, "marshal", err)
 		return
 	}
 	line = append(line, '\n')
 	f, err := os.OpenFile(s.auditPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
+		auditFailed(e.Action, "open", err)
 		return
 	}
-	defer f.Close()
-	_, _ = f.Write(line)
+	if _, err := f.Write(line); err != nil {
+		auditFailed(e.Action, "write", err)
+	}
+	if err := f.Close(); err != nil {
+		auditFailed(e.Action, "close", err)
+	}
 }
 
 // ReadAudit returns up to limit most-recent audit events, newest-first.

@@ -1,7 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,5 +107,30 @@ func TestAudit_ClearAuditWritesTombstone(t *testing.T) {
 	got, _ := s.ReadAudit(0)
 	if len(got) != 1 || got[0].Action != "audit.cleared" || got[0].Actor != "alice" {
 		t.Errorf("expected single tombstone after clear, got %+v", got)
+	}
+}
+
+func TestAudit_WriteFailureIsCountedAndLoggedWithoutSecrets(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(old)
+
+	s := openTestStore(t)
+	// A directory where the log file belongs makes every open fail.
+	if err := os.Mkdir(s.auditPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before := AuditWriteErrors()
+	s.Audit(AuditEvent{Action: ActionDecisionRecorded, Detail: "fieldvalue-must-not-be-logged"})
+	if got := AuditWriteErrors() - before; got != 1 {
+		t.Fatalf("AuditWriteErrors delta = %d, want 1", got)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, ActionDecisionRecorded) {
+		t.Errorf("want an ERROR log naming the action, got %q", out)
+	}
+	if strings.Contains(out, "fieldvalue-must-not-be-logged") {
+		t.Errorf("event field values must not be logged: %q", out)
 	}
 }
