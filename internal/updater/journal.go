@@ -42,10 +42,13 @@ const (
 
 // JournalEntry records one update in flight. It is keyed by OldID.
 type JournalEntry struct {
-	Container  string `json:"container"` // original name, without the leading slash
-	OldID      string `json:"old_id"`
-	NewID      string `json:"new_id,omitempty"`
-	OldImage   string `json:"old_image,omitempty"`
+	Container string `json:"container"` // original name, without the leading slash
+	OldID     string `json:"old_id"`
+	NewID     string `json:"new_id,omitempty"`
+	OldImage  string `json:"old_image,omitempty"`
+	// OldImageID is the image ID (not the reference) the old container ran;
+	// recovery pins it when it leaves the snapshot on disk.
+	OldImageID string `json:"old_image_id,omitempty"`
 	NewImage   string `json:"new_image,omitempty"`
 	SnapshotID string `json:"snapshot_id,omitempty"`
 	// SnapshotTarget is what was snapshotted; SnapshotInferred is true when

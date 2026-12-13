@@ -270,7 +270,7 @@ func TestRetainSnapshot_DuplicateDoesNotDestroy(t *testing.T) {
 	}
 	var logs bytes.Buffer
 	res := &Result{SnapshotID: "snap-dup"}
-	u.retainSnapshot(context.Background(), res, "sonarr", "tank/data/sonarr", slog.New(slog.NewTextHandler(&logs, nil)))
+	u.retainSnapshot(context.Background(), res, "sonarr", "tank/data/sonarr", "", slog.New(slog.NewTextHandler(&logs, nil)))
 	if len(snap.destroyed) != 0 {
 		t.Fatalf("duplicate id destroyed the earlier retained snapshot: %v", snap.destroyed)
 	}

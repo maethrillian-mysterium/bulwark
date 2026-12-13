@@ -46,6 +46,10 @@ type RetainedSnapshot struct {
 	// the backend whether the snapshot still exists when Destroy fails.
 	Target     string    `json:"target,omitempty"`
 	RetainedAt time.Time `json:"retained_at"`
+	// Image is the ID of the image the update superseded: restoring the
+	// snapshot may need it, so image cleanup keeps it. Empty on records
+	// written before this field existed.
+	Image string `json:"image,omitempty"`
 }
 
 // RetentionStorer persists the retained-snapshot records.
@@ -241,7 +245,7 @@ func (s *RetentionStore) write(d retentionDoc) error {
 // the pre-update snapshot of an applied update is recorded for retention
 // instead. It never leaks an unrecorded snapshot: with no store, or when
 // recording fails, the snapshot is destroyed now, exactly as before.
-func (u *Updater) retainSnapshot(ctx context.Context, res *Result, container, target string, logger *slog.Logger) {
+func (u *Updater) retainSnapshot(ctx context.Context, res *Result, container, target, image string, logger *slog.Logger) {
 	if u.Snapshots == nil || res.SnapshotID == "" {
 		return
 	}
@@ -256,6 +260,7 @@ func (u *Updater) retainSnapshot(ctx context.Context, res *Result, container, ta
 		Backend:    u.Snapshots.Name(),
 		Target:     target,
 		RetainedAt: u.now().UTC(),
+		Image:      image,
 	}
 	if id, ok := u.Snapshots.(snapshot.Identifier); ok {
 		rec.Identity = id.Identity()

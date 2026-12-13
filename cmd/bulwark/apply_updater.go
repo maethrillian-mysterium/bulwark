@@ -47,5 +47,8 @@ func newApplyUpdater(dc *docker.Client, snap snapshot.Backend, loaded *config.Co
 	if err := attachRetention(u, dataDir, loaded, logger); err != nil {
 		return nil, err
 	}
+	if err := attachImageCleanup(u, dataDir, loaded, logger); err != nil {
+		return nil, err
+	}
 	return u, nil
 }

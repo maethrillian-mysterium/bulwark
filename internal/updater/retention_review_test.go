@@ -78,7 +78,7 @@ func TestRetention_RecordsTargetAndIdentity(t *testing.T) {
 	be := &listingBackend{ident: "pve1/lxc/101"}
 	u := &Updater{Snapshots: be, Retention: store}
 	res := &Result{SnapshotID: "s1"}
-	u.retainSnapshot(context.Background(), res, "app", "tank/app", slog.Default())
+	u.retainSnapshot(context.Background(), res, "app", "tank/app", "", slog.Default())
 	recs, _ := store.List()
 	if len(recs) != 1 || recs[0].Target != "tank/app" || recs[0].Identity != "pve1/lxc/101" || !res.SnapshotRetained {
 		t.Fatalf("records = %+v retained=%v", recs, res.SnapshotRetained)

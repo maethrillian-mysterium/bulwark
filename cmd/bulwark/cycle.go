@@ -191,6 +191,9 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 	}
 
 	res := scanCycleResult{StartedAt: now()}
+	// The apply phase clears no stack hold recorded after this (real clock,
+	// not cfg.Now: it is compared with records other processes write).
+	applyCtx := withScanStart(ctx, time.Now())
 	results, err := cfg.Scanner.Scan(ctx, cfg.All)
 	if err != nil {
 		return res, err
@@ -260,9 +263,9 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 			// would be applied; synthetic success outcomes only for those,
 			// so the notification path renders "Auto-updated" for exactly
 			// the updates a real run would attempt.
-			res.Applies = applyEligibleDryRun(ctx, applyResults, cfg.Updater, cfg.Store, logger, cfg.Gate, cfg.SnapshotOverrides)
+			res.Applies = applyEligibleDryRun(applyCtx, applyResults, cfg.Updater, cfg.Store, logger, cfg.Gate, cfg.SnapshotOverrides)
 		default:
-			res.Applies = applyEligibleUpdates(ctx, applyResults, cfg.Updater, cfg.Store, cfg.Events, logger, cfg.Gate, cfg.Metrics, cfg.SnapshotOverrides)
+			res.Applies = applyEligibleUpdates(applyCtx, applyResults, cfg.Updater, cfg.Store, cfg.Events, logger, cfg.Gate, cfg.Metrics, cfg.SnapshotOverrides)
 		}
 	}
 
@@ -321,6 +324,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 	})
 
 	pruneRetainedSnapshots(ctx, cfg, res, logger)
+	cleanupSupersededImages(ctx, cfg, res, logger)
 
 	return res, nil
 }
