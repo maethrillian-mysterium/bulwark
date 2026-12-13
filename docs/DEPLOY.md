@@ -1227,7 +1227,7 @@ cancel it), and its notification is still sent (with up to 30s for the
 send), so a kill in the middle of a rollback is what the grace period is
 meant to prevent. An update that had not yet touched its container (still
 waiting for the lock, verifying, pulling or snapshotting) is dropped without
-an alarm and picked up by the next start; if its pre-update hook had already
+an alarm and picked up by the first scan cycle after the next start; if its pre-update hook had already
 run, bulwark reports the interruption, since no rollback hook follows.
 
 A kill is not data loss. The update is journaled in
@@ -1275,8 +1275,8 @@ stop_grace_period >= G + max(G, 10m)
 ```
 
 The 13m covers the fixed 60s steps above and the extra health poll (about
-12m17s when every optional step runs), and the rest of it the 30s allowed
-for sending the update's notification after shutdown began. `health.interval` is
+12m17s when every optional step runs), which leaves room for the up to 30s
+bulwark allows for sending the update's notification after shutdown began. `health.interval` is
 bulwark's own setting (default 2s), not the container's `HEALTHCHECK`
 interval. The second term is `max(G, 10m)` because a hung daemon makes the
 rollback's stop use the 10 minute cap whatever the container's grace. The
