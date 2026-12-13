@@ -671,7 +671,19 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// --- 5. Create the new container ---------------------------------------
 	newID, err := u.Docker.CreateContainer(ctx, originalName, createCfg)
 	if err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", false, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+		// A create whose ack was lost may still have made the container,
+		// and an unstarted one holding the name blocks the rename back:
+		// look it up by name and let the rollback remove it (the dependents
+		// path does the same). Not the preserved old container.
+		strayID := ""
+		sctx, scancel := context.WithTimeout(context.Background(), recoveryTimeout)
+		if stray, serr := u.Docker.InspectContainer(sctx, originalName); serr != nil {
+			logger.Warn("updater: create failed and the name could not be checked for a container the daemon may have created", "container", originalName, "err", serr)
+		} else if stray != nil && stray.ID != insp.ID {
+			strayID = stray.ID
+		}
+		scancel()
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, strayID, false, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
 		finishRollback(&res, fmt.Errorf("create new: %w", err), rbErr)
 		return res
 	}

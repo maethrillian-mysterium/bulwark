@@ -66,6 +66,23 @@ func TestRecoverBeforeCreate_OldUnhealthyAfterRestart_IsRollbackFailed(t *testin
 	assertOutcome(t, res, OutcomeRollbackFailed)
 }
 
+// A create whose ack was lost leaves an unstarted container holding the name;
+// the rollback finds it by name and removes it, so the old container takes
+// its name back and the rollback is clean.
+func TestCreateLostAck_StrayRemovedAndNameRestored(t *testing.T) {
+	d := newOutcomeDocker()
+	d.lostAck = map[string]bool{"create:app": true}
+	d.failurePoints["create"] = errors.New("ack lost")
+	res := fastUpdater(d).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeRolledBack)
+	if !containsOp(d.ops, "remove:new-app") {
+		t.Errorf("stray created container not removed: %v", d.ops)
+	}
+	if d.old().NameWithoutSlash() != "app" || !d.old().Running {
+		t.Errorf("old container not back: name=%q running=%v", d.old().NameWithoutSlash(), d.old().Running)
+	}
+}
+
 func countOps(ops []string, op string) int {
 	n := 0
 	for _, o := range ops {
