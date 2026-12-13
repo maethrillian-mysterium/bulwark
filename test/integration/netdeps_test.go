@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"strings"
 	"testing"
@@ -39,8 +40,17 @@ func netUpdater() *updater.Updater {
 		HealthInterval: 500 * time.Millisecond,
 		HealthTimeout:  30 * time.Second,
 		StopTimeoutSec: 2,
+		// short, so tests need not wait a minute for a fresh dependent to
+		// count as settled (see settle)
+		StabilityWindow: netWindow,
 	}
 }
+
+const netWindow = 4 * time.Second
+
+// settle waits out the stability window: a dependent started less than a
+// window ago holds its parent's update.
+func settle() { time.Sleep(netWindow + 500*time.Millisecond) }
 
 func rmAll(t *testing.T, names ...string) {
 	t.Helper()
@@ -92,6 +102,7 @@ func TestNetDeps_DependentRecreatedOnNewParent(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	settle()
 	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
 	if res.Err != nil || res.Outcome != updater.OutcomeApplied {
 		t.Fatalf("apply: outcome=%s err=%v", res.Outcome, res.Err)
@@ -124,6 +135,7 @@ func TestNetDeps_DependentUnhealthyRollsEverythingBack(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	settle()
 	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
 	if res.Outcome != updater.OutcomeRolledBack || !res.RolledBack {
 		t.Fatalf("outcome=%s rolledBack=%v err=%v", res.Outcome, res.RolledBack, res.Err)
@@ -189,6 +201,7 @@ func TestNetDeps_SharedMovingTagNeverMovesTheDependent(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	settle()
 	res := netUpdater().ApplyWithOptions(ctx, pid, ref, updater.ApplyOptions{})
 	if res.Outcome == updater.OutcomeApplied {
 		t.Fatalf("applied with the dependent on a different image: %+v", res)
@@ -231,9 +244,95 @@ func TestNetDeps_DependentExitingOnNetworkLossIsRunningAfterUpdate(t *testing.T)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	settle()
 	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
 	if res.Err != nil || res.Outcome != updater.OutcomeApplied {
 		t.Fatalf("apply: outcome=%s err=%v", res.Outcome, res.Err)
 	}
 	netState(t, dep, res.NewContainerID, "v2")
+}
+
+// A dependent already crash-looping under its restart policy reads "running"
+// between restarts; updating its parent would fail the restart watch on both
+// the recreate and the restore. The update is held with the parent untouched.
+func TestNetDeps_CrashLoopingDependentHoldsTheParent(t *testing.T) {
+	const parent, dep = "bulwark-it-nd-cl-parent", "bulwark-it-nd-cl-dep"
+	reg := localRegistry(t)
+	p1, p2 := reg+"/bulwark-it/ndclp:v1", reg+"/bulwark-it/ndclp:v2"
+	depImg := "bulwark-it/nd-cl-dep:v1"
+	buildAndPush(t, p1, netParent("v1", true))
+	buildAndPush(t, p2, netParent("v2", true))
+	buildImage(t, depImg, netDependent(""))
+	rmAll(t, dep, parent)
+
+	pid := dockerCLI(t, "run", "-d", "--name", parent, p1)
+	dockerCLI(t, "run", "-d", "--name", dep, "--restart", "always", "--network", "container:"+parent,
+		"--entrypoint", "sh", depImg, "-c", "sleep 1; exit 1")
+	// let the restart policy restart it at least once
+	deadline := time.Now().Add(30 * time.Second)
+	for dockerCLI(t, "inspect", "-f", "{{.RestartCount}}", dep) == "0" {
+		if time.Now().After(deadline) {
+			t.Fatal("dependent never restarted")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	res := netUpdater().ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
+	if !res.DependentsBlocked || !errors.Is(res.Err, updater.ErrDependentsUnverifiable) || !strings.Contains(res.Err.Error(), "crash loop") {
+		t.Fatalf("want a crash-loop hold, got outcome=%s blocked=%v err=%v", res.Outcome, res.DependentsBlocked, res.Err)
+	}
+	if got := dockerCLI(t, "inspect", "-f", "{{.Id}} {{.State.Running}}", parent); got != pid+" true" {
+		t.Errorf("parent touched: %s", got)
+	}
+}
+
+// A dependent bulwark has just updated and verified does not hold its
+// parent's update in the same cycle, with the engine's real StartedAt; a
+// manual restart in between does (RestartCount stays 0, the start changes).
+func TestNetDeps_JustVerifiedDependentDoesNotHoldItsParent(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		name := map[bool]string{false: "verified", true: "restarted"}[restart]
+		t.Run(name, func(t *testing.T) {
+			parent, dep := "bulwark-it-ndv-parent-"+name, "bulwark-it-ndv-dep-"+name
+			reg := localRegistry(t)
+			p1, p2 := reg+"/bulwark-it/ndvp:v1", reg+"/bulwark-it/ndvp:v2"
+			d1, d2 := reg+"/bulwark-it/ndvd:v1", reg+"/bulwark-it/ndvd:v2"
+			buildAndPush(t, p1, netParent("v1", true))
+			buildAndPush(t, p2, netParent("v2", true))
+			buildAndPush(t, d1, netDependent(""))
+			buildAndPush(t, d2, netDependent("LABEL v=2\n"))
+			rmAll(t, dep, parent)
+
+			pid := dockerCLI(t, "run", "-d", "--name", parent, p1)
+			did := dockerCLI(t, "run", "-d", "--name", dep, "--network", "container:"+parent, d1)
+			// The dependent's HEALTHCHECK passes within seconds, so its own
+			// update ends well inside the pre-flight's 15s window: only the
+			// verified record lets the parent through.
+			u := netUpdater()
+			u.StabilityWindow, u.HealthTimeout = 15*time.Second, 4*time.Second
+			time.Sleep(u.StabilityWindow + 500*time.Millisecond)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			res := u.ApplyWithOptions(ctx, did, d2, updater.ApplyOptions{})
+			if res.Outcome != updater.OutcomeApplied {
+				t.Fatalf("dependent apply: outcome=%s err=%v", res.Outcome, res.Err)
+			}
+			if restart {
+				dockerCLI(t, "restart", "-t", "1", dep)
+			}
+			res = u.ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
+			if restart {
+				if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "started less than") {
+					t.Fatalf("want a hold after the manual restart, got outcome=%s blocked=%v err=%v", res.Outcome, res.DependentsBlocked, res.Err)
+				}
+				return
+			}
+			if res.Outcome != updater.OutcomeApplied {
+				t.Fatalf("parent apply: outcome=%s blocked=%v err=%v", res.Outcome, res.DependentsBlocked, res.Err)
+			}
+		})
+	}
 }
