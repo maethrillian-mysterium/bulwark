@@ -92,8 +92,9 @@ services:
     # dependent's extra terms and the snapshot restore (own deadline). 30m
     # covers G up to about 5m at default health settings with no
     # network_mode dependents (5 + 10 + 2 + 13); compute a larger value
-    # otherwise. Updates started from the API or dashboard are not waited
-    # for at shutdown. A kill is not data loss: with --data-dir and --apply the
+    # otherwise. This holds for updates started from the API or dashboard
+    # too: shutdown waits for any running update. A kill is not data loss:
+    # with --data-dir and --apply the
     # next start finishes or undoes the interrupted update, or reports it for
     # a human. Until then the service may stay down, and rollback hooks do
     # not run on recovery. See docs/DEPLOY.md, "Deployment notes".

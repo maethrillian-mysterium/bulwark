@@ -1219,13 +1219,16 @@ Set `stop_grace_period` on the bulwark service. The example compose uses
 5m, at default health settings and with no `network_mode` dependents (the
 arithmetic is below). Compute a larger value if you have containers with a
 longer grace, a longer health timeout, or network dependents. Docker sends
-bulwark SIGTERM and kills it when the period ends. Once a scheduled update
-cycle has started stopping a container, bulwark finishes or rolls it back
-before it exits (shutdown does not cancel it), so a kill in the middle of a rollback is
-what the grace period is meant to prevent. An update started from the API or
-dashboard (a manual scan) is not waited for at shutdown: if bulwark stops
-while one is in flight, it is left to startup recovery whatever the grace
-period.
+bulwark SIGTERM and kills it when the period ends. On SIGTERM bulwark starts
+no further update and waits for the running scan cycle, scheduled or started
+from the API or dashboard. An update that has already started stopping a
+container is finished or rolled back before bulwark exits (shutdown does not
+cancel it), and its notification is still sent (with up to 30s for the
+send), so a kill in the middle of a rollback is what the grace period is
+meant to prevent. An update that had not yet touched its container (still
+waiting for the lock, verifying, pulling or snapshotting) is dropped without
+an alarm and picked up by the next start; if its pre-update hook had already
+run, bulwark reports the interruption, since no rollback hook follows.
 
 A kill is not data loss. The update is journaled in
 `<data-dir>/apply-journal.json`, and the next start of `run --apply` (or of
@@ -1272,7 +1275,8 @@ stop_grace_period >= G + max(G, 10m)
 ```
 
 The 13m covers the fixed 60s steps above and the extra health poll (about
-12m17s when every optional step runs). `health.interval` is
+12m17s when every optional step runs), and the rest of it the 30s allowed
+for sending the update's notification after shutdown began. `health.interval` is
 bulwark's own setting (default 2s), not the container's `HEALTHCHECK`
 interval. The second term is `max(G, 10m)` because a hung daemon makes the
 rollback's stop use the 10 minute cap whatever the container's grace. The
@@ -1359,8 +1363,8 @@ bulwark when its stop grace period runs out (10s by default) and the next
 start recovers the update, so give the bulwark service a longer
 `stop_grace_period` (the example compose uses `30m`; see
 [Deployment notes](#deployment-notes)) if you want a `docker compose down`
-to let a running scheduled update finish (an update started from the API or
-dashboard is not waited for; see [Deployment notes](#deployment-notes)).
+to let a running update finish, scheduled or started from the API or
+dashboard.
 
 If bulwark is killed part way (a restart, an OOM kill, a reboot), the next
 `bulwark run --apply` (or `scan --apply --data-dir ...`) finishes or undoes
