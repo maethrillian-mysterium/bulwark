@@ -84,7 +84,13 @@ func (f *cleanupFixture) records() []SupersededImage {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return recs
+	out := recs[:0:0]
+	for _, r := range recs {
+		if !r.Lease { // leases are in-flight markers, not records
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // (a) After two successful updates only the current and previous images
@@ -726,15 +732,16 @@ func TestCleanup_FailedRollbackPinsImage(t *testing.T) {
 		recs[0].SnapshotID != res.SnapshotID || recs[0].Backend != "fake" {
 		t.Fatalf("records = %+v, want one pinned record for %s", recs, a)
 	}
-	// A rolled-back (clean) update pins nothing.
+	// A clean rollback that restored the snapshot KEEPS it (nothing destroys
+	// or retains it), so it pins the image too.
 	g := newCleanupFixture(t, a, b)
 	g.u.Snapshots = &fakeSnapshotBackend{}
 	g.fd.failurePoints = map[string]error{"start:c1": errors.New("oom")}
 	if r := g.u.ApplyWithOptions(context.Background(), "old-id", "example.com/sonarr:next", ApplyOptions{SnapshotTarget: "tank/data/sonarr", SnapshotLabel: "pre"}); r.Outcome == OutcomeRollbackFailed {
 		t.Fatalf("setup: %+v", r)
 	}
-	if l := g.records(); len(l) != 0 {
-		t.Fatalf("clean rollback recorded %+v", l)
+	if l := g.records(); len(l) != 1 || !l[0].Pinned || l[0].ImageID != a {
+		t.Fatalf("clean rollback with a kept snapshot must pin %s, got %+v", a, l)
 	}
 }
 
@@ -809,8 +816,8 @@ func TestCleanup_RetentionImageProtectsAndLegacyBlocks(t *testing.T) {
 	if removed, err := u2.CleanupSupersededImages(context.Background(), nil); err != nil || len(removed) != 0 {
 		t.Fatalf("legacy: removed=%v err=%v", removed, err)
 	}
-	if n := strings.Count(logs.String(), "before image tracking"); n != 1 || !strings.Contains(logs.String(), "level=INFO") {
-		t.Fatalf("want one Info line, got %d: %s", n, logs.String())
+	if n := strings.Count(logs.String(), "before image tracking"); n != 1 || !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "x/old") {
+		t.Fatalf("want one Warn line naming x/old, got %d: %s", n, logs.String())
 	}
 	if err := ret2.Remove("fake", "", "old"); err != nil {
 		t.Fatal(err)

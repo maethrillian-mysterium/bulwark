@@ -563,7 +563,9 @@ verify:
     mode: block                  # off | warn | block  (default: block when a threshold is set)
     block_threshold: "off"       # off | high | critical — consumes the security.cve_source reports
 
-# Opt-in housekeeping. Needs `--apply` and --data-dir.
+# Opt-in housekeeping. Needs `--apply` and --data-dir. Superseded images and
+# pins are recorded whenever --apply has a data dir; only the removal is gated
+# by this option.
 cleanup:
   # Remove the image an update superseded, but only after it is no longer the
   # rollback image: the previous image is kept until the NEXT successful

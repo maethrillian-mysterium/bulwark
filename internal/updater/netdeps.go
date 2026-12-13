@@ -673,10 +673,10 @@ func isCtxErr(err error) bool {
 // rollbackWithStrays is rollbackPreserved preceded, once the new parent exists,
 // by the check for containers that joined it; the rollback always runs, and
 // any such joiner makes the outcome rollback_failed.
-func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*netDependent, originalName, preservedName, newID, snapshotID string, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
+func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*netDependent, originalName, preservedName, newID, snapshotID string, snapshotDestroyed *bool, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
 	var strayErr error
 	if newID != "" {
 		strayErr = u.strayJoinersOfNew(newID, originalName, deps)
 	}
-	return joinRollbackErrs(strayErr, u.rollbackPreserved(parent.ID, originalName, preservedName, newID, snapshotID, restoreGuard, hctx, rollbackHook, hookRunner, logger))
+	return joinRollbackErrs(strayErr, u.rollbackPreserved(parent.ID, originalName, preservedName, newID, snapshotID, snapshotDestroyed, restoreGuard, hctx, rollbackHook, hookRunner, logger))
 }

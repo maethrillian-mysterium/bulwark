@@ -22,6 +22,14 @@ import (
 const (
 	imageCleanupFile = "image-cleanup.json"
 	imageCleanupLock = "image-cleanup.lock"
+	// imageCleanupBlocked is a marker file: while it exists the sweep
+	// removes nothing. It is written when bulwark could not record a pin or
+	// a lease (it cannot tell what is safe to remove), and cleared only by
+	// the operator, after checking.
+	imageCleanupBlocked = "image-cleanup.blocked"
+	// leaseMaxAge is how long an apply lease blocks the sweep. A lease older
+	// than this belongs to a crashed process and is dropped.
+	leaseMaxAge = 24 * time.Hour
 	// imageCleanupVersion is the on-disk schema version.
 	// Version 2 added Seq, NextSeq and Pinned; the feature was unreleased
 	// when it was bumped, so version 1 files are not migrated.
@@ -53,6 +61,12 @@ type SupersededImage struct {
 	// removed, never a candidate, never trimmed and never "the newest".
 	// Removing a pinned record is a manual edit of the file.
 	Pinned bool `json:"pinned,omitempty"`
+	// Lease marks an in-flight update (written before the pull, dropped when
+	// the update returns). The sweep removes nothing while a lease younger
+	// than leaseMaxAge exists. A lease has no image, is never a candidate,
+	// never "the newest" and is never trimmed by the cap.
+	Lease    bool      `json:"lease,omitempty"`
+	LeasedAt time.Time `json:"leased_at,omitzero"`
 	// SnapshotID, Backend and Identity name the retained pre-update snapshot
 	// of the same update (copied from its retention record), when one was
 	// kept. While that retention record exists the image stays: restoring
@@ -70,6 +84,13 @@ type ImageCleanupStorer interface {
 	RemoveImages(ids []string) error
 	// Drop forgets exactly the given records (the image is not touched).
 	Drop(recs []SupersededImage) error
+	// Lease records an in-flight update of container and returns the record
+	// (for Drop).
+	Lease(container string, at time.Time) (SupersededImage, error)
+	// MarkBlocked writes the marker that stops the sweep; Blocked reports
+	// whether it exists (an error to find out counts as blocked).
+	MarkBlocked(reason string) error
+	Blocked() (bool, string)
 }
 
 // ImageCleanupStore is the file-backed ImageCleanupStorer, written
@@ -120,24 +141,58 @@ func normImageID(id string) string {
 
 // Put appends a record, assigning its Seq and normalising its image ID.
 func (s *ImageCleanupStore) Put(r SupersededImage) error {
-	if r.Container == "" || r.ImageID == "" {
-		return errors.New("image cleanup: record needs a container and an image id")
+	if r.Container == "" || r.ImageID == "" || r.Lease {
+		return errors.New("image cleanup: record needs a container and an image id (leases use Lease)")
 	}
 	r.ImageID = normImageID(r.ImageID)
-	return s.update(func(d *imageCleanupDoc) {
-		seq := d.NextSeq
-		for _, e := range d.Images {
-			if e.Seq >= seq {
-				seq = e.Seq + 1
-			}
+	return s.update(func(d *imageCleanupDoc) { appendRecord(d, &r) })
+}
+
+// appendRecord assigns the next Seq and appends the record.
+func appendRecord(d *imageCleanupDoc, r *SupersededImage) {
+	seq := d.NextSeq
+	for _, e := range d.Images {
+		if e.Seq >= seq {
+			seq = e.Seq + 1
 		}
-		if seq == 0 {
-			seq = 1
-		}
-		r.Seq = seq
-		d.NextSeq = seq + 1
-		d.Images = append(d.Images, r)
-	})
+	}
+	if seq == 0 {
+		seq = 1
+	}
+	r.Seq = seq
+	d.NextSeq = seq + 1
+	d.Images = append(d.Images, *r)
+}
+
+// Lease appends a lease record for an in-flight update of container.
+func (s *ImageCleanupStore) Lease(container string, at time.Time) (SupersededImage, error) {
+	if container == "" {
+		return SupersededImage{}, errors.New("image cleanup: a lease needs a container")
+	}
+	r := SupersededImage{Container: container, Lease: true, LeasedAt: at, SupersededAt: at}
+	err := s.update(func(d *imageCleanupDoc) { appendRecord(d, &r) })
+	return r, err
+}
+
+// MarkBlocked writes the blocked marker (best effort for the caller).
+func (s *ImageCleanupStore) MarkBlocked(reason string) error {
+	p := filepath.Join(filepath.Dir(s.path), imageCleanupBlocked)
+	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(reason+"\n"), 0o600) // #nosec G306 -- marker in the data dir
+}
+
+// Blocked reports whether the marker exists. Any error other than "does not
+// exist" counts as blocked: keeping images is the safe direction.
+func (s *ImageCleanupStore) Blocked() (bool, string) {
+	p := filepath.Join(filepath.Dir(s.path), imageCleanupBlocked)
+	if _, err := os.Stat(p); err == nil {
+		return true, p
+	} else if errors.Is(err, fs.ErrNotExist) {
+		return false, p
+	}
+	return true, p
 }
 
 // List returns every record, oldest (lowest Seq) first.
@@ -167,7 +222,7 @@ func (s *ImageCleanupStore) RemoveImages(ids []string) error {
 	return s.update(func(d *imageCleanupDoc) {
 		kept := d.Images[:0:0]
 		for _, r := range d.Images {
-			if r.Pinned || !drop[normImageID(r.ImageID)] {
+			if r.Pinned || r.Lease || !drop[normImageID(r.ImageID)] {
 				kept = append(kept, r)
 			}
 		}
@@ -196,7 +251,7 @@ func (s *ImageCleanupStore) Drop(recs []SupersededImage) error {
 }
 
 func sameSuperseded(a, b SupersededImage) bool {
-	return a.Seq == b.Seq && a.Container == b.Container && a.ImageID == b.ImageID && a.Pinned == b.Pinned
+	return a.Seq == b.Seq && a.Container == b.Container && a.ImageID == b.ImageID && a.Pinned == b.Pinned && a.Lease == b.Lease
 }
 
 func (s *ImageCleanupStore) update(mut func(*imageCleanupDoc)) error {
@@ -327,13 +382,51 @@ func (u *Updater) recordSupersededImage(ctx context.Context, res *Result, contai
 	logger.Info("updater: superseded image recorded for cleanup", "container", container, "image", insp.Image)
 }
 
-// pinFailedRollbackImage runs when ApplyWithOptions returns. A failed
-// rollback keeps its pre-update snapshot forever (it may be the only good
-// copy of the data), and restoring it needs the image the container ran, so
-// that image is recorded as pinned: never removed. Removing the record is a
-// manual edit of image-cleanup.json.
-func (u *Updater) pinFailedRollbackImage(res *Result, container string, insp *docker.ContainerInspect, logger *slog.Logger) {
-	if u.ImageCleanup == nil || insp == nil || insp.Image == "" || res.Outcome != OutcomeRollbackFailed || res.SnapshotID == "" || u.Snapshots == nil {
+// holdImageCleanupLease records, before the update pulls anything, that an
+// update of container is in flight, and returns the func that drops the lease
+// (deferred by the caller so it runs on every return path). The sweep removes
+// nothing while a fresh lease exists: another process's sweep could otherwise
+// see this update's old image unused and unrecorded. A store failure aborts
+// nothing but blocks the sweep via the marker file.
+func (u *Updater) holdImageCleanupLease(container string, logger *slog.Logger) func() {
+	if u.ImageCleanup == nil {
+		return func() {}
+	}
+	rec, err := u.ImageCleanup.Lease(container, u.now().UTC())
+	if err != nil {
+		logger.Error("updater: could not record the image-cleanup lease; image cleanup is blocked until the marker file is removed", "container", container, "err", err)
+		u.blockImageCleanup(fmt.Sprintf("could not record the apply lease of %s: %v", container, err), logger)
+		return func() {}
+	}
+	return func() {
+		if err := u.ImageCleanup.Drop([]SupersededImage{rec}); err != nil {
+			logger.Warn("updater: could not drop the image-cleanup lease; it expires after 24h", "container", container, "err", err)
+		}
+	}
+}
+
+// blockImageCleanup writes the marker that stops the sweep (best effort: a
+// failure is logged; the caller has already logged the cause).
+func (u *Updater) blockImageCleanup(reason string, logger *slog.Logger) {
+	if err := u.ImageCleanup.MarkBlocked(reason); err != nil {
+		logger.Error("updater: could not write the image-cleanup blocked marker", "err", err)
+	}
+}
+
+// pinKeptSnapshotImage runs when ApplyWithOptions returns. A rollback keeps
+// its pre-update snapshot: after a failed one it is retained for good (it may
+// be the only good copy of the data), and after a clean one the restored
+// snapshot is never destroyed or retained either, so it stays untracked.
+// Restoring it needs the image the container ran, so that image is recorded
+// as pinned: never removed. Skipped when the snapshot was destroyed. A pin
+// that cannot be recorded blocks the sweep (marker file), because the image
+// would otherwise look removable. Removing a pin is a manual edit of
+// image-cleanup.json.
+func (u *Updater) pinKeptSnapshotImage(res *Result, container string, insp *docker.ContainerInspect, logger *slog.Logger) {
+	if u.ImageCleanup == nil || insp == nil || insp.Image == "" || res.SnapshotID == "" || res.SnapshotDestroyed || u.Snapshots == nil {
+		return
+	}
+	if res.Outcome != OutcomeRollbackFailed && res.Outcome != OutcomeRolledBack {
 		return
 	}
 	rec := SupersededImage{Container: container, ImageID: insp.Image, SupersededAt: u.now().UTC(), Pinned: true, SnapshotID: res.SnapshotID, Backend: u.Snapshots.Name()}
@@ -341,11 +434,12 @@ func (u *Updater) pinFailedRollbackImage(res *Result, container string, insp *do
 		rec.Identity = id.Identity()
 	}
 	if err := u.ImageCleanup.Put(rec); err != nil {
-		logger.Warn("updater: could not pin the image behind a failed-rollback snapshot", "container", container, "image", insp.Image, "err", err)
-		res.Warnings = append(res.Warnings, fmt.Sprintf("image cleanup: could not pin image %s of the failed-rollback snapshot %s: %v", insp.Image, res.SnapshotID, err))
+		logger.Error("updater: could not pin the image behind a kept snapshot; image cleanup is blocked until the marker file is removed", "container", container, "image", insp.Image, "snapshot", res.SnapshotID, "err", err)
+		res.Warnings = append(res.Warnings, fmt.Sprintf("image cleanup: could not pin image %s of the kept snapshot %s: %v; image cleanup is blocked", insp.Image, res.SnapshotID, err))
+		u.blockImageCleanup(fmt.Sprintf("could not pin image %s of kept snapshot %s for %s: %v", insp.Image, res.SnapshotID, container, err), logger)
 		return
 	}
-	logger.Info("updater: image behind the failed-rollback snapshot pinned (never cleaned up)", "container", container, "image", insp.Image, "snapshot", res.SnapshotID)
+	logger.Info("updater: image behind the kept snapshot pinned (never cleaned up)", "container", container, "image", insp.Image, "snapshot", res.SnapshotID, "outcome", res.Outcome)
 }
 
 // CleanupSupersededImages removes the images that updates superseded and
@@ -372,6 +466,10 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if blocked, marker := u.ImageCleanup.Blocked(); blocked {
+		logger.Warn("updater: image cleanup is blocked (a pin or lease could not be recorded, or the marker cannot be read); removing nothing. After checking image-cleanup.json and the container list, delete the marker to resume", "marker", marker)
+		return nil, nil
+	}
 	// Containers FIRST, records second: an update records the superseded
 	// image before it removes the old container, so any image that is
 	// unused at list time is already recorded when the records are read.
@@ -383,6 +481,34 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 	if err != nil {
 		return nil, fmt.Errorf("list superseded images: %w", err)
 	}
+	var staleLeases []SupersededImage
+	fresh := 0
+	kept := recs[:0:0]
+	for _, r := range recs {
+		if !r.Lease {
+			kept = append(kept, r)
+			continue
+		}
+		at := r.LeasedAt
+		if at.IsZero() {
+			at = r.SupersededAt
+		}
+		if at.IsZero() || u.now().Sub(at) < leaseMaxAge {
+			fresh++ // an undated lease counts as fresh: fail closed
+		} else {
+			staleLeases = append(staleLeases, r)
+		}
+	}
+	if len(staleLeases) > 0 {
+		if err := u.ImageCleanup.Drop(staleLeases); err != nil {
+			return nil, fmt.Errorf("drop stale leases: %w", err)
+		}
+	}
+	if fresh > 0 {
+		logger.Info("updater: an update is in flight (apply lease younger than 24h); image cleanup removes nothing this pass", "leases", fresh)
+		return nil, nil
+	}
+	recs = kept
 	if len(recs) == 0 {
 		return nil, nil
 	}
@@ -401,17 +527,17 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 		}
 	}
 	retImages := map[string]bool{}
-	legacy := 0
+	var legacy []string
 	for _, s := range retained {
 		if s.Image == "" {
-			legacy++
+			legacy = append(legacy, s.Container+"/"+s.SnapshotID)
 			continue
 		}
 		retImages[normImageID(s.Image)] = true
 		protected[normImageID(s.Image)] = true
 	}
-	if legacy > 0 {
-		logger.Info("updater: retained snapshots from before image tracking exist; image cleanup removes nothing until they expire", "records", legacy)
+	if len(legacy) > 0 {
+		logger.Warn("updater: retained snapshots from before image tracking exist; image cleanup removes nothing until they are pruned (or you add their image, see docs/DEPLOY.md)", "records", strings.Join(legacy, ", "))
 		return nil, nil
 	}
 	snapshotHeld := func(r SupersededImage) bool {

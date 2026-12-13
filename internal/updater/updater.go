@@ -93,9 +93,16 @@ type Updater struct {
 	Retention RetentionStorer
 
 	// ImageCleanup, when set, records the image each successful update
-	// superseded so CleanupSupersededImages can remove it later
-	// (cleanup.images). nil keeps the feature off.
+	// superseded (and pins the image behind a kept snapshot) so
+	// CleanupSupersededImages can remove old images later. Set on every
+	// --apply run with a data dir; nil without one.
 	ImageCleanup ImageCleanupStorer
+
+	// ImageCleanupSweep is cleanup.images: only then may the caller run
+	// CleanupSupersededImages. Recording superseded images and pins happens
+	// whenever ImageCleanup is set, so enabling the sweep later finds
+	// complete records.
+	ImageCleanupSweep bool
 
 	// SnapshotRetention is the minimum age of a retained snapshot before
 	// PruneRetainedSnapshots may destroy it (snapshots.retention). Zero
@@ -224,6 +231,12 @@ type Result struct {
 	// was recorded for retention rather than destroyed.
 	SnapshotRetained bool
 
+	// SnapshotDestroyed is true once SnapshotID has been destroyed (an
+	// aborted update, or one that never reached the new container). A
+	// destroyed snapshot needs no image kept for it, so image cleanup does
+	// not pin one.
+	SnapshotDestroyed bool
+
 	// VerifyDecision is the verify-before-pull verdict (the verify-before-pull design) when a Verifier
 	// was configured; empty otherwise. VerifyBlocked is true when the pull was
 	// refused because the target failed a block-mode trust axis, or could not be
@@ -332,8 +345,11 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		res.Err = errors.New("inspect: container has no name")
 		return res
 	}
-	// A failed rollback keeps its snapshot for good; pin the image it needs.
-	defer func() { u.pinFailedRollbackImage(&res, originalName, insp, logger) }()
+	// Registered BEFORE the pin defer so it runs AFTER it: a sweep in another
+	// process must never see neither the lease nor the pin.
+	defer u.holdImageCleanupLease(originalName, logger)()
+	// A rollback keeps its snapshot; pin the image it needs.
+	defer func() { u.pinKeptSnapshotImage(&res, originalName, insp, logger) }()
 
 	// hctx carries the per-update facts every hook receives.
 	hctx := hooks.Context{
@@ -523,7 +539,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// --- 5. Create the new container ---------------------------------------
 	newID, err := u.Docker.CreateContainer(ctx, originalName, createCfg)
 	if err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, fmt.Errorf("create new: %w", err), rbErr)
 		return res
 	}
@@ -531,7 +547,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 
 	// --- 6. Start the new container ----------------------------------------
 	if err := u.Docker.StartContainer(ctx, newID); err != nil {
-		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, fmt.Errorf("start new: %w", err), rbErr)
 		return res
 	}
@@ -550,7 +566,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		if healthErr != nil {
 			cause = fmt.Errorf("health: %w", healthErr)
 		}
-		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, cause, rbErr)
 		return res
 	}
@@ -560,7 +576,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	results, late, cause, undoErr := u.repointDependents(ctx, insp, deps, newID, logger)
 	if cause != nil {
 		deps = append(deps, late...) // restarted after the rollback if running
-		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, cause, joinRollbackErrs(undoErr, rbErr))
 		return res
 	}
@@ -804,7 +820,9 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 	}
 	if err := u.Snapshots.Destroy(ctx, res.SnapshotID); err != nil {
 		logger.Warn("updater: failed to destroy filesystem snapshot", "id", res.SnapshotID, "err", err)
+		return
 	}
+	res.SnapshotDestroyed = true
 }
 
 // rollbackPreserved reverses a partially-completed update and returns nil
@@ -832,7 +850,12 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 //
 // Every phase runs on a fresh context, never the caller's: rollback must
 // complete even when the update's own context was cancelled.
-func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, snapshotID string, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
+//
+// The snapshot is destroyed only in the unused case (no new container was
+// ever created), which sets *snapshotDestroyed. After a clean restore it is
+// KEPT, untracked: nothing destroys or retains it, so image cleanup pins the
+// image it needs (see pinKeptSnapshotImage).
+func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, snapshotID string, snapshotDestroyed *bool, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
 	logger.Warn("updater: rolling back", "old_id", oldID, "new_id", newID, "snapshot", snapshotID)
 
 	var rbErrs []error
@@ -938,6 +961,8 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 			ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
 			if err := u.Snapshots.Destroy(ctx, snapshotID); err != nil {
 				logger.Warn("updater: failed to destroy unused filesystem snapshot", "id", snapshotID, "err", err)
+			} else if snapshotDestroyed != nil {
+				*snapshotDestroyed = true
 			}
 			cancel()
 			snapshotID = "" // gone: the rollback hook must not be handed it

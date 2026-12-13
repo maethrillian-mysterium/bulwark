@@ -9,12 +9,13 @@ import (
 	"github.com/ranklancer/bulwark/internal/updater"
 )
 
-// attachImageCleanup enables cleanup.images on an --apply updater: the image
-// a successful update superseded is recorded under dataDir and removed by a
-// later successful cycle once it is no longer the rollback image. The
-// feature is off unless cleanup.images is true; when it is true there must
-// be a data dir to record the images in, so a missing one is a startup error
-// rather than a silently inert option.
+// attachImageCleanup attaches the image-cleanup store to an --apply updater
+// whenever there is a data dir, whatever cleanup.images says: superseded
+// images and the pins behind kept snapshots are ALWAYS recorded, so turning
+// the option on later finds complete records. Only the sweep is gated, by
+// cleanup.images (Updater.ImageCleanupSweep). When cleanup.images is true
+// there must be a data dir, so a missing one is a startup error rather than
+// a silently inert option.
 func attachImageCleanup(u *updater.Updater, dataDir string, loaded *config.Config, logger *slog.Logger) error {
 	if u == nil {
 		return nil
@@ -22,14 +23,17 @@ func attachImageCleanup(u *updater.Updater, dataDir string, loaded *config.Confi
 	if loaded == nil {
 		loaded = config.Defaults()
 	}
-	if !loaded.Cleanup.Images {
+	if dataDir == "" {
+		if loaded.Cleanup.Images {
+			return errors.New("cleanup.images is enabled but --data-dir is not set: bulwark needs a data dir to record the images it supersedes (set --data-dir or disable cleanup.images)")
+		}
 		return nil
 	}
-	if dataDir == "" {
-		return errors.New("cleanup.images is enabled but --data-dir is not set: bulwark needs a data dir to record the images it supersedes (set --data-dir or disable cleanup.images)")
-	}
 	u.ImageCleanup = updater.NewImageCleanupStore(dataDir)
-	logger.Info("old image cleanup enabled", "data_dir", dataDir)
+	u.ImageCleanupSweep = loaded.Cleanup.Images
+	if loaded.Cleanup.Images {
+		logger.Info("old image cleanup enabled", "data_dir", dataDir)
+	}
 	return nil
 }
 
@@ -46,9 +50,10 @@ func noteImageCleanupNeedsApply(loaded *config.Config, apply bool, logger *slog.
 // gate: only a real apply cycle that ran inside the maintenance window and
 // covered the whole fleet. It runs after the prune on purpose, so a snapshot
 // pruned this cycle releases its image in the same cycle. Failures are
-// logged and never fail the scan.
+// logged and never fail the scan. Without cleanup.images (ImageCleanupSweep)
+// nothing is swept; records are still written.
 func cleanupSupersededImages(ctx context.Context, cfg scanCycleConfig, res scanCycleResult, logger *slog.Logger) {
-	if !cfg.Apply || cfg.DryRun || cfg.Updater == nil || cfg.Updater.ImageCleanup == nil {
+	if !cfg.Apply || cfg.DryRun || cfg.Updater == nil || cfg.Updater.ImageCleanup == nil || !cfg.Updater.ImageCleanupSweep {
 		return
 	}
 	if res.ApplyGated || res.OutsideWindow {

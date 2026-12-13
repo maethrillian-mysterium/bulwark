@@ -27,14 +27,15 @@ var ErrImageNotDeleted = errors.New("docker: image was only untagged, not delete
 
 // RemoveImage deletes the image with the given ID. It never forces: the
 // daemon refuses an image a container uses or that carries several tags, so
-// a mistaken call cannot take down a running service.
+// a mistaken call cannot take down a running service. noprune=true: untagged
+// parent images are never removed with it.
 func (c *Client) RemoveImage(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("docker: RemoveImage requires an id")
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.writeTimeout())
 	defer cancel()
-	path := "/images/" + pathEscapeID(id) + "?force=false&noprune=false"
+	path := "/images/" + pathEscapeID(id) + "?force=false&noprune=true"
 	resp, err := c.do(ctx, "DELETE", path, nil)
 	if err != nil {
 		return err

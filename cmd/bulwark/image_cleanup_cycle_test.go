@@ -47,7 +47,7 @@ func newImgCycleHarness(t *testing.T, health docker.HealthStatus, startImage str
 	}
 	cleanup := updater.NewImageCleanupStore(t.TempDir())
 	upd := &updater.Updater{
-		Docker: stub, ImageCleanup: cleanup,
+		Docker: stub, ImageCleanup: cleanup, ImageCleanupSweep: true,
 		HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond,
 	}
 	scn := &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: config.Defaults()}
@@ -156,5 +156,29 @@ func TestRunScanCycle_ImageCleanupSkipsRolledBackContainer(t *testing.T) {
 	}
 	if got := h.recordedImages(); len(got) != 3 {
 		t.Fatalf("records = %v, want the three seeded ones untouched", got)
+	}
+}
+
+// With cleanup.images off (store attached, no sweep) real apply cycles still
+// record every superseded image and never remove one.
+func TestRunScanCycle_RecordsWithoutSweepWhenCleanupImagesOff(t *testing.T) {
+	a, b, c := imgHex("a"), imgHex("b"), imgHex("c")
+	h := newImgCycleHarness(t, docker.HealthHealthy, a)
+	h.upd.ImageCleanupSweep = false
+
+	h.next("id-0", b)
+	if oc := h.cycle().Applies["sonarr"]; !oc.Success {
+		t.Fatalf("cycle 1 did not apply: %+v", oc)
+	}
+	h.cur = b
+	h.next("new-sonarr", c)
+	if oc := h.cycle().Applies["sonarr"]; !oc.Success {
+		t.Fatalf("cycle 2 did not apply: %+v", oc)
+	}
+	if got := h.recordedImages(); len(got) != 2 || got[0] != a || got[1] != b {
+		t.Fatalf("records = %v, want [%s %s]", got, a, b)
+	}
+	if len(h.stub.removedImages) != 0 {
+		t.Fatalf("removed %v with cleanup.images off", h.stub.removedImages)
 	}
 }

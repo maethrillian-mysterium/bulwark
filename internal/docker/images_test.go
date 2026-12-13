@@ -32,8 +32,8 @@ func TestRemoveImage_Request(t *testing.T) {
 		t.Errorf("request = %s %s", got.Method, got.URL.Path)
 	}
 	q := got.URL.Query()
-	if q.Get("force") != "false" || q.Get("noprune") != "false" {
-		t.Errorf("query = %v, want force=false noprune=false", q)
+	if q.Get("force") != "false" || q.Get("noprune") != "true" {
+		t.Errorf("query = %v, want force=false noprune=true", q)
 	}
 }
 

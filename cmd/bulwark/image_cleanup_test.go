@@ -19,17 +19,20 @@ func TestAttachImageCleanup(t *testing.T) {
 	cfg := config.Defaults()
 	u := &updater.Updater{}
 	if err := attachImageCleanup(u, "", cfg, slog.Default()); err != nil || u.ImageCleanup != nil {
-		t.Fatalf("off by default: %v %v", err, u.ImageCleanup)
+		t.Fatalf("off and no data dir: %v %v", err, u.ImageCleanup)
 	}
-	if err := attachImageCleanup(u, t.TempDir(), nil, slog.Default()); err != nil || u.ImageCleanup != nil {
-		t.Fatalf("no config: %v %v", err, u.ImageCleanup)
+	// Records and pins are written even with cleanup.images off; only the
+	// sweep is gated.
+	if err := attachImageCleanup(u, t.TempDir(), nil, slog.Default()); err != nil || u.ImageCleanup == nil || u.ImageCleanupSweep {
+		t.Fatalf("no config: store attached, sweep off: %v %v %v", err, u.ImageCleanup, u.ImageCleanupSweep)
 	}
+	u = &updater.Updater{}
 	cfg.Cleanup.Images = true
 	err := attachImageCleanup(&updater.Updater{}, "", cfg, slog.Default())
 	if err == nil || !strings.Contains(err.Error(), "--data-dir") {
 		t.Fatalf("enabled without a data dir must be a clear startup error, got %v", err)
 	}
-	if err := attachImageCleanup(u, t.TempDir(), cfg, slog.Default()); err != nil || u.ImageCleanup == nil {
+	if err := attachImageCleanup(u, t.TempDir(), cfg, slog.Default()); err != nil || u.ImageCleanup == nil || !u.ImageCleanupSweep {
 		t.Fatalf("enabled with a data dir: %v %v", err, u.ImageCleanup)
 	}
 }
@@ -47,7 +50,11 @@ func TestNewApplyUpdater_ImageCleanup(t *testing.T) {
 	cfg.Cleanup.Images = false
 	u, err = newApplyUpdater(&docker.Client{}, nil, cfg, "", 120*time.Second, false, slog.Default())
 	if err != nil || u.ImageCleanup != nil {
-		t.Fatalf("disabled: %v %v", err, u)
+		t.Fatalf("disabled, no data dir: %v %v", err, u)
+	}
+	u, err = newApplyUpdater(&docker.Client{}, nil, cfg, t.TempDir(), 120*time.Second, false, slog.Default())
+	if err != nil || u.ImageCleanup == nil || u.ImageCleanupSweep {
+		t.Fatalf("disabled with a data dir must still record (no sweep): %v %v", err, u)
 	}
 }
 
@@ -66,7 +73,7 @@ func cleanupCycle(t *testing.T, mutate func(*scanCycleConfig)) (*stubUpdaterDock
 			t.Fatal(err)
 		}
 	}
-	u := &updater.Updater{Docker: stub, ImageCleanup: store}
+	u := &updater.Updater{Docker: stub, ImageCleanup: store, ImageCleanupSweep: true}
 	scn := &scanner.Scanner{Docker: &hookDocker{}, Registry: &fakeRegistry{}, Classifier: classifier.New(classifier.DefaultConfig()), Config: config.Defaults()}
 	cfg := scanCycleConfig{Scanner: scn, Updater: u, Apply: true, Now: func() time.Time { return base.Add(24 * time.Hour) }, Logger: slog.Default()}
 	mutate(&cfg)
@@ -114,6 +121,18 @@ func TestRunScanCycle_ImageCleanupGate(t *testing.T) {
 	}
 }
 
+// With cleanup.images false (no sweep flag) a cycle removes nothing and
+// leaves every record.
+func TestRunScanCycle_NoSweepWhenCleanupImagesOff(t *testing.T) {
+	stub, store := cleanupCycle(t, func(c *scanCycleConfig) { c.Updater.ImageCleanupSweep = false })
+	if len(stub.removedImages) != 0 {
+		t.Fatalf("removed %v with cleanup.images off", stub.removedImages)
+	}
+	if l, _ := store.List(); len(l) != 2 {
+		t.Errorf("records = %v", l)
+	}
+}
+
 // A container whose update did not apply this cycle keeps its records.
 func TestCleanupSupersededImages_SkipsFailedApplies(t *testing.T) {
 	stub := &stubUpdaterDocker{containers: map[string]*docker.ContainerInspect{}}
@@ -122,7 +141,7 @@ func TestCleanupSupersededImages_SkipsFailedApplies(t *testing.T) {
 	for i, id := range []string{imgHex("a"), imgHex("b")} {
 		_ = store.Put(updater.SupersededImage{Container: "app", ImageID: id, SupersededAt: base.Add(time.Duration(i) * time.Hour)})
 	}
-	u := &updater.Updater{Docker: stub, ImageCleanup: store}
+	u := &updater.Updater{Docker: stub, ImageCleanup: store, ImageCleanupSweep: true}
 	res := scanCycleResult{Applies: map[string]applyOutcome{"app": {RolledBack: true}}}
 	cleanupSupersededImages(context.Background(), scanCycleConfig{Apply: true, Updater: u}, res, slog.Default())
 	if len(stub.removedImages) != 0 {
