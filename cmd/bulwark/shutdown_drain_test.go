@@ -814,3 +814,32 @@ func TestApplyOne_InterruptedAfterPreUpdateHookIsReportedNotRemembered(t *testin
 		t.Fatalf("failure memory = %+v (%v), want none", recs, err)
 	}
 }
+
+// A cycle that attempted an update sends on a detached context: no deadline
+// of its own while the cycle lives, and it outlives the cycle's cancel (the
+// budget then starts; it is not cut off at once).
+func TestOutcomeDispatchContext_DetachedWithoutDeadlineWhileCycleLives(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	applies := map[string]applyOutcome{"sonarr": {Success: true, Outcome: updater.OutcomeApplied}}
+	dctx, done := outcomeDispatchContext(ctx, applies)
+	if _, ok := dctx.Deadline(); ok {
+		t.Fatal("a live cycle's outcome send must not get a deadline of its own")
+	}
+	cancel()
+	time.Sleep(20 * time.Millisecond)
+	if dctx.Err() != nil {
+		t.Fatal("the outcome send was cut off by the cycle's cancel")
+	}
+	done()
+	if dctx.Err() == nil {
+		t.Fatal("the send context must end when the send is done")
+	}
+
+	// Nothing attempted and the cycle alive: the cycle's own context.
+	live, stop := context.WithCancel(context.Background())
+	defer stop()
+	if got, _ := outcomeDispatchContext(live, map[string]applyOutcome{"radarr": {NotStarted: true}}); got != live {
+		t.Fatal("a cycle that attempted nothing must send on its own context")
+	}
+}

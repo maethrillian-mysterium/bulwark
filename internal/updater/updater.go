@@ -498,6 +498,11 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// level snapshots before any system mutations happen. Failure aborts.
 	if opts.PreUpdateHook != "" {
 		hctx.Action = hooks.ActionPreUpdate
+		if err := ctx.Err(); err != nil {
+			// The caller gave up before the hook started: nothing ran.
+			res.Err = fmt.Errorf("not started: %w", err)
+			return res
+		}
 		res.PreUpdateHookRan = true
 		out, err := hookRunner.Run(ctx, opts.PreUpdateHook, hctx, 0)
 		if err != nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ranklancer/bulwark/internal/api"
@@ -401,20 +402,39 @@ const outcomeDispatchBudget = 30 * time.Second
 // is cleared when it does, so startup recovery will not report it either: a
 // cancelled context, before or during the send, would silently drop the
 // "updated" or "rolled back" alarm. So when the cycle attempted an update,
-// its notifications go out on a detached context with a bound of their own,
-// whether or not the cycle's context has ended yet.
+// or its context has ended, the send is detached from it. While the cycle's
+// context lives the send is bounded only as before (each channel's own
+// timeouts); once it ends the send has outcomeDispatchBudget left.
 func outcomeDispatchContext(ctx context.Context, applies map[string]applyOutcome) (context.Context, context.CancelFunc) {
+	detach := ctx.Err() != nil // a cycle that ended still reports what it found
 	for _, oc := range applies {
 		if oc.Outcome != "" && !oc.NotStarted {
-			return context.WithTimeout(context.WithoutCancel(ctx), outcomeDispatchBudget)
+			detach = true
+			break
 		}
 	}
-	if ctx.Err() == nil {
+	if !detach {
 		return ctx, func() {}
 	}
-	// No update was attempted, but a cycle that ended still reports what it
-	// found (holds, failures before any change) rather than nothing.
-	return context.WithTimeout(context.WithoutCancel(ctx), outcomeDispatchBudget)
+	dctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	var (
+		mu    sync.Mutex
+		timer *time.Timer
+	)
+	stopWatch := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		timer = time.AfterFunc(outcomeDispatchBudget, cancel)
+	})
+	return dctx, func() {
+		stopWatch()
+		mu.Lock()
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
+		cancel()
+	}
 }
 
 // dropNotStarted removes the events of updates the cycle was cancelled
