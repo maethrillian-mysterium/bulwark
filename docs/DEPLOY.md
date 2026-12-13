@@ -411,7 +411,13 @@ path of the record it replaces (its digest was never written to compose), so
 `canary rollback` cannot restore a stale file.
 
 > The DIUN webhook uses its own `api.diun.token` (machine-to-machine
-> bearer), not `api.auth`. Server-to-server callers don't have a human
+> bearer), not `api.auth`. If neither `api.diun.token` nor
+> `api.diun.hmac_secret` is set, the webhook fails closed and requires the
+> `api.auth` credential instead (for `type: bearer`, send
+> `Authorization: Bearer <api.auth.token>` from DIUN's webhook headers; under
+> `forward-proxy` DIUN needs its own token since it carries no identity
+> headers). With `api.auth.type: none` it stays anonymous, subject to the
+> loopback-bind rule. Server-to-server callers don't have a human
 > identity to forward — keep them on a separate shared secret. If you
 > route the DIUN webhook through the same reverse proxy that handles
 > SSO for the dashboard, exempt the `/api/v1/webhooks/diun` path from

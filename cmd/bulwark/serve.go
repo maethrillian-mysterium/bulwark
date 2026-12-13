@@ -200,6 +200,10 @@ Flags:`)
 	if err := enforceAnonymousBinding(auth, *listen, loaded, logger); err != nil {
 		return fmt.Errorf("serve: %w", err)
 	}
+	// A webhook with no token/HMAC of its own sits behind the API
+	// authenticator (fail closed); an anonymous API stays bound by
+	// enforceAnonymousBinding above.
+	diun.Auth = auth
 	var sessions *api.SessionScheme
 	wrappedAuth := auth
 	if _, anon := auth.(api.AnonymousAuth); !anon {

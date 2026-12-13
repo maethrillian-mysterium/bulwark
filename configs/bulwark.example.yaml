@@ -481,7 +481,12 @@ api:
   # "brain" without changing their notification setup.
   diun:
     # Optional shared secret. When set, DIUN must include it on each call
-    # via Authorization: Bearer <token> or X-Bulwark-Token. Empty = anonymous.
+    # via Authorization: Bearer <token> or X-Bulwark-Token. When neither this
+    # token nor hmac_secret is set, the webhook is NOT open: it requires the
+    # same api.auth credential as the rest of the API (DIUN's webhook
+    # notifier can send an Authorization: Bearer header). It is anonymous
+    # only when api.auth.type is none, which already restricts the bind to
+    # loopback unless api.auth.allow_anonymous is set.
     # Deliver from a mounted secret with BULWARK_DIUN_TOKEN_FILE (docs/secrets.md).
     token: "${BULWARK_DIUN_TOKEN}"
     # Optional HMAC secret. When set, requests must additionally carry

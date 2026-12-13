@@ -554,6 +554,10 @@ Flags:`)
 	if err := enforceAnonymousBinding(auth, *listen, loaded, logger); err != nil {
 		return fmt.Errorf("run: %w", err)
 	}
+	// A webhook with no token/HMAC of its own sits behind the API
+	// authenticator (fail closed); an anonymous API stays bound by
+	// enforceAnonymousBinding above.
+	diun.Auth = auth
 	// Sessions are enabled whenever the inner authenticator is anything
 	// stronger than AnonymousAuth — there's nothing to protect on a
 	// fully-anonymous deployment, and minting cookies in that case would
