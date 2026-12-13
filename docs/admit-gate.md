@@ -101,7 +101,10 @@ expansion) names the **same registry, repository and tag** as the captured
 `ref`. If compose names a different image (or an unresolved variable), the
 store pin is ignored and the image reads **UNPINNED**, so `--pin-mode block`
 refuses it and `warn` surfaces it; the gate never verifies a stored image that
-compose does not deploy.
+compose does not deploy. A record with no captured `ref` cannot be matched
+and is ignored the same way, and so is the store when the compose reference
+carries any `@` digest other than a canonical `@sha256:<64 hex>` (sha512,
+truncated, malformed): that image reads **UNPINNED**.
 
 `pinned(store)` composes a digest-pinned reference from a captured base ref and
 the digest recorded by `bulwark capture`. This composition is **fail-closed**: a

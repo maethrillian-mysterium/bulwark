@@ -127,6 +127,11 @@ func admitPinState(r capture.ImageRef, target string, pins *store.PinStore) (pin
 	if exp := strings.TrimSpace(r.Ref); exp != "" && exp != strings.TrimSpace(r.Raw) && hasSHA256Digest(exp) {
 		return true, exp, "var", nil
 	}
+	// Any other "@" digest (sha512, malformed, truncated) is a pin bulwark
+	// cannot attest and a store digest must not stand in for it: read UNPINNED.
+	if strings.Contains(r.Raw, "@") || strings.Contains(r.Ref, "@") {
+		return false, r.Raw, "", nil
+	}
 	if pins != nil {
 		rec, ok, err := pins.Get(target + "/" + r.Service)
 		if err != nil {
@@ -142,18 +147,20 @@ func admitPinState(r capture.ImageRef, target string, pins *store.PinStore) (pin
 		// digest into compose and records "candidate") and a legacy record
 		// without the field count as pinned.
 		if ok && strings.TrimSpace(rec.IndexDigest) != "" && !(rec.Proposed && rec.CanaryState == store.CanaryCandidate) {
-			base := r.Raw
-			if strings.TrimSpace(rec.Ref) != "" {
-				base = rec.Ref // the captured repo ref, never a raw ${VAR} literal
-				// The store record describes the image that was captured, not
-				// necessarily the one compose names now. Count it as a pin only
-				// when compose (after variable expansion) still names the same
-				// repository and tag; otherwise the gate would verify the stored
-				// image while compose deploys a different one. A mismatch reads
-				// UNPINNED, so --pin-mode block refuses it and warn surfaces it.
-				if !sameImageRef(composeRef(r), rec.Ref) {
-					return false, r.Raw, "", nil
-				}
+			// A record without the captured ref cannot be matched against
+			// compose, so it cannot attest what compose deploys: unpinned.
+			if strings.TrimSpace(rec.Ref) == "" {
+				return false, r.Raw, "", nil
+			}
+			base := rec.Ref // the captured repo ref, never a raw ${VAR} literal
+			// The store record describes the image that was captured, not
+			// necessarily the one compose names now. Count it as a pin only
+			// when compose (after variable expansion) still names the same
+			// repository and tag; otherwise the gate would verify the stored
+			// image while compose deploys a different one. A mismatch reads
+			// UNPINNED, so --pin-mode block refuses it and warn surfaces it.
+			if !sameImageRef(composeRef(r), rec.Ref) {
+				return false, r.Raw, "", nil
 			}
 			// Hardening (#64/#67): report a store-sourced pin only when a
 			// well-formed digest-pinned reference can be POSITIVELY composed.
