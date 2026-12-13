@@ -33,7 +33,7 @@ The gate evaluates up to two independent axes on the digest-pinned image:
 - Signature — the image digest must carry a valid cosign signature from a
   trusted keyless identity (certificate SAN + OIDC issuer) or a trusted public
   key. Verification is performed by invoking a *pinned* `cosign` binary (see
-  §4.1 and the design notes); Bulwark does not embed signing/verification cryptography
+  §4.1 and [the signature verifier decision](design/decision-signature-verifier.md)); Bulwark does not embed signing/verification cryptography
   and does not trust an unpinned `cosign` on `PATH`.
 - Vulnerability — the image must carry no vulnerability at or above a configured
   severity threshold. Vulnerability data is read from the same pluggable CVE
@@ -196,7 +196,7 @@ The `verify:` block (see `configs/bulwark.example.yaml`):
   secret; never commit key material.
 - `signature.verifier` (`cosign`|`sigstore-go`) — signature backend. Defaults to
   `cosign`. `sigstore-go` is experimental and rejected at startup (see §4.1 and
-  the design notes).
+  [the signature verifier decision](design/decision-signature-verifier.md)).
 - `signature.cosign.binary` — path to the cosign executable (default: resolve
   `cosign` on `PATH`).
 - `signature.cosign.version` — expected `cosign version` token (e.g. `2.4.1`).
@@ -229,8 +229,8 @@ Two implementations are planned; the first is the enabled default.
   in-process option.
 
 The trade-offs (module size, error typing, registry-image-verification
-maturity) and the full rationale are recorded in the design notes
-(`docs/the design notes-signature-verifier.md`).
+maturity) and the full rationale are recorded in
+[the signature verifier decision](design/decision-signature-verifier.md).
 
 ## 5. Break-glass
 

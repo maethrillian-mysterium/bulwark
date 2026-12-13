@@ -84,6 +84,20 @@ services:
     image: ghcr.io/ranklancer/bulwark:${BULWARK_VERSION}   # pin in .env (never :latest)
     container_name: bulwark
     restart: unless-stopped
+    # Long enough that `docker compose down` or a host shutdown during an
+    # in-flight update or rollback does not SIGKILL it mid-rollback. Rule,
+    # for a hung daemon and a failed health check: G + max(G, 10m) +
+    # max(health.timeout, start_period + health.interval) + 13m, where G is
+    # the largest managed stop grace (capped at 10m), plus each network_mode
+    # dependent's extra terms and the snapshot restore (own deadline). 30m
+    # covers G up to about 5m at default health settings with no
+    # network_mode dependents (5 + 10 + 2 + 13); compute a larger value
+    # otherwise. Updates started from the API or dashboard are not waited
+    # for at shutdown. A kill is not data loss: with --data-dir and --apply the
+    # next start finishes or undoes the interrupted update, or reports it for
+    # a human. Until then the service may stay down, and rollback hooks do
+    # not run on recovery. See docs/DEPLOY.md, "Deployment notes".
+    stop_grace_period: 30m
     depends_on:
       socket-proxy:
         condition: service_healthy
@@ -104,13 +118,29 @@ services:
       - BULWARK_API_TOKEN
     volumes:
       - ./config:/config:ro          # config is read-only to the daemon
-      - ./data:/data                 # persistent state (history, dedup, configstore)
+      - ./data:/data                 # persistent state: journal, apply lock, pins, holds, history, configstore
+                                     # (a manual `bulwark scan --apply` must use this same --data-dir)
       # Bulwark runs as a non-root user baked into the image (NOT root). If you
       # bind-mount a host dir here and hit "permission denied", chown it to the
       # image's uid:gid — read them from the image itself:
       #   docker run --rm --entrypoint id ghcr.io/ranklancer/bulwark:${BULWARK_VERSION} bulwark
       # Optional hooks dir (read-only); gate paths with hooks.hooks_root.
       # - ./hooks:/hooks:ro
+      # ZFS snapshots from inside the container (snapshots.backend: zfs): the
+      # image ships its own zfs userland. Pass /dev/zfs as a DEVICE (see
+      # `devices:` below, not a volume) and, so snapshot targets can be inferred
+      # from bind mounts, the host's /mnt at the same path with rslave
+      # propagation. Delegate with `zfs allow` on the host. docs/DEPLOY.md, Step 12.
+      # Read-only is enough for ZFS (inference only reads the mount table);
+      # Btrfs snapshots need these binds read-write.
+      # - type: bind
+      #   source: /mnt
+      #   target: /mnt
+      #   read_only: true
+      #   bind:
+      #     propagation: rslave
+    # devices:
+    #   - /dev/zfs:/dev/zfs
     ports:
       # Bind a specific address from .env (default 127.0.0.1), never 0.0.0.0.
       - "${BULWARK_BIND_ADDR}:8080:8080"
@@ -138,14 +168,22 @@ services:
       retries: 3
       start_period: 20s
     labels:
-      bulwark.enable: "false"        # Bulwark does not update itself
+      # Opts this container out of scanning. Bulwark never updates its own
+      # container either way (it finds itself and holds any update for it); the
+      # label also keeps it out of scan results and notifications.
+      bulwark.enable: "false"
       # Trust labels (enable, hook.*, snapshot.*, break-glass) count only once
       # recorded: bulwark labels trust --data-dir /data bulwark bulwark.enable=false
       # See docs/label-provenance.md.
 
-# To opt your OTHER services into Bulwark-managed updates, add labels:
+# Which OTHER containers bulwark manages depends on `label_mode` in bulwark.yaml:
+#   opt-out (default): every container is managed except those labelled
+#       bulwark.enable: "false". No label is needed to opt a service in.
+#   opt-in: only containers labelled bulwark.enable: "true" are managed.
+# Either way bulwark.enable is a trust label: record it as above.
+# See docs/label-modes.md. Other per-service labels (set them on the service,
+# not here; hook and snapshot labels also need `bulwark labels trust`):
 #   labels:
-#     bulwark.enable: "true"
 #     bulwark.risk: "review"
 #     bulwark.hook.pre-update: "/hooks/drain.sh"
 #     bulwark.health.timeout: "300s"

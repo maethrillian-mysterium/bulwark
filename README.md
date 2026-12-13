@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/ranklancer/bulwark/actions/workflows/ci.yml/badge.svg)](https://github.com/ranklancer/bulwark/actions/workflows/ci.yml)
 [![Secret scan](https://github.com/ranklancer/bulwark/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/ranklancer/bulwark/actions/workflows/gitleaks.yml)
-[![Go 1.22](https://img.shields.io/badge/go-1.22-00ADD8.svg)](go.mod)
+[![Go 1.25](https://img.shields.io/badge/go-1.25-00ADD8.svg)](go.mod)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 
 > **Don't just update. Understand what changed — then prove it's trusted before you apply it.**
@@ -24,9 +24,11 @@ image should apply itself at 3 a.m. without waking anyone. Anything that is
 unsigned, vulnerable, ambiguous, or breaking should stop and ask. Bulwark is
 the machinery that draws — and enforces — that line.
 
-It is a spiritual successor to Watchtower (archived December 2025) and goes
-substantially further: every update is _understood_ and _verified_ before it
-is applied.
+It is a successor to Watchtower's purpose (the Watchtower repository was
+archived on 2025-12-17), not a flag-for-flag clone, and it goes further: every
+update is _understood_ and _verified_ before it is applied. Coming from
+Watchtower or DIUN? See
+[Coming from Watchtower or DIUN](docs/migrating-from-watchtower-diun.md).
 
 ---
 
@@ -44,6 +46,8 @@ is applied.
 - [Dashboard](#dashboard)
 - [HTTP API](#http-api)
 - [Documentation](#documentation)
+- [Platform support](#platform-support)
+- [Out of scope](#out-of-scope)
 - [Roadmap](#roadmap)
 - [Contributing](#contributing)
 - [License](#license)
@@ -52,26 +56,33 @@ is applied.
 
 ## Why Bulwark?
 
-The most-requested Watchtower features were never delivered. Bulwark treats
-them as the baseline:
+Watchtower covers the core loop well: detect a new image, pull it, recreate the
+container, notify. Bulwark does the same and adds a decision step before
+anything is applied. Watchtower was archived on 2025-12-17, so it no longer
+receives fixes.
 
-| Capability                | Watchtower | **Bulwark**                          |
-| ------------------------- | ---------- | ------------------------------------ |
-| Detect updates            | ✓          | ✓                                    |
-| Risk-classify updates     | —          | ✓ (semver + release-note analysis)   |
-| Read release notes        | —          | ✓ (GitHub Releases, DockerHub)       |
-| Verify signatures          | —          | ✓ (cosign, keyless or keyed)         |
-| Verify vulnerabilities     | —          | ✓ (Trivy / Grype, threshold-gated)   |
-| Filesystem snapshots      | —          | ZFS / Btrfs / Restic                 |
-| Health-verified rollback  | —          | ✓ (container + filesystem)           |
-| Compose-aware apply        | partial    | `depends_on` topological order       |
-| Per-container policies     | binary     | rich (stack + container overrides)   |
-| Rich notifications        | basic      | per-channel + digest                 |
-| Pre / post / rollback hooks | —          | ✓ (sandboxed)                        |
-| Web dashboard             | —          | full SPA + live updates (SSE)        |
-| SSO / MFA                 | —          | forward-proxy + bearer               |
-| Audit log                 | —          | append-only JSONL                    |
-| Prometheus metrics        | —          | ✓                                    |
+| Capability                      | Watchtower                                        | **Bulwark**                                              |
+| ------------------------------- | ------------------------------------------------- | -------------------------------------------------------- |
+| Detect updates                  | ✓                                                 | ✓                                                        |
+| Schedule                        | interval or cron, run once                        | interval or cron, maintenance windows, jitter, run once  |
+| Risk-classify updates           | —                                                 | ✓ (semver + release-note analysis)                       |
+| Read release notes              | —                                                 | ✓ (GitHub Releases, DockerHub)                           |
+| Verify signatures               | —                                                 | ✓ (cosign, keyless or keyed)                             |
+| Verify vulnerabilities          | —                                                 | ✓ (Trivy / Grype, threshold-gated)                       |
+| Filesystem snapshots            | —                                                 | ZFS / Btrfs / Restic / Proxmox                           |
+| Health-verified rollback        | —                                                 | ✓ (container + filesystem)                               |
+| Linked / dependent containers   | `depends-on` label, links, `network_mode` links   | Compose `depends_on` and `bulwark.depends-on` order, `network_mode` dependents restarted |
+| Per-container control           | labels (enable, monitor-only, scope, depends-on, stop signal) | labels (enable, monitor-only, depends-on, risk, hooks, health timeout, snapshot) plus stack and container overrides |
+| Lifecycle hooks                 | pre-check, pre-update, post-update, post-check (run inside the container) | pre-update, post-update, rollback (scripts run by bulwark from `hooks_root`) |
+| Notifications                   | shoutrrr URLs, Go templates                       | shoutrrr-format URLs with Go templates, plus native channels, per-channel `min_level`, digest mode |
+| Old image cleanup               | ✓ (`--cleanup`)                                   | ✓ (opt-in `cleanup.images`)                              |
+| Image cooldown                  | — (a fork has one)                                | ✓ (`cooldown.min_age`)                                   |
+| HTTP API trigger                | ✓ (token)                                         | ✓ (`POST /api/v1/scans`, optional `?image=`)             |
+| Prometheus metrics              | ✓ (`/v1/metrics`)                                 | ✓ (`/metrics`)                                           |
+| Web dashboard                   | —                                                 | SPA with live updates (SSE)                              |
+| SSO / MFA                       | —                                                 | forward-proxy auth + bearer                              |
+| Audit log                       | —                                                 | append-only JSONL                                        |
+| Maintained                      | archived 2025-12-17                               | active                                                   |
 
 ---
 
@@ -198,7 +209,7 @@ audit log and counted in `/metrics`.
 
 Full reference: **[`docs/verify-gate.md`](docs/verify-gate.md)**. The choice of
 a pinned cosign binary over an embedded library is recorded in
-**[the design notes](docs/the design notes-signature-verifier.md)**.
+**[the signature verifier decision](docs/design/decision-signature-verifier.md)**.
 
 ---
 
@@ -231,7 +242,7 @@ Both paths produce a working daemon.
 
 ### Build from source
 
-Source builds need both Go (1.22+) and Node (22+) so Vite can emit the React
+Source builds (module `github.com/ranklancer/bulwark`) need both Go 1.25 or newer and Node 22 or newer so Vite can emit the React
 bundle the binary embeds:
 
 ```sh
@@ -343,6 +354,11 @@ volume mount; rootless Docker and Podman remap container uids and may need no
 | `scan`            | Scan local Docker containers for pending updates.                       |
 | `check`           | Resolve registry digests, fetch release notes, and classify one update. |
 | `classify`        | Classify a hypothetical update offline (semver only, no network).       |
+| `admit`           | Gate a compose deploy on supply-chain posture; exits non-zero on BLOCK. See [docs/admit-gate.md](docs/admit-gate.md). |
+| `capture`         | Resolve multi-arch index digests and preview (dry-run) or record compose digest pins. See [docs/pinning-doctrine.md](docs/pinning-doctrine.md). |
+| `pin`             | List captured digest pins or roll one back.                             |
+| `canary`          | Drive a pin through candidate, canary and promoted (or roll it back).   |
+| `reconcile`       | Resolve the index digest for a detected update, run the trust gate, and queue a verified one as a canary candidate for manual promotion. |
 | `queue`           | Inspect / approve / reject pending REVIEW updates.                      |
 | `labels`          | Record, list or revoke trust labels (hooks, snapshot, opt-out, break-glass); see [docs/label-provenance.md](docs/label-provenance.md). |
 | `history`         | Inspect and manage persistent scan history & dedup state.              |
@@ -703,10 +719,14 @@ and a per-IP token-bucket rate limiter wraps every route by default.
 | Document | What it covers |
 | -------- | -------------- |
 | [`docs/verify-gate.md`](docs/verify-gate.md) | The deploy-time trust gate: axes, modes, break-glass, wiring. |
-| [`docs/the design notes-signature-verifier.md`](docs/the design notes-signature-verifier.md) | Why the signature axis pins a cosign binary rather than embedding a library. |
+| [`docs/design/decision-signature-verifier.md`](docs/design/decision-signature-verifier.md) | Why the signature axis pins a cosign binary rather than embedding a library. |
 | [`docs/secrets.md`](docs/secrets.md) | Secrets and the `_FILE` (Docker-secret) convention: precedence, fail-closed semantics, and migration from the entrypoint wrapper. |
-| [`docs/the design notes-progressive-enforcement-signature-gate.md`](docs/the design notes-progressive-enforcement-signature-gate.md) | Proposal: progressive-enforcement (safe-default) posture for the signature gate. |
-| [`docs/DEPLOY.md`](docs/DEPLOY.md) | Host-side deployment: Docker Compose, reverse proxy, TLS, DIUN integration. |
+| [`docs/design/decision-progressive-enforcement.md`](docs/design/decision-progressive-enforcement.md) | Progressive-enforcement (safe-default) posture for the signature gate. |
+| [`docs/README.md`](docs/README.md) | Index of the user documentation. |
+| [`docs/DEPLOY.md`](docs/DEPLOY.md) | Host-side deployment: Docker Compose, reverse proxy, TLS, DIUN integration, snapshots. |
+| [`docs/platform-support.md`](docs/platform-support.md) | Supported platforms and what each tier promises. |
+| [`docs/migrating-from-watchtower-diun.md`](docs/migrating-from-watchtower-diun.md) | Every Watchtower flag and label and the DIUN config and labels, mapped to bulwark. |
+| [`docs/admit-gate.md`](docs/admit-gate.md), [`docs/pinning-doctrine.md`](docs/pinning-doctrine.md) | Deploy-time admission gate and digest pinning. |
 | [`docs/UAT.md`](docs/UAT.md) | Step-by-step smoke-test playbook; each section is independent. |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contribution workflow, code style, and the PII policy. |
 
@@ -715,25 +735,56 @@ real hostname in your own untracked files.
 
 ---
 
+## Platform support
+
+Tier 1 (supported and tested): Linux amd64, Docker Engine 25 or newer (API
+1.44+), Compose v2, rootful Docker. Tier 2 (best effort): rootless Docker,
+arm64, Docker Desktop, OrbStack and Colima on macOS. Tier 3 (untested, not
+supported): Podman and Windows. Bulwark refuses a runtime it does not
+recognise. Details in [`docs/platform-support.md`](docs/platform-support.md).
+
+---
+
+## Out of scope
+
+Bulwark is an admission gate and update guardian for Docker and Compose hosts.
+It deliberately does not do these:
+
+- **Kubernetes.** Not an admission controller or webhook, and no Swarm, Nomad
+  or containerd providers.
+- **Agent or MCP write actions.** Approve, pin and break-glass stay on
+  channels only the operator controls. A read-only MCP server (list, explain,
+  dry-run) is planned for v1.1, not v1.
+- **Building images** (git monitoring and rebuild), and platform overrides.
+- **Removing anonymous volumes, skipping the pull, skipping the restart, and
+  reviving stopped containers.** These Watchtower options conflict with the
+  verify-then-apply and snapshot-and-rollback model.
+- **Native new-tag discovery** (offering `1.2.4` when you run `1.2.3`) and
+  **scope / multiple instances on one host** come after v1. Until then, DIUN
+  can feed new tags to bulwark, where they stay in review until you pin them
+  (see the migration guide).
+
+---
+
 ## Roadmap
 
-| Phase  | Scope                                                                   | Status  |
-| ------ | ----------------------------------------------------------------------- | ------- |
-| 1–2    | Scaffolding, classifier, config, registry client, `check` / `scan`      | shipped |
-| 3      | Update orchestration: pull + recreate + health + rollback               | shipped |
-| 4      | Filesystem snapshot backends (ZFS, Btrfs)                               | shipped |
-| 5      | Pre / post / rollback update hooks (sandboxed)                          | shipped |
-| 6–7    | HTTP REST API + embedded dashboard                                      | shipped |
-| 8      | Auth: bearer + forward-proxy (Authelia / Authentik SSO + MFA)           | shipped |
-| 9–11   | Security follow-ups, observability, maintenance windows, `--dry-run`    | shipped |
-| 12     | Compose awareness (`depends_on` parsing, topo-sorted apply)             | shipped |
-| 13–14  | Native HA / SMTP / digest notifiers; Restic backend; private-registry auth | shipped |
-| 15–16  | HEALTHCHECK `start_period`, HTTP-only cookies; React + Tailwind SPA (SSE) | shipped |
-| 17     | Security-urgency axis: pluggable CVE source (Trivy, Grype)              | shipped |
-| 18     | Deploy-time verify-gate: cosign signature + vulnerability, break-glass  | shipped |
-| 19     | Native `_FILE` (Docker-secret) config resolution — every `${VAR}` and direct-env secret | shipped |
-| 20     | Progressive-enforcement decision record for the signature gate ([the design notes](docs/the design notes-progressive-enforcement-signature-gate.md), proposal) | shipped |
-| Future | multi-host federation; Slack interactive approvals; signed audit log; LXC / Podman | planned |
+v1 covers the pipeline described above: classify, verify-gate, snapshot, apply,
+health-verified rollback, notify and audit, with a dashboard, an HTTP API,
+label modes, image cooldown, old-image cleanup, shoutrrr-format notifications
+with templates, strict configuration (an unknown or unconsumed key is a
+startup error) and crash-safe recovery of interrupted updates. Before the
+1.0 release, a release candidate has to run unattended on the maintainer's
+own hosts for 28 days, including at least one exercised rollback.
+
+After v1:
+
+- a read-only MCP server (v1.1);
+- native new-tag discovery;
+- scope, so that two instances can manage disjoint sets of containers on one
+  host;
+- editing recorded trust labels in the dashboard;
+- ideas not yet committed to: multi-host federation, Slack interactive
+  approvals, a signed audit log.
 
 ---
 

@@ -36,7 +36,7 @@ Each axis is Off / Warn / Block. The pin-state axis is set with `--pin-mode`
 (`off|warn|block`, default **warn**); the signature/provenance/vulnerability
 modes come from the verify policy in `--config`. Warn-default means adopting the
 gate never breaks a running homelab — ratchet each axis to `block` as coverage
-improves (per the design notes).
+improves (see [progressive enforcement](design/decision-progressive-enforcement.md)).
 
 ## Exit-code contract
 

@@ -53,15 +53,13 @@ every item holds; that moment starts the clock.
 4. **ZFS snapshots.** The service needs a working snapshot backend because
    `--apply` refuses to start without one.
    - Pass `/dev/zfs` into the container as a **device** in the compose file:
-     `devices: ["/dev/zfs:/dev/zfs"]` (not a volume mount). Step 12 of
-     [DEPLOY.md](DEPLOY.md) is out of date on this and needs a fix (follow-up
-     for U19); follow this line, not that step. Do **not** bind-mount the host's `zfs` and
+     `devices: ["/dev/zfs:/dev/zfs"]` (not a volume mount); Step 12 of
+     [DEPLOY.md](DEPLOY.md) says the same. Do **not** bind-mount the host's `zfs` and
      `zpool` binaries: they are linked against the host's glibc and the image
      is Alpine, so they will not run there. The image ships its own `zfs`
-     userland. Check that it is compatible with the host's kernel module:
-     compare `docker exec bulwark zfs version` with `zfs version` on the host
-     (the userland and kernel module versions, in particular the same
-     major.minor). If they are not compatible, stop and report it; do not
+     userland. Its OpenZFS version must match the host's OpenZFS
+     version: compare `docker exec bulwark zfs version` with `zfs version` on
+     the host. If they do not match, stop and report it; do not
      work around it with host binaries.
    - Delegate to the uid bulwark runs as, on each dataset it snapshots:
      `zfs allow -u <uid-or-user> snapshot,rollback,destroy,mount <pool>/<dataset>`.
