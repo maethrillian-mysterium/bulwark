@@ -8,6 +8,7 @@
 # Usage:
 #   soak-ledger.sh --data-dir DIR [--container NAME] [--since TIME]
 #                  [--since-last-entry] [--verify-horizon DURATION]
+#                  [--ack-removed NAME]...
 #                  [--ledger FILE] [--format md|json] [--no-docker]
 #
 #   --data-dir    bulwark data dir holding audit.jsonl and history/scan-*.json
@@ -31,10 +32,18 @@
 #                 "verdict". A last entry dated in the future is exit 1. A
 #                 FILE with no entry needs --since (used then), else exit 1.
 #   --verify-horizon DURATION
+#                 cumulative runs only (ignored with --since-last-entry, where
+#                 every rollback after the last complete entry is checked):
 #                 good rollbacks older than this (relative to now) are not
 #                 checked against today's engine: "unverified (older than
 #                 verification horizon)". 36h, 2d, 90m (1-6 digits, m, h or d); exactly
 #                 0 = no limit (0h is refused). Default 36h.
+#   --ack-removed NAME
+#                 repeatable. With --since-last-entry a rollback whose container
+#                 is gone is an INCOMPLETE gap; naming the container here says
+#                 the maintainer removed it on purpose: that rollback is then
+#                 "unverified (removed by operator)", listed in the entry
+#                 notes, and not a gap.
 #   --ledger      append the entry to FILE instead of printing it
 #   --format      md (default) or json (one compact JSON object per entry)
 #   --no-docker   do not use docker at all (no rollback verification, no
@@ -70,15 +79,29 @@
 # reachable each good rollback is checked against the engine: the container
 # must be running, not restarting (crash-looping), not unhealthy, and its
 # image must not carry the audited target digest, or the rollback counts as
-# bad. A health check still "starting" leaves it unverified. A rollback whose
+# bad. Its start time must not be later than the rollback's audit time plus
+# 120s (the updater starts the old container, then writes the audit event):
+# a later start with a restart count above 0 is bad (it restarted by itself
+# since, a crash loop); a later start with no automatic restart is unverified
+# (a manual restart, check by hand). A health check still "starting" leaves it
+# unverified. In daily mode (--since-last-entry) anything unverified (health
+# starting, container gone, image missing, inspect error, no digest, restarted
+# since, --no-docker) is an INCOMPLETE gap, so the window is re-covered by the
+# next run; only a superseded rollback and one named by --ack-removed are
+# excused. In cumulative runs unverified is informational. A rollback whose
 # container was updated again later (a later apply.success or apply.rolled_back
 # for it, or an apply.failed that touched the container: "rollback failed" or
 # a "stop old:" / "rename old:" cause; a pull or verify failure does not count)
 # is "superseded" and counts as good-unverified, since the engine now shows the
-# later state. A rollback older than --verify-horizon is unverified for the
-# same reason. With --no-docker the rollback stays "good" but is marked
+# later state. In cumulative runs a rollback older than --verify-horizon is
+# unverified for the same reason. With --no-docker the rollback stays "good" but is marked
 # unverified, and the verdict line says so. With --container, a "updater: ROLLBACK FAILED" log record with no
-# matching audit event is a bad rollback.
+# matching audit event is a bad rollback. Startup recovery (cmd/bulwark/
+# recover.go) audits like an apply but logs one "updater: startup recovery"
+# record with an action attribute: those are counted by outcome in the
+# cross-check, and an audited recovery failure ("Undoing the update failed" or
+# "it needs a human") is a bad rollback. A startup-recovery rollback has no
+# target digest, so it is verified on running/health/restart state alone.
 #
 # "Good" attests CONTAINER rollback only. Data restore from a snapshot is not
 # audited; a line says "data restore: logged" only when a "filesystem snapshot
@@ -121,6 +144,7 @@ format="md"
 no_docker=0
 since_last=0
 horizon="36h"
+ack_removed=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -129,6 +153,7 @@ while [ $# -gt 0 ]; do
     --since) [ $# -ge 2 ] || die "--since needs a value"; since="$2"; shift 2 ;;
     --ledger) [ $# -ge 2 ] || die "--ledger needs a value"; ledger="$2"; shift 2 ;;
     --since-last-entry) since_last=1; shift ;;
+    --ack-removed) [ $# -ge 2 ] || die "--ack-removed needs a container name"; ack_removed+=("$2"); shift 2 ;;
     --verify-horizon) [ $# -ge 2 ] || die "--verify-horizon needs a value"; horizon="$2"; shift 2 ;;
     --format) [ $# -ge 2 ] || die "--format needs a value"; format="$2"; shift 2 ;;
     --no-docker) no_docker=1; shift ;;
@@ -263,11 +288,14 @@ elif [ "$have_docker" = 0 ]; then
 fi
 
 # --- the container and its logs (with --container) ---------------------------
+# The verification horizon belongs to cumulative runs only. A daily
+# (--since-last-entry) window holds exactly the rollbacks no complete entry has
+# checked yet, so none of them is skipped for age.
 verify_cutoff="null"
-[ "$horizon_secs" -eq 0 ] || verify_cutoff=$((now_epoch - horizon_secs))
+[ "$since_last" = 1 ] || [ "$horizon_secs" -eq 0 ] || verify_cutoff=$((now_epoch - horizon_secs))
 
-# inspect_err FILE: true when FILE is docker's "no such container" error.
-no_such() { grep -qiE 'no such (container|object)' "$1" 2>/dev/null; }
+# no_such FILE: true when FILE is docker's "no such container/image" error.
+no_such() { grep -qiE 'no such (container|object|image)' "$1" 2>/dev/null; }
 
 uptime_text="n/a"
 restarts="n/a"
@@ -381,6 +409,10 @@ jq -s --argjson since "$since_epoch" --argjson logfrom "$log_from" --argjson cut
   def flat: gsub("[\\x00-\\x1f\\x7f\u0080-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]"; " ");
   def dry: ((.detail // "") | tostring | startswith("dry-run"));
   def detail: ((.detail // "") | tostring);
+  # A failed apply that leaves the service possibly down: a failed rollback, or
+  # a startup recovery that could not undo the update or left it for a human
+  # (cmd/bulwark/recover.go recoveryLine; pinned by recover_ledger_test.go).
+  def badfail: detail | (contains("rollback failed") or contains("Undoing the update failed") or contains("it needs a human"));
   def brief: {
     time: ((.time // "") | tostring | flat | scrub),
     epoch: ts,
@@ -417,9 +449,10 @@ jq -s --argjson since "$since_epoch" --argjson logfrom "$log_from" --argjson cut
       applied: ($ev | map(select(.action == "apply.success" and (dry | not))) | map(brief)),
       good: ($win | map(select(.value.action == "apply.rolled_back" and (.value | dry | not)))
               | map((.value | brief) + {superseded: later(.key; .value.container),
-                                         old: ((.value | ts) != null and $cutoff != null and (.value | ts) < $cutoff)})),
-      bad: ($ev | map(select(.action == "apply.failed" and (detail | contains("rollback failed")))) | map(brief)),
-      other: ($ev | map(select(.action == "apply.failed" and (detail | contains("rollback failed") | not))) | map(brief)),
+                                         old: ((.value | ts) != null and $cutoff != null and (.value | ts) < $cutoff),
+                                         recovery: (.value | detail | startswith("Startup recovery:"))})),
+      bad: ($ev | map(select(.action == "apply.failed" and badfail)) | map(brief)),
+      other: ($ev | map(select(.action == "apply.failed" and (badfail | not))) | map(brief)),
       cmp: {
         rb: ($lev | map(select(.action == "apply.rolled_back" and (dry | not))) | length),
         rbf: ($lev | map(select(.action == "apply.failed" and (detail | contains("rollback failed")))) | length),
@@ -475,8 +508,20 @@ restore_pairs() {
     is("apply: rolled back") { if (pending) { print field(); pending = 0 } next }
     # A restore belongs to the apply that restored it. Another apply starting
     # or ending, or a failed rollback, means no rolled-back record follows it.
-    is("apply: failed") || is("apply: success") || is("apply: starting") || is("updater: ROLLBACK FAILED") { pending = 0 }
+    is("apply: failed") || is("apply: success") || is("apply: starting") || is("updater: ROLLBACK FAILED") || is("updater: startup recovery") { pending = 0 }
   ' "$work/container.log"
+}
+
+# rec_count ACTIONS: number of "updater: startup recovery" records whose
+# action attribute is one of ACTIONS (a regex alternation). Startup recovery
+# (internal/updater/recover.go) writes its audit events through
+# cmd/bulwark/recover.go but logs only this one record per container, not
+# "apply: rolled back" / "apply: failed", so the cross-check counts it by
+# outcome: rolled_back is an audited apply.rolled_back, failed and needs_human
+# an audited apply.failed (completed is an apply.success, not compared).
+rec_count() {
+  { grep -F -e '"msg":"updater: startup recovery"' -e 'msg="updater: startup recovery"' "$work/container.log" || true; } |
+    { grep -cE "(action=\"?|\"action\":\")($1)[\" ,}]" || true; }
 }
 
 extra_bad_json="[]"
@@ -484,8 +529,8 @@ if [ "$logs_read" = 1 ]; then
   a_rb="$(jq '.cmp.rb' "$work/audit-summary.json")"
   a_rbf="$(jq '.cmp.rbf' "$work/audit-summary.json")"
   a_fail="$(jq '.cmp.fail' "$work/audit-summary.json")"
-  l_rb="$(log_count "apply: rolled back")"
-  l_fail="$(log_count "apply: failed")"
+  l_rb=$(($(log_count "apply: rolled back") + $(rec_count 'rolled_back')))
+  l_fail=$(($(log_count "apply: failed") + $(rec_count 'failed|needs_human')))
   l_rbf="$(log_count "updater: ROLLBACK FAILED")"
   if [ "$l_rbf" -gt "$a_rbf" ]; then
     extra_bad_json="$(jq -n --arg d "container logs have $l_rbf ROLLBACK FAILED record(s), the audit log has $a_rbf rollback-failed event(s) in the window" \
@@ -503,13 +548,35 @@ done <"$work/restore-pairs.tsv"
 restored_json="$(jq -Rn '[inputs | split("\t") | select(length == 2) | {epoch: (.[0] | tonumber), container: .[1]}]' "$work/restores.tsv")"
 
 # --- verify good rollbacks against the engine --------------------------------
-# verify_rollback NAME DIGEST SUPERSEDED OLD: prints "state<TAB>reason", state
-# being verified, unverified or failed. An engine error that is not "no such
-# container" is an INCOMPLETE gap (the rollback is then unverified).
+# verify_rollback NAME DIGEST SUPERSEDED OLD EPOCH RECOVERY: prints
+# "state<TAB>reason". State is one of
+#   verified    checked against the engine and fine
+#   failed      the engine shows it bad (a bad rollback)
+#   superseded  a later apply changed the container; not checkable, not a gap
+#   acked       container gone and named by --ack-removed; not a gap
+#   unverified  could not be checked; a gap in daily mode (--since-last-entry),
+#               informational in cumulative runs
+#   gap         an engine error: always a gap
+# Daily mode is strict on purpose: a rollback counts as good only when verified,
+# so a window that holds one the engine could not confirm is re-covered next
+# run. Only a superseded one (and an operator-acknowledged removal) is excused.
+acked() {
+  local a
+  for a in ${ack_removed[@]+"${ack_removed[@]}"}; do
+    [ "$a" != "$1" ] || return 0
+  done
+  return 1
+}
+# Slack between the rollback audit time and the old container's start: the
+# updater starts the old container (updater.go rollback) and only then the
+# apply.rolled_back audit event is written (cmd/bulwark/apply.go), so a start
+# at or before the audit time is the rollback itself. A later start means the
+# container restarted since.
+start_slack=120
 verify_rollback() {
-  local name="$1" digest="$2" sup="$3" old="$4" info cname running restarting health img digests
+  local name="$1" digest="$2" sup="$3" old="$4" epoch="$5" recovery="$6" info cname running restarting health img started rc digests s_epoch
   if [ -n "$sup" ]; then
-    printf 'unverified\tsuperseded by later update at %s\n' "$sup"
+    printf 'superseded\tsuperseded by later update at %s\n' "$sup"
     return 0
   fi
   if [ "$have_docker" != 1 ]; then
@@ -524,20 +591,27 @@ verify_rollback() {
     printf 'unverified\taudit event has no container\n'
     return 0
   fi
-  if ! info="$(timeout 10 docker container inspect -f '{{.Name}} {{.State.Running}} {{.State.Restarting}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.Image}}' "$name" 2>"$work/inspect.err")"; then
+  if ! info="$(timeout 10 docker container inspect -f '{{.Name}} {{.State.Running}} {{.State.Restarting}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.Image}} {{.State.StartedAt}} {{.RestartCount}}' "$name" 2>"$work/inspect.err")"; then
     if no_such "$work/inspect.err"; then
-      printf 'unverified\tcontainer %s not found\n' "$name"
+      if acked "$name"; then
+        printf 'acked\tcontainer %s removed by operator (--ack-removed)\n' "$name"
+      else
+        printf 'unverified\tcontainer %s gone; if the service was removed on purpose, record that and rerun with --ack-removed %s\n' "$name" "$name"
+      fi
     else
-      incomplete+=("could not inspect container $(oneline "$name"): $(oneline "$(head -n 1 "$work/inspect.err")")")
-      printf 'unverified\tcontainer %s could not be inspected\n' "$name"
+      printf 'gap\tcould not inspect container %s: %s\n' "$(oneline "$name")" "$(oneline "$(head -n 1 "$work/inspect.err")")"
     fi
     return 0
   fi
-  read -r cname running restarting health img <<<"$info"
+  read -r cname running restarting health img started rc <<<"$info"
   if [ "$cname" != "/$name" ]; then
     # docker resolved the name to a different container (for example an id
     # prefix): nothing here describes the container the audit means.
-    printf 'unverified\tcontainer %s not found\n' "$name"
+    if acked "$name"; then
+      printf 'acked\tcontainer %s removed by operator (--ack-removed)\n' "$name"
+    else
+      printf 'unverified\tcontainer %s gone (the name resolves to another container); if the service was removed on purpose, record that and rerun with --ack-removed %s\n' "$name" "$name"
+    fi
     return 0
   fi
   if [ "$restarting" = "true" ]; then
@@ -552,8 +626,32 @@ verify_rollback() {
     printf 'failed\tcontainer %s is unhealthy\n' "$name"
     return 0
   fi
+  # Restarted since the rollback? A container that has restarted on its own
+  # (RestartCount above 0 and a start after the audit time) is a crash loop
+  # that happens to be up right now: bad. One with no automatic restarts was
+  # restarted by hand or by the host: that cannot be told from a failure
+  # here, so it is a gap for the maintainer to settle, not a pass.
+  s_epoch="$(date -u -d "$started" +%s 2>/dev/null || echo "")"
+  if [ -z "$epoch" ] || [ "$epoch" = "null" ] || [ -z "$s_epoch" ]; then
+    printf 'unverified\tcould not compare the start time of %s with the rollback time\n' "$name"
+    return 0
+  fi
+  if [ "$s_epoch" -gt $((epoch + start_slack)) ]; then
+    if [ "${rc:-0}" -gt 0 ] 2>/dev/null; then
+      printf 'failed\tcontainer %s restarted by itself since the rollback (restart count %s, started %s)\n' "$name" "$rc" "$started"
+    else
+      printf 'unverified\tcontainer %s restarted since the rollback (started %s); check manually\n' "$name" "$started"
+    fi
+    return 0
+  fi
   if [ "$health" = "starting" ]; then
     printf 'unverified\thealth check of %s still starting\n' "$name"
+    return 0
+  fi
+  if [ "$recovery" = "true" ]; then
+    # Startup recovery audits no target digest: running, not restarting, not
+    # unhealthy and not restarted since is all that can be checked.
+    printf 'verified\t\n'
     return 0
   fi
   if [ -z "$digest" ]; then
@@ -561,10 +659,11 @@ verify_rollback() {
     return 0
   fi
   if ! digests="$(timeout 10 docker image inspect -f '{{range .RepoDigests}}{{.}} {{end}}' "$img" 2>"$work/inspect.err")"; then
-    if ! no_such "$work/inspect.err"; then
-      incomplete+=("could not inspect the image of container $(oneline "$name"): $(oneline "$(head -n 1 "$work/inspect.err")")")
+    if no_such "$work/inspect.err"; then
+      printf 'unverified\tthe image of %s is missing from the engine\n' "$name"
+    else
+      printf 'gap\tcould not inspect the image of container %s: %s\n' "$(oneline "$name")" "$(oneline "$(head -n 1 "$work/inspect.err")")"
     fi
-    printf 'unverified\tcould not inspect the image of %s\n' "$name"
     return 0
   fi
   case "$digests" in
@@ -574,14 +673,24 @@ verify_rollback() {
 }
 
 : >"$work/verify.tsv"
-jq -r '.good[] | [(if .container == "" then "-" else .container end), (if .digest == "" then "-" else .digest end), (.superseded // "-"), (.old | tostring)] | @tsv' "$work/audit-summary.json" >"$work/good.tsv"
+jq -r '.good[] | [(if .container == "" then "-" else .container end), (if .digest == "" then "-" else .digest end), (.superseded // "-"), (.old | tostring), (.epoch | tostring), (.recovery | tostring), .time] | @tsv' "$work/audit-summary.json" >"$work/good.tsv"
 # "-" stands for an empty field: tab is IFS whitespace, so read would collapse
 # adjacent empty fields.
-while IFS=$'\t' read -r name digest sup old; do
+while IFS=$'\t' read -r name digest sup old epoch recovery atime; do
   [ "$name" != "-" ] || name=""
   [ "$digest" != "-" ] || digest=""
   [ "$sup" != "-" ] || sup=""
-  verify_rollback "$name" "$digest" "$sup" "$old" >>"$work/verify.tsv"
+  line="$(verify_rollback "$name" "$digest" "$sup" "$old" "$epoch" "$recovery")"
+  state="${line%%$'\t'*}"
+  reason="${line#*$'\t'}"
+  case "$state" in
+    gap) incomplete+=("$reason") ;;
+    unverified) [ "$since_last" != 1 ] || incomplete+=("rollback of $(oneline "${name:-?}") at $(oneline "$atime") not verified: $reason") ;;
+    acked) notes+=("rollback of $(oneline "$name") at $(oneline "$atime"): unverified (removed by operator, --ack-removed)") ;;
+  esac
+  # superseded, acked and unverified read the same in the entry.
+  case "$state" in superseded | acked) state=unverified ;; esac
+  printf '%s\t%s\n' "$state" "$reason" >>"$work/verify.tsv"
 done <"$work/good.tsv"
 jq -Rn '[inputs | split("\t") | {state: .[0], reason: .[1]}]' "$work/verify.tsv" >"$work/verify.json"
 
@@ -601,7 +710,7 @@ jq --slurpfile v "$work/verify.json" --argjson restored "$restored_json" --argjs
   | .good |= (map(select(.state != "failed"))
       | map(.verification = (if .state == "verified" then "verified" else "unverified (" + .reason + ")" end)
             | del(.state, .reason, .superseded, .old)))
-  | .good |= map(del(.epoch)) | .bad |= map(del(.epoch)) | .other |= map(del(.epoch)) | .applied |= map(del(.epoch))
+  | .good |= map(del(.epoch, .recovery)) | .bad |= map(del(.epoch)) | .other |= map(del(.epoch)) | .applied |= map(del(.epoch))
 ' "$work/audit-summary.json" >"$work/audit-final.json"
 mv "$work/audit-final.json" "$work/audit-summary.json"
 
@@ -667,6 +776,10 @@ if [ "$have_docker" = 1 ]; then
 fi
 
 # --- verdict -----------------------------------------------------------------
+# The same gap can be raised once per rollback: list it once.
+if [ "${#incomplete[@]}" -gt 0 ]; then
+  mapfile -t incomplete < <(printf '%s\n' "${incomplete[@]}" | awk '!seen[$0]++')
+fi
 bad_n="$(jq '.bad | length' "$work/audit-summary.json")"
 good_n="$(jq '.good | length' "$work/audit-summary.json")"
 unverified="$(jq -r '[.good[] | select(.verification != "verified") | .verification | sub("^unverified \\("; "") | sub("\\)$"; "")] | unique | join("; ")' "$work/audit-summary.json")"

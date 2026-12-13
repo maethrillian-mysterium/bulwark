@@ -354,7 +354,7 @@ first one after a complete entry, so a rerun re-covers it. A `FAIL` entry is
 complete. For `md` the script reads the `## Soak ledger entry <time>`
 headings, `- Window since:` and `VERDICT:` lines, for `json` the `generated`,
 `window_since` and `verdict` fields; a last entry dated in the future is exit 1;
-a file with no entry yet needs `--since`, which is then used, otherwise exit 1), `--verify-horizon DURATION` (see below), `--ledger FILE`
+a file with no entry yet needs `--since`, which is then used, otherwise exit 1), `--verify-horizon DURATION` (see below; ignored with `--since-last-entry`), `--ack-removed NAME` (repeatable, see "Daily mode is strict"), `--ledger FILE`
 (append there instead of printing), `--format md|json`, `--no-docker` (do not
 use docker at all; the entry says "engine checks skipped (--no-docker)").
 
@@ -388,7 +388,8 @@ window, or logs that cannot be read; **docker unreachable without
 `--no-docker`** (the engine checks, the leftover check and the logs of
 `--container` were not done; the gap names what was skipped, and only
 `--no-docker` silences it); a docker inspect error other than "No such
-container"; or, with docker reachable, a leftover `*-bulwark-old` container
+container"; in daily mode, any good rollback the engine could not confirm
+(see "Daily mode is strict"); or, with docker reachable, a leftover `*-bulwark-old` container
 anywhere on the engine (an update or rollback did not finish; the names are
 listed). A cron run that overlaps an in-flight update can see a transient
 `-bulwark-old` and report INCOMPLETE: rerun after the cycle finishes. Look at the "Evidence gaps" lines in the entry, fix the
@@ -401,26 +402,110 @@ unexpected script error exits 1, never 2 or 3.
 each good rollback against the engine: the container must be running, not
 restarting (crash-looping), not `unhealthy`, and its image must not be the
 audited target digest, and each rollback line says `[verified]`. If that
-check fails the rollback counts as bad; a health check still `starting`
-leaves it unverified. If the same container was updated again later (a later
-`apply.success` or `apply.rolled_back`, or an `apply.failed` that touched the
-container: its detail has `rollback failed`, or a `stop old:` or `rename old:`
-cause; a pull or verify failure does not count), for example the same digest
-re-applied after you re-approved it, the rollback is marked `superseded by
-later update at <time>` and counts as good but unverified, since the engine
-now shows the later state. **Verification horizon:** a rollback older than
-`--verify-horizon` (default `36h`; `90m`, `2d`; `0` = no limit), measured
-from now, is marked `unverified (older than verification horizon)` and is not
-checked against the engine, so a weekly cumulative run does not re-judge old
-rollbacks on today's state; the daily entry written soon after each rollback
-is their evidence. With
+check fails the rollback counts as bad. It must also not have been started
+after the rollback was audited (the updater starts the old container, then
+writes the audit event, so the container's `StartedAt` is at or before the
+audit time; the ledger allows 120 seconds of slack). A later start means the
+container restarted since the rollback and says nothing about the rollback
+itself: with a restart count above 0 (it restarted by itself, a crash loop that
+happens to be up right now) the rollback is **bad**; with a restart count of 0
+(someone restarted it by hand, or the host rebooted and it came back) it is
+**unverified, "restarted since the rollback; check manually"**. A health check
+still `starting` also leaves it unverified. If the same container was updated
+again later (a later `apply.success` or `apply.rolled_back`, or an
+`apply.failed` that touched the container: its detail has `rollback failed`, or
+a `stop old:` or `rename old:` cause; a pull or verify failure does not
+count), for example the same digest re-applied after you re-approved it, the
+rollback is marked `superseded by later update at <time>` and counts as good
+but unverified, since the engine now shows the later state.
+
+**Daily mode is strict.** With `--since-last-entry`, a rollback counts as good
+only when verified against the engine. Anything that cannot be verified is an
+INCOMPLETE gap, so the window is re-covered by the next run: health `starting`,
+container not found ("container NAME gone"), image missing from the engine,
+inspect error, docker unreachable or `--no-docker`, an audit event with no
+container or digest, or restarted since the rollback with no automatic
+restarts. The one exception is a superseded rollback (a later apply on the
+same container), which the later state replaces. If you removed the service on
+purpose, name it with `--ack-removed NAME` (repeatable; add it to the cron line
+for that run): the rollback is then printed as `unverified (removed by
+operator, --ack-removed)` in the entry's notes and the line, and is not a gap.
+It excuses nothing but a container that is gone. A restart you did by hand is
+not excused by a flag; see "When a rerun cannot clear INCOMPLETE" below.
+
+**Verification horizon (cumulative runs only):** without `--since-last-entry`, a
+rollback older than `--verify-horizon` (default `36h`; `90m`, `2d`; `0` = no
+limit), measured from now, is marked `unverified (older than verification
+horizon)` and is not checked against the engine, so a weekly cumulative run
+does not re-judge old rollbacks on today's state; the daily entry written soon
+after each rollback is their evidence. With `--since-last-entry` no horizon
+applies: every rollback after the last complete entry has never been checked
+by a complete entry, however old, so it is checked now (an INCOMPLETE day
+followed by a rollback that is then 60 hours old is still checked, and fails if
+the container is down). In cumulative runs the unverified causes above are
+informational, not gaps. A rollback recorded by startup recovery (see below)
+has no target digest, so it is verified on running, health and restart state
+alone.
+
+Startup recovery: after a crash mid-update bulwark's startup recovery audits
+like an apply but logs one `updater: startup recovery` record with an `action`
+attribute instead of `apply: rolled back` / `apply: failed`. The log cross-check
+counts those records by action (`rolled_back` as a rolled-back apply, `failed`
+and `needs_human` as a failed one), so a clean recovery does not leave a
+permanent INCOMPLETE. A recovery audited as failed with "Undoing the update
+failed" or "it needs a human" in its detail may have left the service down and
+is a **bad rollback**, like `rollback failed`.
+
+With
 `--container`, a `ROLLBACK FAILED` record in bulwark's logs that has no
 matching bad audit event also fails the ledger. With
 `--no-docker` the rollback stays good, is marked `[unverified (...)]`, and
-the verdict line says so; verify by hand with the drill steps above. Docker
+the verdict line says so (in daily mode it is also INCOMPLETE); verify by hand with the drill steps above. Docker
 being unreachable without `--no-docker` is INCOMPLETE, not a quiet skip. The
 check looks at the container as it is now, so run the ledger daily and soon
 after a rollback, not weeks later.
+
+### When a rerun cannot clear INCOMPLETE
+
+Most gaps clear on a rerun (docker back, the cycle finished, the health check
+done). Some never will, and the cron line then repeats the same INCOMPLETE
+forever, each day re-covering the same window:
+
+- a **torn or unreadable audit line** anywhere in `audit.jsonl` (the count is
+  over the whole file, not only the window, because an unreadable line cannot
+  be dated);
+- an **`audit.cleared`** event in the window;
+- a rollback **restarted by hand** since it was audited, or one whose container
+  is gone for a reason other than your removal;
+- a **last entry dated in the future** (that is exit 1, not INCOMPLETE: the
+  clock was wrong, or the wrong ledger file is in use).
+
+Unreadable evidence for a window means that window cannot be counted as
+checked. Nothing in the script can undo that; the maintainer decides, and writes
+the decision down. Look at the "Evidence gaps" lines and do exactly one of:
+
+1. **The evidence is recoverable:** fix the cause (restore the audit file from
+   backup, remove the stray partial line after reading what it was, put the
+   container back) and rerun; the window is re-covered.
+2. **It is not, and the window held no rollback you need to count:** check the
+   container and the audit file by hand, then restart the window from now. Move
+   the damaged `audit.jsonl` aside (keep it, for example `audit.jsonl.bad-<date>`
+   in a place the ledger does not read: a rotated file next to it is itself a
+   gap) and the ledger to `soak-ledger.<date>.md`, write a note at the top of the
+   new ledger stating what was damaged, what you checked by hand and the date,
+   and start the new ledger with `--since <now, RFC 3339>`. The window before
+   that start has no complete evidence and is not counted; say so in the note.
+   If a rollback may have happened in it and cannot be shown good, the soak
+   clock restarts at the new start (see "What restarts the clock"); if you can
+   show from the container's logs and state that none did, say that instead.
+   That call is yours, not the script's.
+3. **It is a rollback you checked by hand** (a manual restart): the rollback is
+   proven only by you. Record in the note what you saw (container running,
+   healthy, on the old image) and restart the window as in 2; the clock
+   restarts only if the rollback itself was bad.
+
+Do not edit an INCOMPLETE entry into a complete one, and do not hand-write a
+`VERDICT:` line to get a window past a gap.
 
 Data restore: the updater's `filesystem snapshot restored` record names no
 container, and `apply: rolled back` names it. The ledger pairs each restore
@@ -464,8 +549,17 @@ ledger has no entry yet, so the same line also writes entry zero. After an
 it by hand): it re-covers the incomplete window automatically.
 
 ```cron
-5 6 * * * /mnt/<pool>/apps/bulwark/scripts/soak-ledger.sh --data-dir /mnt/<pool>/apps/bulwark/data --container bulwark --ledger /mnt/<pool>/apps/bulwark/soak-ledger.md --since-last-entry --since 2026-01-01T00:00:00Z
+30 3 * * * /mnt/<pool>/apps/bulwark/scripts/soak-ledger.sh --data-dir /mnt/<pool>/apps/bulwark/data --container bulwark --ledger /mnt/<pool>/apps/bulwark/soak-ledger.md --since-last-entry --since 2026-01-01T00:00:00Z
 ```
+
+Pick the minute and hour away from your scan cycle times. With a 6h
+`scan_interval` the cycles run 6 hours apart from when bulwark started (look at
+`started_at` in a `history/scan-*.json` file to see yours); a ledger run
+that lands on a cycle can see an update or rollback in flight (a transient
+`-bulwark-old` container, a health check still `starting`) and report
+INCOMPLETE for nothing. Run it about half way between two cycles: cycles at
+`:00` of 00, 06, 12 and 18 UTC leave `03:30` clear, as in the line above
+(adjust to your own cycle times; the cron time is the host's time zone).
 
 Keep the scripts (and the ledger) under `/mnt/<pool>/...` on TrueNAS: that
 survives system upgrades, which replace the root filesystem. On TrueNAS use a
@@ -481,7 +575,8 @@ Once a week, and at the end of the soak, run it with `--since` set to
 screen or into a separate file (`soak-cumulative.md`, not the daily ledger:
 a cumulative entry in the daily file would move the next daily window). The
 default `--verify-horizon 36h` keeps that run from re-judging old rollbacks
-against today's engine state.
+against today's engine state (the horizon is a cumulative-run setting only; the
+daily run has none).
 
 ## What restarts the clock
 
