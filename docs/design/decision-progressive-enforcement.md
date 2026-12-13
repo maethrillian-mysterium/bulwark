@@ -1,4 +1,4 @@
-# the design notes: Progressive-enforcement (safe-default) posture for the signature gate
+# Design decision: Progressive-enforcement (safe-default) posture for the signature gate
 
 Status: Proposed (for review). Supersedes: none. Superseded by: none.
 Date: 2026-07-07.
@@ -19,7 +19,7 @@ placeholders or public, non-secret configuration tokens.
 This record proposes the default *enforcement posture* of the deploy-time trust
 gate's signature axis (`verify.signature`, `internal/verify`) — that is, how
 strict the gate is on a fresh deployment and how an operator should progress to
-full enforcement. It complements the design notes, which covers how signatures are
+full enforcement. It complements [the signature verifier decision](decision-signature-verifier.md), which covers how signatures are
 verified (the pinned cosign shell-out). It does not propose changes to the
 verifier implementation, the vulnerability axis, or break-glass.
 
@@ -80,7 +80,7 @@ explain *why* and *how to fix it*, not merely that it blocked. Each verdict
 should distinguish at least: no signature present; signature present but signer
 not in `identities[]` (surfacing the observed SAN/issuer so it can be added);
 and verifier unavailable / pin mismatch (pointing at the cosign pin in
-the design notes). The remediation text names the concrete next action (e.g. "add an
+the signature verifier decision). The remediation text names the concrete next action (e.g. "add an
 identity with san=… issuer=…", "provision the pinned cosign binary").
 
 ### 3.4 Principle to bake in vs. specifics to keep operational
@@ -125,7 +125,7 @@ remediation output and by surfacing "you are still in warn" as a visible state.
 - If adopted, the change touches: the unset-mode default in the signature axis
   (fresh-enable resolves to warn), the verdict/telemetry surface (would-block +
   observed-signer reporting), and remediation strings — plus documentation of
-  the progression. It does not touch the verifier backends (the design notes).
+  the progression. It does not touch the verifier backends (see the signature verifier decision).
 - Operators get a safe onramp: turning the gate on is non-destructive, and the
   path to enforcement is explicit and tool-assisted.
 - Documentation (`docs/verify-gate.md`) would gain the warn -> block runbook.

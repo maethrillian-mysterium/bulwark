@@ -1,4 +1,4 @@
-# the design notes: Risk-tiered coverage floors and testing quality
+# Design decision: Risk-tiered coverage floors and testing quality
 
 Status: Accepted
 Date: 2026-07-17

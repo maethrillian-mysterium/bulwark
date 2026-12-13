@@ -1,4 +1,4 @@
-# the design notes: Signature verifier implementation strategy for the trust gate
+# Design decision: Signature verifier implementation strategy for the trust gate
 
 Status: Accepted (P0). Supersedes: none. Superseded by: none.
 Date: 2026-07-07.

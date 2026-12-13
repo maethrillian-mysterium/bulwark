@@ -75,6 +75,7 @@ alongside, e.g.:
 
 ```sh
 # /opt/bulwark/.env  (DO NOT commit this file)
+BULWARK_VERSION=<release tag>    # pin the image; never :latest
 BULWARK_DIUN_TOKEN=$(openssl rand -hex 32)
 BULWARK_HASS_TOKEN=...           # if you wired Home Assistant
 BULWARK_SLACK_WEBHOOK=...        # if you wired Slack
@@ -91,9 +92,11 @@ never appear in tracked config.
 # /opt/bulwark/docker-compose.yaml
 services:
   bulwark:
-    image: ghcr.io/ranklancer/bulwark:latest
+    image: ghcr.io/ranklancer/bulwark:${BULWARK_VERSION}   # pin in .env (never :latest)
     container_name: bulwark
     restart: unless-stopped
+    # Longer than bulwark's longest update step; see "Deployment notes" below.
+    stop_grace_period: 30m
     command:
       - run
       - --config=/config/bulwark.yaml
@@ -124,6 +127,11 @@ networks:
   proxy:
     external: true
 ```
+
+This minimal file mounts the raw Docker socket. The recommended setup puts a
+socket proxy in front of the daemon so bulwark never sees the raw socket: see
+[`docker-compose.example.yaml`](../docker-compose.example.yaml) and
+[Deployment notes](#deployment-notes).
 
 If you don't already have a `proxy` network, create one with
 `docker network create proxy`, attach your reverse proxy to it, and
@@ -628,13 +636,72 @@ compromise.
 Pick one based on what your host already runs. All three options
 share the same `bulwark.snapshot.dataset` per-container label.
 
-**ZFS**: bind-mount the binaries + device.
-```yaml
-volumes:
-  - /usr/sbin/zfs:/usr/sbin/zfs:ro
-  - /usr/sbin/zpool:/usr/sbin/zpool:ro
-  - /dev/zfs:/dev/zfs
-```
+The official image ships the userland tools for all three CLI backends (`zfs`,
+`btrfs`, `restic`), so you do not bind-mount any binaries. What the container
+needs is access to the host's storage. At startup bulwark runs the tool
+(`zfs version`, `btrfs --version`, `restic version`) and `--apply` refuses to
+start if it cannot run, so a missing binary shows up at start, and usually
+so does a missing `/dev/zfs` device (this depends on the OpenZFS version, so
+do not rely on it). That probe is only `zfs version`: a missing `zfs allow`
+delegation does not show up until the first `zfs snapshot`, so prove it
+yourself (see the ZFS delegation step below) before relying on it.
+
+**ZFS.** Bulwark runs `zfs snapshot`, `zfs rollback`, `zfs destroy` and
+`zfs list` against the dataset named by `bulwark.snapshot.dataset` (or
+inferred from a container's bind mounts).
+
+- Pass `/dev/zfs` as a **device**, not a volume:
+
+  ```yaml
+  services:
+    bulwark:
+      devices:
+        - /dev/zfs:/dev/zfs
+  ```
+
+- Do **not** bind-mount the host's `zfs` or `zpool` binaries. They are linked
+  against the host's libc and libraries, and the image is Alpine, so they will
+  not run there. The `zfs` in the image talks to the host's kernel module
+  through `/dev/zfs`, so its OpenZFS version must match the host's OpenZFS
+  version: compare `docker exec bulwark zfs version` with `zfs version` on
+  the host. If they do not match, ZFS snapshots from the
+  container will not work; run bulwark on the host instead.
+- Delegate the operations to the user bulwark runs as, on each dataset it
+  snapshots. The `bulwark` user exists only in the image, not on the host, so
+  `zfs allow -u` needs its numeric uid:
+
+  ```sh
+  docker run --rm --entrypoint id ghcr.io/ranklancer/bulwark:<tag> bulwark
+  zfs allow -u <uid> snapshot,rollback,destroy,mount <pool>/<dataset>
+  ```
+
+  On Linux a non-root user may be refused the unmount a rollback needs. The
+  startup probe does not test any of this, so prove the delegation as the
+  container's uid on a scratch dataset before you rely on it:
+
+  ```sh
+  docker exec bulwark zfs snapshot <pool>/<scratch>@probe
+  docker exec bulwark zfs rollback <pool>/<scratch>@probe
+  docker exec bulwark zfs destroy <pool>/<scratch>@probe
+  ```
+
+  Running the container as root also works, with a wider blast radius.
+- To infer snapshot targets from containers' bind mounts, bulwark needs the
+  host's mount table, so bind-mount the host path that holds your datasets
+  (for example `/mnt` on TrueNAS SCALE) into bulwark at the **same path**
+  with `rslave` propagation. For ZFS this bind is read-only: inference only
+  reads (the mount table and `zfs list`), and the ZFS operations go through
+  `/dev/zfs`:
+
+  ```yaml
+  volumes:
+    - type: bind
+      source: /mnt
+      target: /mnt
+      read_only: true
+      bind:
+        propagation: rslave
+  ```
 
 ```yaml
 # bulwark.yaml
@@ -642,16 +709,20 @@ snapshots:
   backend: zfs
 ```
 
-**Btrfs**: similar pattern with `/sbin/btrfs`. Subvolume targets
-follow the `bulwark.snapshot.dataset` label semantics.
+**Btrfs.** The image has `btrfs`. Bind-mount the **parent directory** of
+each subvolume you want snapshotted, read-write, at the same path inside the
+container, with permission to snapshot them. Subvolume targets follow the
+`bulwark.snapshot.dataset` label semantics. Unlike ZFS, Btrfs snapshots are
+made through the path: bulwark creates `.bulwark-snapshots` in the
+subvolume's parent directory and snapshots into it, and a restore renames
+the live subvolume aside, which fails when the subvolume itself is the
+bind-mount point.
 
-**Restic**: requires the `restic` binary inside the container plus
-a password file. Repository can be local, SFTP, S3, B2, or any
-restic backend.
+**Restic.** The image has `restic`. Provide a password file the `bulwark` user
+can read, and a repository (local, SFTP, S3, B2, or any restic backend).
 
 ```yaml
 volumes:
-  - /usr/local/bin/restic:/usr/local/bin/restic:ro
   - ./secrets/restic.password:/secrets/restic.password:ro
   - ./restic-repo:/restic-repo
 ```
@@ -665,8 +736,8 @@ snapshots:
     password_file: /secrets/restic.password
 ```
 
-The password file must be readable by the `bulwark` user. Create
-it on the host with `umask 077; echo $REPO_PASSWORD > restic.password`.
+Create the password file on the host with `umask 077; echo $REPO_PASSWORD >
+restic.password`.
 
 **Retention.** The pre-update snapshot of a *successful* update is kept
 rather than destroyed at once, so the data can still be restored by
@@ -971,7 +1042,7 @@ don't explode.
 | `docker: permission denied` | container running as a user without docker-group access | Add `user: 0:0` to the compose service, or grant the container's UID `docker` group |
 | Dashboard loads but every API call returns 401 | Token in `.env` doesn't match the one in `bulwark.yaml` (or vice versa) | One token, one source — env-var substitution is your friend |
 | "no scan history yet" on `bulwark queue approve` | scans haven't been recorded — `--data-dir` not set or scheduler hasn't fired yet | Wait for the first scan, or trigger one with `docker exec bulwark bulwark scan --data-dir /data --notify` |
-| ZFS snapshots don't fire | `zfs` binary isn't visible inside the container | Bind-mount the host's `/usr/sbin/zfs` and `/dev/zfs`, or run with `--privileged` (less secure) |
+| `--apply` refuses to start: `zfs version` failed | `/dev/zfs` is not passed into the container, or the image's OpenZFS version does not match the host's (a plain `zfs version` usually still exits 0 on a mismatch; it is only caught by the delegation proof steps) | Add `devices: ["/dev/zfs:/dev/zfs"]` (a device, not a volume), compare `zfs version` inside the container with the host's (the OpenZFS versions must match), and delegate with `zfs allow` (Step 12). Do not bind-mount host `zfs` binaries. |
 
 ---
 
@@ -1139,6 +1210,125 @@ All are off by default; see `configs/bulwark.example.yaml` for the keys.
 
 ---
 
+## Deployment notes
+
+### `stop_grace_period` for bulwark
+
+Set `stop_grace_period` on the bulwark service. The example compose uses
+`30m`, which covers managed containers whose own stop grace is up to about
+5m, at default health settings and with no `network_mode` dependents (the
+arithmetic is below). Compute a larger value if you have containers with a
+longer grace, a longer health timeout, or network dependents. Docker sends
+bulwark SIGTERM and kills it when the period ends. Once a scheduled update
+cycle has started stopping a container, bulwark finishes or rolls it back
+before it exits (shutdown does not cancel it), so a kill in the middle of a rollback is
+what the grace period is meant to prevent. An update started from the API or
+dashboard (a manual scan) is not waited for at shutdown: if bulwark stops
+while one is in flight, it is left to startup recovery whatever the grace
+period.
+
+A kill is not data loss. The update is journaled in
+`<data-dir>/apply-journal.json`, and the next start of `run --apply` (or of
+`scan --apply` with a `--data-dir`, but not `--dry-run`) finishes or undoes
+it, or reports it for a human, from the journal before its first scan (see
+[Interrupted updates](#interrupted-updates)). Too short a grace period delays
+that recovery to the next start and skips the clean finish: the service may
+stay down until bulwark restarts, and recovery does not run rollback hooks.
+This holds only with a `--data-dir` and `--apply`: without a data dir there
+is no journal.
+
+The bound below assumes the worst case: a health-check failure on the
+container with the longest stop grace, with a hung Docker daemon, so that
+every step runs to its deadline. The rollback stops containers a second time,
+and each step has its own deadline, detached from shutdown. Per container, in
+order (the 60s figures are bulwark's fixed per-step budget):
+
+1. the recreate section, on one budget: stop the old container (its stop
+   grace G plus 15s settle: 10s engine default, `StopTimeout` if set, 10
+   minutes when unreadable or "wait forever"), then 4 x 60s for rename,
+   create, start and one recovery step, then the health wait
+   `max(health.timeout, start_period + health.interval)` (default
+   `health.timeout` 120s) plus one more poll;
+2. rollback, each step on a fresh context: the stray-joiner check (60s);
+   inspect the new container (60s); stop it (60s plus its grace, or 60s plus
+   10 minutes when the inspect fails, as it does with a hung daemon);
+   forced remove (60s); the shared-dataset re-check before a restore, when
+   the targets were inferred (60s); the data restore (its own deadline,
+   below); rename back, restore the restart policy and start the old
+   container (60s); when the data was not restored (a refused or timed-out
+   restore or re-check), keeping the old container stopped instead (60s);
+   the rollback hook, when one is configured (60s);
+3. per `network_mode` dependent (`service:` or `container:`): its own
+   stop, recreate and health wait in step 1 and, after a rollback, its
+   restart: its stop grace plus about 2m15s plus its health wait.
+
+As a rule of thumb, with G the largest stop grace of a managed container
+(Docker and bulwark both cap it at 10 minutes):
+
+```
+stop_grace_period >= G + max(G, 10m)
+                   + max(health.timeout, start_period + health.interval)
+                   + 13m
+```
+
+The 13m covers the fixed 60s steps above and the extra health poll (about
+12m17s when every optional step runs). `health.interval` is
+bulwark's own setting (default 2s), not the container's `HEALTHCHECK`
+interval. The second term is `max(G, 10m)` because a hung daemon makes the
+rollback's stop use the 10 minute cap whatever the container's grace. The
+example `30m` is G = 5m: 5m + 10m + 2m (default health timeout) + 13m = 30m.
+For each `network_mode` dependent, add its step-1 terms and its restart
+(step 3); the data restore runs only when the new container had started, has
+a deadline of its own set by the snapshot backend (2 hours for every
+current backend, restic included), and is not counted in this formula.
+A restore a kill interrupts is picked up by startup recovery.
+
+### `scan --apply` by hand needs the daemon's `--data-dir`
+
+The journal of in-flight updates (`apply-journal.json`), the apply lock
+(`apply.lock`), digest pins (`pins.json`), stack holds (`stack-holds.json`),
+the failed-digest memory, the image-cleanup state (`image-cleanup.json`), the
+snapshot retention records and the trust-label records (`config.enc`) all live
+in the data directory. Run
+`docker exec bulwark bulwark scan --apply --data-dir /data ...`, always with
+the daemon's own `--data-dir` (the image sets no default, so it must be
+passed explicitly). With another directory, or none:
+
+- the manual run and the daemon do not share the apply lock, so two updates
+  can run at once;
+- the manual run cannot see an update the daemon has in flight, and neither
+  can recover the other's;
+- it has no pins, holds or failed-digest memory, so it can apply a digest the
+  daemon would hold;
+- it has no trust-label records, so every trust label is ignored and its
+  container is held;
+- image-cleanup and snapshot-retention records are not shared, so a snapshot
+  or image the daemon is keeping can be missed.
+
+### The socket proxy must allow `VERSION`
+
+At startup bulwark asks the daemon for its API version (`/version`) and pins
+every call to it, like the `docker` CLI. It needs 1.44 or newer (Docker
+Engine 25+) and refuses a daemon that does not identify as Docker Engine,
+Podman included. Behind a `tecnativa/docker-socket-proxy`, the `VERSION`
+section must therefore be on. The example compose has `VERSION=1`; without it
+every command fails at startup.
+
+### Defaults to know
+
+- `health.timeout`: `120s` (also the `--health-timeout` default). A container
+  with no HEALTHCHECK must stay Running, with no restart, for
+  `health.stability_window` (default `60s`) to count as healthy.
+- `snapshots.retention`: `24h`. After a successful update the pre-update
+  snapshot is kept until the first successful scan cycle that starts after the
+  update **and** the retention has elapsed, whichever is later. `0s` destroys
+  it at the next successful cycle. Needs `--data-dir`; without one the
+  snapshot is destroyed at once. A snapshot kept after a failed rollback is
+  never destroyed automatically.
+- `--scan-interval`: `6h`. `cleanup.images`: off. `label_mode`: `opt-out`.
+
+---
+
 ## Updating Bulwark itself
 
 ```sh
@@ -1161,19 +1351,24 @@ or bulwark reports it as an unrecorded trust label on every scan; see
 Only one update runs at a time, across the scheduler, `POST /api/v1/scans`
 and a `bulwark scan --apply` that shares the daemon's `--data-dir` (it waits
 on `<data-dir>/apply.lock`). Run `scan --apply` only with the daemon's own
-`--data-dir` (inside the container, `BULWARK_DATA_DIR` already is): with
+`--data-dir` (inside the container, `--data-dir /data`): with
 another directory the two processes cannot see each other's updates. Once
 an update has started stopping a container, a scan timeout no longer cuts
 it short and bulwark's own shutdown no longer cancels it. Docker still kills
 bulwark when its stop grace period runs out (10s by default) and the next
-start recovers the update, so give the bulwark service a
-`stop_grace_period` longer than your health timeout (for example `2m`) if
-you want a `docker compose down` to let a running update finish.
+start recovers the update, so give the bulwark service a longer
+`stop_grace_period` (the example compose uses `30m`; see
+[Deployment notes](#deployment-notes)) if you want a `docker compose down`
+to let a running scheduled update finish (an update started from the API or
+dashboard is not waited for; see [Deployment notes](#deployment-notes)).
 
 If bulwark is killed part way (a restart, an OOM kill, a reboot), the next
 `bulwark run --apply` (or `scan --apply --data-dir ...`) finishes or undoes
 it before its first scan, from the journal in `<data-dir>/apply-journal.json`,
-and sends a "Startup recovery" notification for each container:
+and sends a "Startup recovery" notification for each container (recovery runs
+under `run --apply` and under `scan --apply` with a `--data-dir`, not with
+`--dry-run`, and a recovered rollback does not fire the rollback hook). In several cases nothing is changed and the update is reported for a
+human, e.g. the old container is running again or is gone:
 
 - the new container had passed its health check and is running: the update
   is completed (if it is not running, everything is kept for a human);
