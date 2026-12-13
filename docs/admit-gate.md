@@ -100,11 +100,19 @@ A pin-store record counts only when the compose reference (after `${VAR}`
 expansion) names the **same registry, repository and tag** as the captured
 `ref`. If compose names a different image (or an unresolved variable), the
 store pin is ignored and the image reads **UNPINNED**, so `--pin-mode block`
-refuses it and `warn` surfaces it; the gate never verifies a stored image that
-compose does not deploy. A record with no captured `ref` cannot be matched
+refuses it and `warn` surfaces it, so the gate does not verify a stored image
+for a different image than compose names. A record with no captured `ref` cannot be matched
 and is ignored the same way, and so is the store when the compose reference
 carries any `@` digest other than a canonical `@sha256:<64 hex>` (sha512,
 truncated, malformed): that image reads **UNPINNED**.
+
+A store pin matches on `repo:tag`, so it does **not** prove compose deploys the
+stored digest. When compose names `repo:tag` with no digest, admit verifies the
+digest captured in the store, but `docker compose up` pulls whatever that tag
+points to at deploy time. A store pin on a mutable tag is therefore only as
+good as the tag: if the tag moves after capture, the verified image and the
+deployed image can differ. To enforce what is deployed, pin the digest in
+compose itself (`image: repo:tag@sha256:...`).
 
 `pinned(store)` composes a digest-pinned reference from a captured base ref and
 the digest recorded by `bulwark capture`. This composition is **fail-closed**: a
