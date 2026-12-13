@@ -55,6 +55,12 @@ type ProxmoxConfig struct {
 
 	// Now lets tests freeze time when composing snapshot names.
 	Now func() time.Time
+
+	// TaskTimeout bounds how long Snapshot waits for the Proxmox task to
+	// finish (default 5m). TaskPollInterval is the status poll period
+	// (default 1s).
+	TaskTimeout      time.Duration
+	TaskPollInterval time.Duration
 }
 
 // ProxmoxBackend implements snapshot.Backend by calling the Proxmox VE
@@ -124,6 +130,12 @@ func NewProxmox(cfg ProxmoxConfig) (*ProxmoxBackend, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.TaskTimeout <= 0 {
+		cfg.TaskTimeout = 5 * time.Minute
+	}
+	if cfg.TaskPollInterval <= 0 {
+		cfg.TaskPollInterval = time.Second
+	}
 	baseAPI := strings.TrimRight(cfg.URL, "/") + "/api2/json"
 	return &ProxmoxBackend{cfg: cfg, baseAPI: baseAPI}, nil
 }
@@ -169,10 +181,75 @@ func (p *ProxmoxBackend) Snapshot(ctx context.Context, target, label string) (st
 	body.Set("description", "bulwark pre-update snapshot")
 
 	path := fmt.Sprintf("/nodes/%s/%s/%d/snapshot", p.cfg.Node, p.cfg.Kind, p.cfg.VMID)
-	if err := p.postForm(ctx, path, body); err != nil {
+	upid, err := p.postForm(ctx, path, body)
+	if err != nil {
 		return "", fmt.Errorf("proxmox: snapshot: %w", err)
 	}
+	// The POST only queues a task (2xx + UPID); the snapshot exists only
+	// once that task has stopped with exitstatus OK. Anything else fails
+	// closed so the update never proceeds without a snapshot.
+	if err := p.waitTask(ctx, upid); err != nil {
+		return "", fmt.Errorf("proxmox: snapshot task: %w", err)
+	}
 	return pvName, nil
+}
+
+// waitTask polls GET /nodes/{node}/tasks/{upid}/status until the task has
+// stopped, bounded by cfg.TaskTimeout and ctx. Only status=stopped with
+// exitstatus=OK is success.
+func (p *ProxmoxBackend) waitTask(ctx context.Context, upid string) error {
+	if !strings.HasPrefix(upid, "UPID:") {
+		return fmt.Errorf("api returned no task id (got %q)", upid)
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.cfg.TaskTimeout)
+	defer cancel()
+	path := fmt.Sprintf("/nodes/%s/tasks/%s/status", p.cfg.Node, url.PathEscape(upid))
+	for {
+		st, err := p.taskStatus(ctx, path)
+		if err != nil {
+			return err
+		}
+		if st.Status == "stopped" {
+			if st.ExitStatus != "OK" {
+				return fmt.Errorf("task %s finished with exitstatus %q", upid, st.ExitStatus)
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("task %s did not finish: %w", upid, ctx.Err())
+		case <-time.After(p.cfg.TaskPollInterval):
+		}
+	}
+}
+
+type proxmoxTaskStatus struct {
+	Status     string `json:"status"`
+	ExitStatus string `json:"exitstatus"`
+}
+
+func (p *ProxmoxBackend) taskStatus(ctx context.Context, path string) (proxmoxTaskStatus, error) {
+	var out proxmoxTaskStatus
+	req, err := http.NewRequestWithContext(ctx, "GET", p.baseAPI+path, nil)
+	if err != nil {
+		return out, fmt.Errorf("build task status request: %w", err)
+	}
+	p.setAuth(req)
+	resp, err := p.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return out, fmt.Errorf("task status: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return out, p.errorFromBody(resp)
+	}
+	var payload struct {
+		Data proxmoxTaskStatus `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return out, fmt.Errorf("decode task status: %w", err)
+	}
+	return payload.Data, nil
 }
 
 // proxmoxMaxSnapName is Proxmox's snapshot name limit (40 characters; the
@@ -287,24 +364,31 @@ func (p *ProxmoxBackend) List(ctx context.Context, target string) ([]Snapshot, e
 	return out, nil
 }
 
-// postForm POSTs a urlencoded body and returns nil on 2xx, an
-// API-error wrapping the body's `errors` field on non-2xx.
-func (p *ProxmoxBackend) postForm(ctx context.Context, path string, body url.Values) error {
+// postForm POSTs a urlencoded body and returns the task id (UPID) from the
+// response's `data` field on 2xx, an API-error wrapping the body's `errors`
+// field on non-2xx.
+func (p *ProxmoxBackend) postForm(ctx context.Context, path string, body url.Values) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, "POST", p.baseAPI+path, strings.NewReader(body.Encode()))
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return "", fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	p.setAuth(req)
 	resp, err := p.cfg.HTTPClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("post: %w", err)
+		return "", fmt.Errorf("post: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return p.errorFromBody(resp)
+		return "", p.errorFromBody(resp)
 	}
-	return nil
+	var payload struct {
+		Data string `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return "", fmt.Errorf("decode response: %w", err)
+	}
+	return payload.Data, nil
 }
 
 func (p *ProxmoxBackend) setAuth(req *http.Request) {
