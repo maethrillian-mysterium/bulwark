@@ -273,20 +273,22 @@ func TestOutcome_StopFailure_OldContainerKeptRunning(t *testing.T) {
 	}
 }
 
-func TestOutcome_StopFailureOnCancelledContext_RecoveryStillRuns(t *testing.T) {
+// A caller context cancelled the moment the stop begins (the H8 scan
+// timeout case) no longer reaches the recreate: it runs on a detached
+// context, so the update finishes instead of stranding the service.
+func TestOutcome_CancelledAtStop_UpdateStillFinishes(t *testing.T) {
 	d := newOutcomeDocker()
 	d.honourCtx = true
+	d.healthTimeline = func(int) docker.HealthStatus { return docker.HealthNone }
 	ctx, cancel := context.WithCancel(context.Background())
-	// Cancel the moment the update starts stopping the container (the H8
-	// scan-timeout case): stop fails with context.Canceled.
-	d.failurePoints = nil
 	stopper := &cancelOnStop{outcomeDocker: d, cancel: cancel}
-	d.old().Running = false
 	res := fastUpdater(stopper).ApplyWithOptions(ctx, "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 
-	assertOutcome(t, res, OutcomeStopFailedRestored)
-	if !d.old().Running {
-		t.Fatalf("recovery used the cancelled context; old container down\nops: %v", d.ops)
+	assertOutcome(t, res, OutcomeApplied)
+	for _, op := range d.ops {
+		if strings.HasSuffix(op, ":ctx-cancelled") {
+			t.Fatalf("a recreate step saw the cancelled caller context: %v", d.ops)
+		}
 	}
 }
 
