@@ -234,7 +234,7 @@ not just the container swap.
 FROM busybox:1.36
 LABEL org.opencontainers.image.version=1.0.0
 HEALTHCHECK --interval=2s --timeout=1s --retries=1 CMD true
-CMD ["sh","-c","[ -f /data/marker ] || echo original > /data/marker; exec sleep 3600"]
+CMD ["sh","-c","[ -f /data/marker ] || echo original > /data/marker; exec tail -f /dev/null"]
 ```
 
 ```dockerfile
@@ -242,7 +242,7 @@ CMD ["sh","-c","[ -f /data/marker ] || echo original > /data/marker; exec sleep 
 FROM busybox:1.36
 LABEL org.opencontainers.image.version=1.0.1
 HEALTHCHECK --interval=2s --timeout=1s --retries=1 CMD false
-CMD ["sh","-c","echo overwritten-by-bad-update > /data/marker; exec sleep 3600"]
+CMD ["sh","-c","echo overwritten-by-bad-update > /data/marker; exec tail -f /dev/null"]
 ```
 
 ### Staging it in a registry
@@ -271,7 +271,9 @@ Then:
    push both.
 2. Create the dataset (`zfs create tank/drill`), then run the service on
    `registry.example.com/drill/app:1` named `drill-app`, with `/data` bind
-   mounted from the dataset and the labels `bulwark.enable=true` and
+   mounted from the dataset, `--restart unless-stopped` (the service must never
+   stop on its own: a stopped `drill-app` would read as a missed update or a
+   false bad rollback) and the labels `bulwark.enable=true` and
    `bulwark.snapshot.dataset=tank/drill`. Record both with
    `docker exec bulwark bulwark labels trust --data-dir /data drill-app bulwark.enable=true bulwark.snapshot.dataset=tank/drill`.
 3. Wait until healthy. Check the starting state:
@@ -335,19 +337,24 @@ restarts, alert counts and the disk summary (without it, pass `--no-docker`
 and the entry says the engine checks were skipped).
 
 ```sh
-scripts/soak-ledger.sh --data-dir /mnt/tank/apps/bulwark/data \
+scripts/soak-ledger.sh --data-dir /mnt/<pool>/apps/bulwark/data \
   --container bulwark --since 2026-01-01T00:00:00Z \
-  --ledger /mnt/tank/apps/bulwark/soak-ledger.md --since-last-entry
+  --ledger /mnt/<pool>/apps/bulwark/soak-ledger.md --since-last-entry
 ```
 
 Flags: `--data-dir` (required), `--container`, `--since` (strictly RFC 3339,
 for example `2026-01-01T00:00:00Z`; anything else is a usage error),
 `--since-last-entry` (needs `--ledger FILE`: the window starts at the
 `generated` time of the last entry in that file, so daily windows are
-contiguous with no gap and no overlap; for `md` that is the last
-`## Soak ledger entry <time>` heading, for `json` the `generated` field of the
-last line; a file with no entry yet needs `--since`, which is then used,
-otherwise exit 1), `--verify-horizon DURATION` (see below), `--ledger FILE`
+contiguous with no gap; an event exactly at a boundary may appear in two
+entries, so do not double-count cycles when adding entries up. If the last
+entry is `INCOMPLETE` (or has no `VERDICT:` line) the window starts again where
+that entry's window started, back through consecutive such entries to the
+first one after a complete entry, so a rerun re-covers it. A `FAIL` entry is
+complete. For `md` the script reads the `## Soak ledger entry <time>`
+headings, `- Window since:` and `VERDICT:` lines, for `json` the `generated`,
+`window_since` and `verdict` fields; a last entry dated in the future is exit 1;
+a file with no entry yet needs `--since`, which is then used, otherwise exit 1), `--verify-horizon DURATION` (see below), `--ledger FILE`
 (append there instead of printing), `--format md|json`, `--no-docker` (do not
 use docker at all; the entry says "engine checks skipped (--no-docker)").
 
@@ -385,7 +392,9 @@ container"; or, with docker reachable, a leftover `*-bulwark-old` container
 anywhere on the engine (an update or rollback did not finish; the names are
 listed). A cron run that overlaps an in-flight update can see a transient
 `-bulwark-old` and report INCOMPLETE: rerun after the cycle finishes. Look at the "Evidence gaps" lines in the entry, fix the
-cause, and run it again. A bad rollback still outranks `INCOMPLETE`. An
+cause, and run it again. The next `--since-last-entry` run covers the
+incomplete entry's window again, so nothing in it is skipped; the incomplete
+entry stays in the ledger as the record of the gap. A bad rollback still outranks `INCOMPLETE`. An
 unexpected script error exits 1, never 2 or 3.
 
 "Good" starts as bulwark's own claim. With docker reachable the ledger checks
@@ -450,10 +459,12 @@ Plain cron on the host. `--since-last-entry` starts each window where the
 previous entry in the ledger was generated, so windows are contiguous (a
 `--since '24 hours ago'` window leaves gaps whenever a run is late or
 skipped). Pass `--since` with `SOAK_START` as well: it is used only while the
-ledger has no entry yet, so the same line also writes entry zero.
+ledger has no entry yet, so the same line also writes entry zero. After an
+`INCOMPLETE` entry, fix the cause and let the same cron line run again (or run
+it by hand): it re-covers the incomplete window automatically.
 
 ```cron
-5 6 * * * /mnt/<pool>/apps/bulwark/scripts/soak-ledger.sh --data-dir /mnt/tank/apps/bulwark/data --container bulwark --ledger /mnt/tank/apps/bulwark/soak-ledger.md --since-last-entry --since 2026-01-01T00:00:00Z
+5 6 * * * /mnt/<pool>/apps/bulwark/scripts/soak-ledger.sh --data-dir /mnt/<pool>/apps/bulwark/data --container bulwark --ledger /mnt/<pool>/apps/bulwark/soak-ledger.md --since-last-entry --since 2026-01-01T00:00:00Z
 ```
 
 Keep the scripts (and the ledger) under `/mnt/<pool>/...` on TrueNAS: that
@@ -506,7 +517,10 @@ The soak **passes** when all of these hold:
    with `--ledger soak-cumulative.md` and `--since <SOAK_START>`, with the default horizon, so old
    rollbacks are not re-judged on current state; their daily `[verified]`
    entries are the evidence), whose verdict is not FAIL or INCOMPLETE. The
-   daily entries must be contiguous (`--since-last-entry`).
+   daily entries must be contiguous (`--since-last-entry`), and every
+   `INCOMPLETE` daily entry must be followed by a later entry whose window
+   covers it and that is not `INCOMPLETE` (rerunning the same cron line does
+   this).
 5. Alerts reached you on both channels for the applied updates and for the
    rollback, with no `failed` counts you cannot explain.
 
