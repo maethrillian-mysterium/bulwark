@@ -1,9 +1,11 @@
 package updater
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1014,5 +1016,46 @@ func TestApply_OldImageUnavailable_AbortsBeforeStop(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Rollback logs name the container, so a line is attributable without
+// cross-referencing old_id.
+func TestRollbackLogsCarryContainerName(t *testing.T) {
+	fd := &fakeDocker{
+		containers: map[string]*docker.ContainerInspect{
+			"old-id": sampleInspect("old-id", "app", "ghcr.io/owner/app:1.0"),
+		},
+	}
+	fd.healthTimeline = func(i int) docker.HealthStatus {
+		if i == 0 {
+			return docker.HealthNone
+		}
+		return docker.HealthUnhealthy
+	}
+	var buf bytes.Buffer
+	u := &Updater{
+		Docker:          fd,
+		Snapshots:       &fakeSnapshotBackend{},
+		Logger:          slog.New(slog.NewTextHandler(&buf, nil)),
+		StartupGrace:    time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
+	}
+	u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{SnapshotTarget: "tank/data/app"})
+	for _, msg := range []string{"updater: rolling back", "updater: filesystem snapshot restored"} {
+		found := false
+		for _, line := range strings.Split(buf.String(), "\n") {
+			if strings.Contains(line, msg) {
+				found = true
+				if !strings.Contains(line, "container=app") {
+					t.Errorf("log line lacks container=app: %s", line)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("no %q line in:\n%s", msg, buf.String())
+		}
 	}
 }

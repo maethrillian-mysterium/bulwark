@@ -1063,7 +1063,7 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 // KEPT, untracked: nothing destroys or retains it, so image cleanup pins the
 // image it needs (see pinKeptSnapshotImage).
 func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID string, newRan bool, snapshotID string, snapshotDestroyed *bool, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, policy docker.RestartPolicy, logger *slog.Logger) error {
-	logger.Warn("updater: rolling back", "old_id", oldID, "new_id", newID, "snapshot", snapshotID)
+	logger.Warn("updater: rolling back", "container", originalName, "old_id", oldID, "new_id", newID, "snapshot", snapshotID)
 
 	var rbErrs []error
 	fail := func(format string, args ...any) {
@@ -1088,7 +1088,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID st
 		ctx, cancel = context.WithTimeout(context.Background(), recoveryTimeout+grace)
 		if err := u.Docker.StopContainer(ctx, newID, u.StopTimeoutSec); err != nil {
 			// Not fatal on its own: a forced remove kills it anyway.
-			logger.Warn("updater: rollback: stop new failed; forcing removal", "new_id", newID, "err", err)
+			logger.Warn("updater: rollback: stop new failed; forcing removal", "container", originalName, "new_id", newID, "err", err)
 		}
 		cancel()
 		// The forced remove gets its own deadline: a stop that waited out a
@@ -1133,7 +1133,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID st
 				dataOK = false
 				fail("restore snapshot: %w", err)
 			} else {
-				logger.Info("updater: filesystem snapshot restored", "id", snapshotID)
+				logger.Info("updater: filesystem snapshot restored", "container", originalName, "id", snapshotID)
 			}
 			cancel()
 		}
@@ -1174,7 +1174,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID st
 		if destroyUnused {
 			ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
 			if err := u.Snapshots.Destroy(ctx, snapshotID); err != nil {
-				logger.Warn("updater: failed to destroy unused filesystem snapshot", "id", snapshotID, "err", err)
+				logger.Warn("updater: failed to destroy unused filesystem snapshot", "container", originalName, "id", snapshotID, "err", err)
 			} else if snapshotDestroyed != nil {
 				*snapshotDestroyed = true
 			}
@@ -1184,7 +1184,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID st
 	}
 
 	if len(rbErrs) > 0 {
-		logger.Error("updater: ROLLBACK FAILED", "old_id", oldID, "new_id", newID, "snapshot", snapshotID, "errors", rollbackErrors(rbErrs).Error())
+		logger.Error("updater: ROLLBACK FAILED", "container", originalName, "old_id", oldID, "new_id", newID, "snapshot", snapshotID, "errors", rollbackErrors(rbErrs).Error())
 	}
 
 	// Phase 4: the rollback hook fires whether or not the rollback worked;
