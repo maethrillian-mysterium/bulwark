@@ -767,37 +767,46 @@ func (u *Updater) notSettled(c *docker.ContainerInspect) string {
 }
 
 // verified records containers bulwark started and saw pass the health wait,
-// with when: a shared-network dependent updated earlier in the same cycle has
-// already proved it stays up, so its parent's update need not wait out a
-// stability window for it (see notSettled). Process-wide and keyed by the
-// engine's unique container ID, because callers shallow-copy the Updater.
+// with the engine's StartedAt at the passing poll: a shared-network dependent
+// updated earlier in the same cycle has already proved it stays up, so its
+// parent's update need not wait out a stability window for it (see
+// notSettled). Comparing only engine timestamps keeps bulwark's clock out of
+// it. Process-wide and keyed by the engine's unique container ID, because
+// callers shallow-copy the Updater. A dependent's own health timeout may have
+// clamped the window the health wait used; the re-point waits with the same
+// timeout, and a later crash still shows as a restart or a new StartedAt.
 var verified = struct {
 	sync.Mutex
-	at map[string]time.Time
-}{at: map[string]time.Time{}}
+	started map[string]time.Time
+}{started: map[string]time.Time{}}
 
 // markVerified records that bulwark started id and saw it pass the health
-// wait at at.
-func (u *Updater) markVerified(id string, at time.Time) {
-	if id == "" {
+// wait while the engine reported startedAt.
+func (u *Updater) markVerified(id string, startedAt time.Time) {
+	if id == "" || startedAt.IsZero() {
 		return
 	}
 	verified.Lock()
 	defer verified.Unlock()
-	for k, t := range verified.at { // keep it small: only recent ones matter
-		if at.Sub(t) > time.Hour {
-			delete(verified.at, k)
-		}
+	if len(verified.started) >= 256 { // only the current cycle matters
+		clear(verified.started)
 	}
-	verified.at[id] = at
+	verified.started[id] = startedAt
 }
 
 // verifiedSince reports whether c is a container bulwark started and
-// verified, not restarted since: no restart-policy restart and a start time
-// no later than the verification.
+// verified, not restarted since: no restart-policy restart and the very start
+// it was verified in.
 func (u *Updater) verifiedSince(c *docker.ContainerInspect) bool {
 	verified.Lock()
-	at, ok := verified.at[c.ID]
+	at, ok := verified.started[c.ID]
 	verified.Unlock()
-	return ok && c.RestartCount == 0 && !c.StartedAt.After(at)
+	return ok && c.RestartCount == 0 && c.StartedAt.Equal(at)
+}
+
+// resetVerified forgets every verified container. Tests only.
+func resetVerified() {
+	verified.Lock()
+	clear(verified.started)
+	verified.Unlock()
 }

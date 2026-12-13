@@ -22,6 +22,7 @@ const (
 // ndFixture is a parent "app" (p-id) with one dependent "sidecar" (d-id)
 // that joins its network namespace.
 func ndFixture(depRunning bool) (*Updater, *fakeDocker) {
+	resetVerified()
 	parent := sampleInspect("p-id", "app", ndParentImg)
 	dep := sampleInspect("d-id", "sidecar", ndDepImg)
 	dep.Running = depRunning
@@ -1136,8 +1137,9 @@ func TestNetDeps_VerifiedDependentSkipsWindowUnlessRestarted(t *testing.T) {
 			d.ID = id
 			fd.containers[id] = d
 			fd.listed[1].ID = id
+			t.Cleanup(resetVerified)
 			now := time.Now()
-			u.markVerified(id, now.Add(-10*time.Second))
+			u.markVerified(id, now.Add(-20*time.Second)) // the start it was verified in
 			d.StartedAt = now.Add(-tc.startedAgo)
 			d.RestartCount = tc.restarts
 			res := ndApply(u)

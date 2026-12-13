@@ -287,3 +287,52 @@ func TestNetDeps_CrashLoopingDependentHoldsTheParent(t *testing.T) {
 		t.Errorf("parent touched: %s", got)
 	}
 }
+
+// A dependent bulwark has just updated and verified does not hold its
+// parent's update in the same cycle, with the engine's real StartedAt; a
+// manual restart in between does (RestartCount stays 0, the start changes).
+func TestNetDeps_JustVerifiedDependentDoesNotHoldItsParent(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		name := map[bool]string{false: "verified", true: "restarted"}[restart]
+		t.Run(name, func(t *testing.T) {
+			parent, dep := "bulwark-it-ndv-parent-"+name, "bulwark-it-ndv-dep-"+name
+			reg := localRegistry(t)
+			p1, p2 := reg+"/bulwark-it/ndvp:v1", reg+"/bulwark-it/ndvp:v2"
+			d1, d2 := reg+"/bulwark-it/ndvd:v1", reg+"/bulwark-it/ndvd:v2"
+			buildAndPush(t, p1, netParent("v1", true))
+			buildAndPush(t, p2, netParent("v2", true))
+			buildAndPush(t, d1, netDependent(""))
+			buildAndPush(t, d2, netDependent("LABEL v=2\n"))
+			rmAll(t, dep, parent)
+
+			pid := dockerCLI(t, "run", "-d", "--name", parent, p1)
+			did := dockerCLI(t, "run", "-d", "--name", dep, "--network", "container:"+parent, d1)
+			// The health timeout clamps the health wait's window to ~3s, so the
+			// dependent's own update ends well inside the pre-flight's 15s
+			// window: only the verified record lets the parent through.
+			u := netUpdater()
+			u.StabilityWindow, u.HealthTimeout = 15*time.Second, 4*time.Second
+			time.Sleep(u.StabilityWindow + 500*time.Millisecond)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			res := u.ApplyWithOptions(ctx, did, d2, updater.ApplyOptions{})
+			if res.Outcome != updater.OutcomeApplied {
+				t.Fatalf("dependent apply: outcome=%s err=%v", res.Outcome, res.Err)
+			}
+			if restart {
+				dockerCLI(t, "restart", "-t", "1", dep)
+			}
+			res = u.ApplyWithOptions(ctx, pid, p2, updater.ApplyOptions{})
+			if restart {
+				if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "started less than") {
+					t.Fatalf("want a hold after the manual restart, got outcome=%s blocked=%v err=%v", res.Outcome, res.DependentsBlocked, res.Err)
+				}
+				return
+			}
+			if res.Outcome != updater.OutcomeApplied {
+				t.Fatalf("parent apply: outcome=%s blocked=%v err=%v", res.Outcome, res.DependentsBlocked, res.Err)
+			}
+		})
+	}
+}
