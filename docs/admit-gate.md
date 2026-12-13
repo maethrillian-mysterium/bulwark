@@ -96,6 +96,13 @@ the digest for the strongest guarantee. See the admission-gate design §12.
 
 ## Pin-store composition (fail-closed)
 
+A pin-store record counts only when the compose reference (after `${VAR}`
+expansion) names the **same registry, repository and tag** as the captured
+`ref`. If compose names a different image (or an unresolved variable), the
+store pin is ignored and the image reads **UNPINNED**, so `--pin-mode block`
+refuses it and `warn` surfaces it; the gate never verifies a stored image that
+compose does not deploy.
+
 `pinned(store)` composes a digest-pinned reference from a captured base ref and
 the digest recorded by `bulwark capture`. This composition is **fail-closed**: a
 store pin is reported only when a well-formed reference can be *positively*

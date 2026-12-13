@@ -145,6 +145,15 @@ func admitPinState(r capture.ImageRef, target string, pins *store.PinStore) (pin
 			base := r.Raw
 			if strings.TrimSpace(rec.Ref) != "" {
 				base = rec.Ref // the captured repo ref, never a raw ${VAR} literal
+				// The store record describes the image that was captured, not
+				// necessarily the one compose names now. Count it as a pin only
+				// when compose (after variable expansion) still names the same
+				// repository and tag; otherwise the gate would verify the stored
+				// image while compose deploys a different one. A mismatch reads
+				// UNPINNED, so --pin-mode block refuses it and warn surfaces it.
+				if !sameImageRef(composeRef(r), rec.Ref) {
+					return false, r.Raw, "", nil
+				}
 			}
 			// Hardening (#64/#67): report a store-sourced pin only when a
 			// well-formed digest-pinned reference can be POSITIVELY composed.
@@ -159,6 +168,33 @@ func admitPinState(r capture.ImageRef, target string, pins *store.PinStore) (pin
 		}
 	}
 	return false, r.Raw, "", nil
+}
+
+// composeRef is the concrete reference compose would deploy: the expanded
+// reference when the parser resolved one, else the raw text.
+func composeRef(r capture.ImageRef) string {
+	if exp := strings.TrimSpace(r.Ref); exp != "" {
+		return exp
+	}
+	return strings.TrimSpace(r.Raw)
+}
+
+// sameImageRef reports whether two references name the same registry,
+// repository and tag (digests ignored). An unparseable reference or an
+// unexpanded variable never matches: it cannot be attested.
+func sameImageRef(a, b string) bool {
+	if strings.ContainsRune(a, '$') || strings.ContainsRune(b, '$') {
+		return false
+	}
+	pa, err := registry.Parse(a)
+	if err != nil {
+		return false
+	}
+	pb, err := registry.Parse(b)
+	if err != nil {
+		return false
+	}
+	return pa.FullName() == pb.FullName() && pa.Tag == pb.Tag
 }
 
 // hasSHA256Digest reports whether ref carries a canonical @sha256:<64hex> digest.
