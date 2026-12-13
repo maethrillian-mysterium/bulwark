@@ -56,6 +56,9 @@ func dependentsHoldReason(err error) string {
 	return "shared-network dependents: " + notifier.FailureReason(err)
 }
 
+// selfHoldReason is the hold text for bulwark's own container.
+const selfHoldReason = "bulwark's own container is never updated by bulwark (it would stop itself mid-update); update it by hand, e.g. docker compose pull && docker compose up -d"
+
 // snapshotOverrideLookup yields the per-container override for the
 // given container name. nil-safe: a daemon running without a
 // configstore returns a zero override and the apply pipeline falls
@@ -226,6 +229,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			}
 			continue // bulwark.monitor-only: scanned and notified, never applied, not a hold
 		}
+		if r.HoldOnly && u != nil && u.SelfID != "" && r.Container.ID == u.SelfID {
+			continue // bulwark itself: never applied, and its hold holds no peers
+		}
 		if r.HoldOnly {
 			// A peer carried by a per-image trigger: it is never applied
 			// and its trust gate, labels and snapshot target are not
@@ -261,6 +267,17 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			if !r.HasUpdate() {
 				judged[r.Container.Name] = r // both digests known, nothing to apply
 			}
+			continue
+		}
+		if u != nil && u.SelfID != "" && r.Container.ID == u.SelfID {
+			// bulwark never updates its own container: stopping itself would
+			// cut the update off half way (U04 M1). Held, without any label,
+			// so the operator still hears a new version exists. Unlike other
+			// holds it does not hold its compose project: the peers (a
+			// socket proxy, say) must keep updating.
+			logger.Info("apply: held, bulwark's own container", "container", r.Container.Name, "image", r.Container.Image, "dry_run", rec.dryRun)
+			rec.record(r, store.ActionApplyBlocked, api.EventApplyBlocked, selfHoldReason)
+			candidates = append(candidates, applyCandidate{r: r, project: project, held: &applyOutcome{Blocked: true, HoldReason: selfHoldReason, OldImage: r.Container.Image, NewImage: pinnedRef(r)}})
 			continue
 		}
 		tier, why := applyEligibility(r, rec.st, gate)
