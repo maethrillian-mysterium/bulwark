@@ -720,6 +720,25 @@ func TestNetDeps_DependentStartedAfterPreStopIsStarted(t *testing.T) {
 	}
 }
 
+// A dependent running at the pre-flight that stopped during the hook or
+// pull (a crash under restart policy "no", or docker stop) is not started
+// again by the update: held before the parent stop.
+func TestNetDeps_DependentStoppedSincePreflightHolds(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			fd.containers["d-id"].Running = false
+		}
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "stopped since the pre-flight") {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "stop:p-id") >= 0 || opIndex(fd.ops, "start:new-sidecar") >= 0 {
+		t.Errorf("side effects ran: %v", fd.ops)
+	}
+}
+
 // A running dependent with no readable start time holds (fail closed).
 func TestNetDeps_RunningDependentWithoutStartTimeHolds(t *testing.T) {
 	u, fd := ndFixture(true)

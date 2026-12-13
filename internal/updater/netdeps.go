@@ -421,7 +421,12 @@ func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.Containe
 			stillStopped := !d.wasRunning && c.State != "running" && c.State != "restarting" && !live.Running && !live.Restarting
 			if !stillStopped && (c.State == "restarting" || live.Restarting || live.RestartCount > d.restartCount ||
 				!live.StartedAt.Equal(d.startedAt)) {
-				return fmt.Errorf("%w: %s: dependent restarted since the pre-flight (crash loop?); %s", ErrDependentsUnverifiable, d.name, unsettledWayOut)
+				return fmt.Errorf("%w: %s: dependent started or restarted since the pre-flight (crash loop?); %s", ErrDependentsUnverifiable, d.name, unsettledWayOut)
+			}
+			// Stopped on its own (a crash with restart policy "no") or by
+			// hand during the hook or pull: the update would start it again.
+			if d.wasRunning && !live.Running && !live.Restarting {
+				return fmt.Errorf("%w: %s: dependent stopped since the pre-flight; the next cycle leaves it stopped", ErrDependentsUnverifiable, d.name)
 			}
 			if reason := u.notSettled(live); reason != "" {
 				return fmt.Errorf("%w: %s: %s", ErrDependentsUnverifiable, d.name, reason)
