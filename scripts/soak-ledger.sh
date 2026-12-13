@@ -21,14 +21,20 @@
 #   --since-last-entry
 #                 needs --ledger FILE: the window starts at the "generated"
 #                 time of the last entry already in FILE, so daily windows
-#                 are contiguous. md: the last "## Soak ledger entry <time>"
-#                 heading; json: the "generated" field of the last line. A
+#                 are contiguous. If that entry is INCOMPLETE (or has no
+#                 VERDICT line) its window never got a full check, so the
+#                 window starts where that entry's started, going back
+#                 through consecutive such entries to the first one after a
+#                 complete entry. A FAIL entry is complete. md: the "## Soak
+#                 ledger entry <time>" headings, "- Window since:" and
+#                 "VERDICT:" lines; json: "generated", "window_since" and
+#                 "verdict". A last entry dated in the future is exit 1. A
 #                 FILE with no entry needs --since (used then), else exit 1.
 #   --verify-horizon DURATION
 #                 good rollbacks older than this (relative to now) are not
 #                 checked against today's engine: "unverified (older than
-#                 verification horizon)". 36h, 2d, 90m (m, h or d); 0 = no
-#                 limit. Default 36h.
+#                 verification horizon)". 36h, 2d, 90m (1-6 digits, m, h or d); exactly
+#                 0 = no limit (0h is refused). Default 36h.
 #   --ledger      append the entry to FILE instead of printing it
 #   --format      md (default) or json (one compact JSON object per entry)
 #   --no-docker   do not use docker at all (no rollback verification, no
@@ -136,29 +142,71 @@ done
 case "$format" in md | json) ;; *) die "--format must be md or json" ;; esac
 command -v jq >/dev/null 2>&1 || die "jq is required"
 
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
 rfc3339='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
 
-# --since-last-entry: the window starts where the last entry in --ledger was
-# generated, so consecutive runs leave no gap. --since is the fallback when
-# the ledger has no entry yet (entry zero).
+# --since-last-entry: the window starts where the last COMPLETE entry in
+# --ledger was generated, so consecutive runs leave no gap. An entry that is
+# INCOMPLETE (or has no VERDICT line) did not establish its window, so the
+# next run starts that window again: back through consecutive such entries to
+# the first one after a complete entry (that entry's generated time) or to the
+# first entry (its window start). A FAIL entry is complete. --since is the
+# fallback when the ledger has no entry yet (entry zero).
 if [ "$since_last" = 1 ]; then
   [ -n "$ledger" ] || die "--since-last-entry needs --ledger FILE"
-  last=""
+  : >"$work/entries.tsv"
   if [ -f "$ledger" ]; then
+    # One line per entry: generated, window_since, verdict class (ok|incomplete|none).
     if [ "$format" = "json" ]; then
-      last_line="$(grep -v '^[[:space:]]*$' "$ledger" | tail -n 1 || true)"
-      if [ -n "$last_line" ]; then
-        last="$(printf '%s\n' "$last_line" | jq -r '.generated // empty' 2>/dev/null)" ||
-          die "the last line of $ledger is not a json ledger entry (--format json?)"
-        [ -n "$last" ] || die "the last line of $ledger has no generated time (--format json?)"
-      fi
+      grep -v '^[[:space:]]*$' "$ledger" >"$work/ledger.lines" || true
+      jq -r '[(.generated // ""), (.window_since // ""),
+              (if (.verdict | type) != "string" then "none" elif (.verdict | startswith("VERDICT: INCOMPLETE")) then "incomplete" else "ok" end)] | join("\t")' \
+        "$work/ledger.lines" >"$work/entries.tsv" 2>/dev/null ||
+        die "a line of $ledger is not a json ledger entry (--format json?)"
     else
-      last="$(grep -E '^## Soak ledger entry [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "$ledger" | tail -n 1 | sed 's/^## Soak ledger entry //' || true)"
+      awk '
+        function flush() { if (gen != "") print gen "\t" ws "\t" (v == "" ? "none" : v) }
+        /^## Soak ledger entry [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/ { flush(); gen = $0; sub(/^## Soak ledger entry /, "", gen); ws = ""; v = ""; next }
+        /^- Window since: / && gen != "" && ws == "" { ws = $0; sub(/^- Window since: /, "", ws); next }
+        /^VERDICT: / && gen != "" && v == "" { v = ($0 ~ /^VERDICT: INCOMPLETE/) ? "incomplete" : "ok"; next }
+        END { flush() }
+      ' "$ledger" >"$work/entries.tsv"
     fi
   fi
-  if [ -n "$last" ]; then
-    [[ "$last" =~ $rfc3339 ]] || die "cannot read the last entry time from $ledger: $last"
-    since="$last"
+  n_entries="$(wc -l <"$work/entries.tsv")"
+  if [ "$n_entries" -gt 0 ]; then
+    mapfile -t e_gen < <(cut -f1 "$work/entries.tsv")
+    mapfile -t e_since < <(cut -f2 "$work/entries.tsv")
+    mapfile -t e_class < <(cut -f3 "$work/entries.tsv")
+    li=$((n_entries - 1))
+    [ -n "${e_gen[li]}" ] || die "the last entry of $ledger has no generated time"
+    [[ "${e_gen[li]}" =~ $rfc3339 ]] || die "cannot read the last entry time from $ledger: ${e_gen[li]}"
+    last_epoch="$(date -u -d "${e_gen[li]}" +%s 2>/dev/null)" || die "the last entry time of $ledger is not a valid time: ${e_gen[li]}"
+    [ "$last_epoch" -le "$(date -u +%s)" ] || die "the last entry of $ledger is dated ${e_gen[li]}, in the future (clock wrong, or wrong ledger?)"
+    i=$li
+    if [ "${e_class[i]}" = "ok" ]; then
+      since="${e_gen[i]}"
+    else
+      while :; do
+        cand="${e_since[i]}"
+        if [ "$i" -eq 0 ]; then
+          since="$cand"
+          break
+        fi
+        i=$((i - 1))
+        if [ "${e_class[i]}" = "ok" ]; then
+          since="${e_gen[i]}"
+          break
+        fi
+      done
+      [ -n "$since" ] || die "an incomplete entry in $ledger has no window start; give --since"
+      [ "$since" != "beginning of log" ] || since="" # the first entry covered the whole log
+    fi
+    if [ -n "$since" ]; then
+      [[ "$since" =~ $rfc3339 ]] || die "cannot read the window start from $ledger: $since"
+    fi
   elif [ -z "$since" ]; then
     die "--since-last-entry: $ledger has no entry yet; pass --since (for example SOAK_START) for the first run"
   fi
@@ -170,22 +218,22 @@ if [ -n "$since" ]; then
   since_epoch="$(date -u -d "$since" +%s 2>/dev/null)" || die "--since is not a valid time: $since"
 fi
 
-# --verify-horizon: seconds, 0 = no limit.
+# --verify-horizon: seconds. Exactly "0" = no limit; "0h", "0d" and the like
+# are refused (a zero number with a unit is a typo, not "no limit").
 horizon_secs=0
 if [ "$horizon" != "0" ]; then
-  [[ "$horizon" =~ ^([0-9]+)([mhd])$ ]] || die "--verify-horizon must be 0 or a number with m, h or d (36h, 2d, 90m): $horizon"
+  [[ "$horizon" =~ ^([0-9]{1,6})([mhd])$ ]] || die "--verify-horizon must be 0 or 1-6 digits with m, h or d (36h, 2d, 90m): $horizon"
   case "${BASH_REMATCH[2]}" in
-    m) horizon_secs=$((BASH_REMATCH[1] * 60)) ;;
-    h) horizon_secs=$((BASH_REMATCH[1] * 3600)) ;;
-    d) horizon_secs=$((BASH_REMATCH[1] * 86400)) ;;
+    m) mult=60 ;;
+    h) mult=3600 ;;
+    d) mult=86400 ;;
   esac
+  horizon_secs=$((10#${BASH_REMATCH[1]} * mult)) || die "--verify-horizon is not a valid number: $horizon"
+  [ "$horizon_secs" -gt 0 ] || die "--verify-horizon $horizon is zero; use 0 for no limit"
 fi
 
 now_epoch="$(date -u +%s)"
 generated="$(date -u -d "@$now_epoch" +%Y-%m-%dT%H:%M:%SZ)"
-
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
 
 # --- docker reachability -----------------------------------------------------
 have_docker=0
@@ -424,7 +472,10 @@ restore_pairs() {
       return t "\t" c
     }
     is("updater: filesystem snapshot restored") { pending = 1; next }
-    is("apply: rolled back") { if (pending) { print field(); pending = 0 } }
+    is("apply: rolled back") { if (pending) { print field(); pending = 0 } next }
+    # A restore belongs to the apply that restored it. Another apply starting
+    # or ending, or a failed rollback, means no rolled-back record follows it.
+    is("apply: failed") || is("apply: success") || is("apply: starting") || is("updater: ROLLBACK FAILED") { pending = 0 }
   ' "$work/container.log"
 }
 

@@ -452,6 +452,8 @@ func TestSoakLedger_VerifyHorizon(t *testing.T) {
 		{"2d horizon covers 40h", 40 * time.Hour, []string{"--verify-horizon", "2d"}, 2, "VERDICT: FAIL - bad rollback"},
 		{"90m horizon excludes 2h", 2 * time.Hour, []string{"--verify-horizon", "90m"}, 0, "VERDICT: rollback exercised, good (unverified: older than verification horizon)"},
 		{"0 means no limit", 72 * time.Hour, []string{"--verify-horizon", "0"}, 2, "VERDICT: FAIL - bad rollback"},
+		{"036h is 36h, not octal", 40 * time.Hour, []string{"--verify-horizon", "036h"}, 0, "VERDICT: rollback exercised, good (unverified: older than verification horizon)"},
+		{"08h is accepted as 8h", 2 * time.Hour, []string{"--verify-horizon", "08h"}, 2, "VERDICT: FAIL - bad rollback"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := fakeDocker(t, map[string]string{"b": unhealthy}, "")
@@ -462,7 +464,7 @@ func TestSoakLedger_VerifyHorizon(t *testing.T) {
 		})
 	}
 	t.Run("bad duration is a usage error", func(t *testing.T) {
-		for _, v := range []string{"36", "h", "-1h", "1w", "1.5h", ""} {
+		for _, v := range []string{"36", "h", "-1h", "1w", "1.5h", "", "9999999d", "1234567m", "0h", "0d", "00m", "00"} {
 			if _, code := runLedger(t, script, "--no-docker", "--data-dir", t.TempDir(), "--verify-horizon", v); code != 1 {
 				t.Errorf("--verify-horizon %q: exit %d, want 1", v, code)
 			}
@@ -501,6 +503,25 @@ func TestSoakLedger_RestorePairing(t *testing.T) {
 			t.Errorf("want a not evidenced and b logged:\n%s", out)
 		}
 	})
+	for _, reset := range []string{
+		`time=2026-12-10T11:00:10.000Z level=ERROR msg="apply: failed" container=c err="pull failed"`,
+		`time=2026-12-10T11:00:10.000Z level=INFO msg="apply: success" container=c new_id=abc snapshot_retained=false`,
+		`time=2026-12-10T11:00:10.000Z level=INFO msg="apply: starting" container=c image=x level=SAFE`,
+		`time=2026-12-10T11:00:10.000Z level=ERROR msg="updater: ROLLBACK FAILED" old_id=a new_id=b`,
+		`{"time":"2026-12-10T11:00:10.000Z","level":"ERROR","msg":"apply: failed","container":"c","err":"x"}`,
+	} {
+		t.Run("a restore is dropped by "+reset[strings.Index(reset, "msg=")+4:][:12], func(t *testing.T) {
+			// The restore belongs to an apply that then failed or finished
+			// without a rollback record: the later rollback is not its.
+			// apply: failed / success need audit-matching counts, so only the
+			// reset record is added and the counts are read from the output.
+			out, _ := runLedgerEnv(t, script, fakeDocker(t, healthy, dockerLogs(t, []string{restore, reset, logB})),
+				"--verify-horizon", "0", "--data-dir", writeAudit(t, rolledB), "--container", "bulwark", "--since", "2026-12-01T00:00:00Z")
+			if !strings.Contains(out, "b: health check failed [verified] [data restore: not evidenced]") {
+				t.Errorf("the restore must not label b:\n%s", out)
+			}
+		})
+	}
 	t.Run("a restore with no later rollback labels nothing", func(t *testing.T) {
 		out := run(t, logA, logB, restore)
 		if strings.Contains(out, "[data restore: logged]") {
@@ -550,6 +571,179 @@ func TestSoakLedger_SinceLastEntry(t *testing.T) {
 			t.Errorf("exit %d, want 1", code)
 		}
 	})
+}
+
+// An INCOMPLETE entry (or one with no VERDICT line) did not establish its
+// window: the next --since-last-entry run covers it again.
+func TestSoakLedger_SinceLastEntryIncomplete(t *testing.T) {
+	script := filepath.Join(repoRoot(t), "scripts", "soak-ledger.sh")
+	rolled := `{"time":"2026-12-10T11:00:00Z","action":"apply.rolled_back","container":"b","digest":"sha256:bbbb","detail":"health check failed"}`
+	const stopped = "false false none sha256:img"
+	const healthy = "true false healthy sha256:img"
+	const start = "2026-12-01T00:00:00Z"
+	for _, format := range []string{"md", "json"} {
+		windows := func(t *testing.T, ledger string) []string {
+			t.Helper()
+			data, err := os.ReadFile(ledger) //nolint:gosec // test-owned path
+			if err != nil {
+				t.Fatal(err)
+			}
+			re := regexp.MustCompile(`Window since: (.+)|"window_since":"([^"]*)"`)
+			var out []string
+			for _, m := range re.FindAllStringSubmatch(string(data), -1) {
+				out = append(out, m[1]+m[2])
+			}
+			return out
+		}
+		step := func(t *testing.T, ledger, dir string, env []string, extra ...string) (string, int) {
+			t.Helper()
+			args := append([]string{"--verify-horizon", "0", "--data-dir", dir, "--container", "bulwark", "--ledger", ledger, "--format", format, "--since-last-entry"}, extra...)
+			return runLedgerEnv(t, script, env, args...)
+		}
+		down := func(t *testing.T) []string {
+			return append(fakeDocker(t, map[string]string{"b": stopped, "bulwark": healthy}, ""), "FAKE_DOCKER_INFO_FAIL=1")
+		}
+		t.Run(format+": incomplete then rerun re-covers the window", func(t *testing.T) {
+			ledger := filepath.Join(t.TempDir(), "ledger")
+			dir := writeAudit(t, rolled)
+			if out, code := step(t, ledger, dir, down(t), "--since", start); code != 3 {
+				t.Fatalf("docker down: exit %d, want 3\n%s", code, out)
+			}
+			out, code := step(t, ledger, dir, fakeDocker(t, map[string]string{"b": stopped, "bulwark": healthy}, ""))
+			if code != 2 || !strings.Contains(out, "VERDICT: FAIL - bad rollback") {
+				t.Fatalf("rerun: exit %d, want 2 (the rollback in the incomplete window must be re-examined)\n%s", code, out)
+			}
+			if w := windows(t, ledger); len(w) != 2 || w[1] != start {
+				t.Errorf("windows %v, want the second to start at %s", w, start)
+			}
+			// A FAIL entry is complete: the next window starts at its generated time.
+			if _, code := step(t, ledger, dir, fakeDocker(t, map[string]string{"b": healthy, "bulwark": healthy}, "")); code != 0 {
+				t.Fatalf("after FAIL: exit %d, want 0 (no rollback in the new window)", code)
+			}
+			if w := windows(t, ledger); len(w) != 3 || w[2] == start {
+				t.Errorf("windows %v: a FAIL entry must be complete, the third window starts after it", w)
+			}
+		})
+		t.Run(format+": a chain of two incomplete entries", func(t *testing.T) {
+			ledger := filepath.Join(t.TempDir(), "ledger")
+			dir := writeAudit(t, rolled)
+			if _, code := step(t, ledger, dir, down(t), "--since", start); code != 3 {
+				t.Fatalf("first: exit %d, want 3", code)
+			}
+			if _, code := step(t, ledger, dir, down(t)); code != 3 {
+				t.Fatalf("second: exit %d, want 3", code)
+			}
+			logRolled := `time=2026-12-10T11:00:00.100Z level=WARN msg="apply: rolled back" container=b err="health check failed"`
+			out, code := step(t, ledger, dir, fakeDocker(t, map[string]string{"b": healthy, "bulwark": healthy}, dockerLogs(t, []string{logRolled})))
+			if code != 0 || !strings.Contains(out, "VERDICT: rollback exercised, good") {
+				t.Fatalf("third: exit %d, want 0 and the rollback found\n%s", code, out)
+			}
+			if w := windows(t, ledger); len(w) != 3 || w[1] != start || w[2] != start {
+				t.Errorf("windows %v, want all three to start at %s", w, start)
+			}
+			// Now the last entry is complete: the next window starts at its generated time.
+			if _, code := step(t, ledger, dir, fakeDocker(t, map[string]string{"b": healthy, "bulwark": healthy}, "")); code != 0 {
+				t.Fatalf("fourth: exit %d, want 0", code)
+			}
+			if w := windows(t, ledger); len(w) != 4 || w[3] == start {
+				t.Errorf("windows %v: the fourth window must start after the complete third entry", w)
+			}
+		})
+	}
+
+	hand := func(t *testing.T, format string, entries ...string) (string, string) {
+		t.Helper()
+		ledger := filepath.Join(t.TempDir(), "ledger."+format)
+		if err := os.WriteFile(ledger, []byte(strings.Join(entries, "")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return ledger, writeAudit(t, rolled)
+	}
+	md := func(gen, since, verdict string) string {
+		e := "## Soak ledger entry " + gen + "\n\n- Attests: x\n- Window since: " + since + "\n- Container: n/a\n\n"
+		if verdict != "" {
+			e += verdict + "\n"
+		}
+		return e + "\n"
+	}
+	js := func(gen, since, verdict string) string {
+		e := `{"generated":"` + gen + `","window_since":"` + since + `"`
+		if verdict != "" {
+			e += `,"verdict":"` + verdict + `"`
+		}
+		return e + "}\n"
+	}
+	runHand := func(t *testing.T, format, ledger, dir string) (string, int) {
+		t.Helper()
+		return runLedger(t, script, "--no-docker", "--data-dir", dir, "--ledger", ledger, "--format", format, "--since-last-entry")
+	}
+	lastWindow := func(t *testing.T, ledger string) string {
+		t.Helper()
+		data, _ := os.ReadFile(ledger) //nolint:gosec // test-owned path
+		all := regexp.MustCompile(`Window since: (.+)|"window_since":"([^"]*)"`).FindAllStringSubmatch(string(data), -1)
+		m := all[len(all)-1]
+		return m[1] + m[2]
+	}
+	for _, format := range []string{"md", "json"} {
+		mk := md
+		if format == "json" {
+			mk = js
+		}
+		t.Run(format+": an entry with no verdict is incomplete", func(t *testing.T) {
+			ledger, dir := hand(t, format, mk("2026-12-03T00:00:00Z", start, "VERDICT: rollback exercised, good"), mk("2026-12-05T00:00:00Z", "2026-12-03T00:00:00Z", ""))
+			if _, code := runHand(t, format, ledger, dir); code != 0 {
+				t.Fatalf("exit %d", code)
+			}
+			if got := lastWindow(t, ledger); got != "2026-12-03T00:00:00Z" {
+				t.Errorf("window since %s, want 2026-12-03T00:00:00Z", got)
+			}
+		})
+		t.Run(format+": the first entry's window start is used when every entry is incomplete", func(t *testing.T) {
+			ledger, dir := hand(t, format, mk("2026-12-03T00:00:00Z", start, "VERDICT: INCOMPLETE - docker unreachable"), mk("2026-12-05T00:00:00Z", "2026-12-03T00:00:00Z", "VERDICT: INCOMPLETE - x"))
+			if _, code := runHand(t, format, ledger, dir); code != 0 {
+				t.Fatalf("exit %d", code)
+			}
+			if got := lastWindow(t, ledger); got != start {
+				t.Errorf("window since %s, want %s", got, start)
+			}
+		})
+		t.Run(format+": a complete entry before the chain is the start", func(t *testing.T) {
+			ledger, dir := hand(t, format,
+				mk("2026-12-02T00:00:00Z", start, "VERDICT: no rollback exercised yet"),
+				mk("2026-12-03T00:00:00Z", "2026-12-02T00:00:00Z", "VERDICT: INCOMPLETE - x"),
+				mk("2026-12-05T00:00:00Z", "2026-12-03T00:00:00Z", "VERDICT: INCOMPLETE - y"))
+			if _, code := runHand(t, format, ledger, dir); code != 0 {
+				t.Fatalf("exit %d", code)
+			}
+			if got := lastWindow(t, ledger); got != "2026-12-02T00:00:00Z" {
+				t.Errorf("window since %s, want 2026-12-02T00:00:00Z", got)
+			}
+		})
+		t.Run(format+": a FAIL entry is complete", func(t *testing.T) {
+			ledger, dir := hand(t, format, mk("2026-12-05T00:00:00Z", start, "VERDICT: FAIL - bad rollback"))
+			if _, code := runHand(t, format, ledger, dir); code != 0 {
+				t.Fatalf("exit %d", code)
+			}
+			if got := lastWindow(t, ledger); got != "2026-12-05T00:00:00Z" {
+				t.Errorf("window since %s, want 2026-12-05T00:00:00Z", got)
+			}
+		})
+		t.Run(format+": a first incomplete entry over the whole log re-covers the whole log", func(t *testing.T) {
+			ledger, dir := hand(t, format, mk("2026-12-05T00:00:00Z", "beginning of log", "VERDICT: INCOMPLETE - x"))
+			if _, code := runHand(t, format, ledger, dir); code != 0 {
+				t.Fatalf("exit %d", code)
+			}
+			if got := lastWindow(t, ledger); got != "beginning of log" {
+				t.Errorf("window since %s, want beginning of log", got)
+			}
+		})
+		t.Run(format+": a last entry in the future is an error", func(t *testing.T) {
+			ledger, dir := hand(t, format, mk("2099-01-01T00:00:00Z", start, "VERDICT: no rollback exercised yet"))
+			if out, code := runHand(t, format, ledger, dir); code != 1 {
+				t.Errorf("exit %d, want 1\n%s", code, out)
+			}
+		})
+	}
 }
 
 // A rollback the audit log calls good, naming a container that the real
