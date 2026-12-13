@@ -58,8 +58,10 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 
 // cmdRunWith is the production daemon. It runs two long-lived workers in
 // parallel — a periodic scan scheduler and the HTTP server — and waits for
-// either to exit (or the parent context to be cancelled), then drains both
-// cleanly within a 30-second shutdown budget.
+// either to exit (or the parent context to be cancelled), then drains both:
+// the HTTP server within a 30-second budget, and the running scan cycle,
+// scheduled or API-triggered, until it returns (an update in flight
+// finishes or rolls back first; see serializedScans.Drain).
 //
 // SIGINT and SIGTERM trigger a graceful shutdown.
 func cmdRunWith(args []string, stdout, stderr io.Writer, deps runDeps) error {
@@ -755,7 +757,28 @@ Flags:`)
 			serverErrCh <- nil
 			return
 		}
-		serverErrCh <- srv.Run(ctx, 30*time.Second)
+		err := srv.Run(ctx, 30*time.Second)
+		if err != nil {
+			// The server could not run (e.g. the listen address is taken):
+			// bring the daemon down rather than leave it running without
+			// its API, and so the shutdown drain below can finish.
+			stop()
+		}
+		serverErrCh <- err
+	}()
+
+	// Shutdown drains the scan cycle lock: a cycle in flight, scheduled or
+	// started from the API or dashboard, is cancelled so it starts no further
+	// update, and the daemon does not exit until it has returned. An update
+	// already past its stop finishes or rolls back first (see Drain).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-ctx.Done()
+		if scans.Running() {
+			logger.Info("run: shutdown waiting for the running scan cycle; an update in flight finishes or rolls back first")
+		}
+		scans.Drain()
 	}()
 
 	wg.Wait()
@@ -1013,15 +1036,59 @@ var errScanRunning = errors.New("a scan is already running; this trigger was ski
 // could overlap a scheduled one and apply (or roll back) the same
 // container twice, and both would write the shared updater's health
 // settings.
+//
+// It is also what shutdown drains. A manual trigger runs its cycle on a
+// goroutine the HTTP server does not wait for, so the daemon would otherwise
+// exit, and cut off an update in flight, as soon as the scheduler and the
+// server stop. Drain closes the gate and waits for the running cycle.
 type serializedScans struct {
 	sem chan struct{}
 	// job runs one cycle. A non-nil only limits the apply phase to matching
 	// containers (per-image API trigger); nil applies as configured.
 	job func(ctx context.Context, only *api.ScanFilter) error
+	// life ends when shutdown begins (Drain). Every cycle's context is
+	// cancelled with it, so a cycle in flight starts no further update; an
+	// update already stopping its container finishes or rolls back on the
+	// updater's own detached deadline.
+	life      context.Context
+	endLife   context.CancelFunc
+	drainOnce sync.Once
 }
 
 func serializeScans(job func(ctx context.Context, only *api.ScanFilter) error) *serializedScans {
-	return &serializedScans{sem: make(chan struct{}, 1), job: job}
+	life, end := context.WithCancel(context.Background())
+	return &serializedScans{sem: make(chan struct{}, 1), job: job, life: life, endLife: end}
+}
+
+// errShuttingDown is returned by a manual scan trigger once shutdown began.
+var errShuttingDown = errors.New("bulwark is shutting down; this trigger was skipped")
+
+// runHeld runs one cycle with the lock already held and releases it after.
+// The cycle's context ends with ctx or with shutdown, whichever comes first.
+func (s *serializedScans) runHeld(ctx context.Context, only *api.ScanFilter) error {
+	defer func() { <-s.sem }()
+	if err := s.life.Err(); err != nil {
+		// Shutdown began while this caller waited for the lock.
+		return errShuttingDown
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(s.life, cancel)()
+	return s.job(ctx, only)
+}
+
+// Drain begins shutdown: running cycles are cancelled (no further update
+// starts) and no new cycle may start. It returns once the running cycle,
+// if any, has returned, and keeps the lock for good. It has no deadline of
+// its own: an update in flight is bounded by the updater's recreate budget,
+// and the container runtime's stop grace period (SIGKILL) bounds the rest;
+// a kill leaves the update to startup recovery. Every call returns only
+// once the drain is complete.
+func (s *serializedScans) Drain() {
+	s.drainOnce.Do(func() {
+		s.endLife()
+		s.sem <- struct{}{}
+	})
 }
 
 // withDeadman pings dm after every run of job with the job's error (nil
@@ -1051,8 +1118,7 @@ func (s *serializedScans) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		return fmt.Errorf("waiting for the running scan: %w", ctx.Err())
 	}
-	defer func() { <-s.sem }()
-	return s.job(ctx, nil)
+	return s.runHeld(ctx, nil)
 }
 
 // Running reports whether a cycle holds the lock right now (a probe: the
@@ -1063,26 +1129,30 @@ func (s *serializedScans) Running() bool { return len(s.sem) == cap(s.sem) }
 // running cycle is already current, and queueing triggers behind it would
 // pile up goroutines and start each scan with part of its deadline spent.
 func (s *serializedScans) TryRun(ctx context.Context) error {
+	if s.life.Err() != nil {
+		return errShuttingDown
+	}
 	select {
 	case s.sem <- struct{}{}:
 	default:
 		return errScanRunning
 	}
-	defer func() { <-s.sem }()
-	return s.job(ctx, nil)
+	return s.runHeld(ctx, nil)
 }
 
 // TryRunFiltered is TryRun for a per-image trigger: the cycle scans everything
 // but applies only to containers matching f. It shares the same semaphore, so
 // it can never overlap a scheduled or manual cycle.
 func (s *serializedScans) TryRunFiltered(ctx context.Context, f api.ScanFilter) error {
+	if s.life.Err() != nil {
+		return errShuttingDown
+	}
 	select {
 	case s.sem <- struct{}{}:
 	default:
 		return errScanRunning
 	}
-	defer func() { <-s.sem }()
-	return s.job(ctx, &f)
+	return s.runHeld(ctx, &f)
 }
 
 // checkHealthWithFlag reports whether the health settings of c still work
