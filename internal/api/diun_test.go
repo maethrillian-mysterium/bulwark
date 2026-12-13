@@ -487,3 +487,102 @@ func TestDIUN_ValidateReconcileAuth(t *testing.T) {
 		t.Errorf("enabled HMAC should satisfy reconcile auth: %v", err)
 	}
 }
+
+// --- new tag of a running image --------------------------------------------
+
+func newTagContainers(images ...string) *fakeDocker {
+	fd := &fakeDocker{images: map[string]*docker.ImageInspect{}}
+	for i, img := range images {
+		name := "app" + string(rune('a'+i))
+		fd.containers = append(fd.containers, docker.Container{
+			ID: "c" + name, Name: name, Image: img, ImageID: "sha256:l" + name,
+			Labels: map[string]string{"com.docker.compose.project": "media"},
+		})
+	}
+	return fd
+}
+
+func TestDIUN_NewTagOfRunningImageReconcilesTheOnlyContainer(t *testing.T) {
+	fr := &fakeReconciler{out: reconcile.Outcome{Queued: true, Decision: verify.DecisionAllow}}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = newTagContainers("registry.example.com/acme/app:1.2.3", "registry.example.com/acme/other:9")
+		h.Registry = &fakeRegistry{}
+		h.Reconciler = fr
+	})
+	resp := postJSON(h, map[string]any{"status": "new", "image": "registry.example.com/acme/app:1.2.4", "digest": "sha256:newdigest"})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var body diunResponse
+	_ = json.Unmarshal(resp.Body.Bytes(), &body)
+	if !body.ContainerMatched || body.ContainerName != "appa" {
+		t.Fatalf("expected the single same-repository container to match, got %+v", body)
+	}
+	if len(fr.got) != 1 || fr.got[0].Ref != "registry.example.com/acme/app:1.2.4" || fr.got[0].Service != "appa" || fr.got[0].Stack != "media" {
+		t.Fatalf("reconcile calls = %+v", fr.got)
+	}
+	if body.Kind != "patch" {
+		t.Fatalf("classifier should compare the running tag 1.2.3 with 1.2.4 (patch), got kind %q", body.Kind)
+	}
+	// Review M1: a patch bump of an unpinned new tag is never SAFE.
+	if body.Level != "review" || !strings.Contains(body.Rationale, "new tag: review until pinned") {
+		t.Fatalf("new tag must be capped at REVIEW with a rationale line, got level=%q rationale=%q", body.Level, body.Rationale)
+	}
+	if !fr.got[0].NewTag {
+		t.Fatal("the fallback match must set Update.NewTag")
+	}
+}
+
+func TestDIUN_NewTagAmbiguousRepositoryDoesNotReconcile(t *testing.T) {
+	fr := &fakeReconciler{}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = newTagContainers("registry.example.com/acme/app:1.2.3", "registry.example.com/acme/app:1.1.0")
+		h.Registry = &fakeRegistry{}
+		h.Reconciler = fr
+	})
+	resp := postJSON(h, map[string]any{"status": "new", "image": "registry.example.com/acme/app:1.2.4", "digest": "sha256:newdigest"})
+	var body diunResponse
+	_ = json.Unmarshal(resp.Body.Bytes(), &body)
+	if body.ContainerMatched || len(fr.got) != 0 {
+		t.Fatalf("ambiguous repository must not match or reconcile: matched=%v calls=%d", body.ContainerMatched, len(fr.got))
+	}
+}
+
+func TestDIUN_ExactTagStillWinsOverRepositoryMatch(t *testing.T) {
+	fr := &fakeReconciler{}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = newTagContainers("registry.example.com/acme/app:1.2.3", "registry.example.com/acme/app:1.2.4")
+		h.Registry = &fakeRegistry{}
+		h.Reconciler = fr
+	})
+	postJSON(h, map[string]any{"status": "new", "image": "registry.example.com/acme/app:1.2.4", "digest": "sha256:newdigest"})
+	if len(fr.got) != 1 || fr.got[0].Service != "appb" {
+		t.Fatalf("exact tag match must win, got %+v", fr.got)
+	}
+	if fr.got[0].NewTag {
+		t.Fatal("an exact tag match is not a new tag")
+	}
+}
+
+// A digest-only running reference (no tag) matched via the repository fallback
+// is still a new tag: never SAFE, and Reconcile must see NewTag.
+func TestDIUN_DigestOnlyRunningRefIsNewTag(t *testing.T) {
+	fr := &fakeReconciler{out: reconcile.Outcome{Queued: true, Decision: verify.DecisionAllow}}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = newTagContainers("registry.example.com/acme/app@sha256:" + strings.Repeat("a", 64))
+		h.Registry = &fakeRegistry{}
+		h.Reconciler = fr
+	})
+	resp := postJSON(h, map[string]any{"status": "new", "image": "registry.example.com/acme/app:1.2.4", "digest": "sha256:newdigest"})
+	var body diunResponse
+	_ = json.Unmarshal(resp.Body.Bytes(), &body)
+	if !body.ContainerMatched {
+		t.Fatalf("digest-only container should match via repository fallback: %+v", body)
+	}
+	if body.Level == "safe" {
+		t.Fatalf("digest-only fallback match must be capped at REVIEW, got %q", body.Level)
+	}
+	if len(fr.got) != 1 || !fr.got[0].NewTag {
+		t.Fatalf("reconcile must see NewTag=true, got %+v", fr.got)
+	}
+}

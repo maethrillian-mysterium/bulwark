@@ -51,6 +51,7 @@ type DockerClient interface {
 	RemoveContainer(ctx context.Context, id string, force bool) error
 	RenameContainer(ctx context.Context, id, newName string) error
 	CreateContainer(ctx context.Context, name string, cfg docker.CreateContainerConfig) (string, error)
+	ListContainers(ctx context.Context, all bool) ([]docker.Container, error)
 }
 
 // Updater applies a single container update with health-verified rollback.
@@ -75,8 +76,25 @@ type Updater struct {
 	Hooks hooks.Runner
 
 	// HealthTimeout is the upper bound on how long we wait for the new
-	// container to become healthy. Zero means use the default (60s).
+	// container to become healthy. Zero means use the default (120s).
 	HealthTimeout time.Duration
+
+	// StabilityWindow is how long a container WITHOUT a HEALTHCHECK must
+	// stay Running, with no restart, to count as healthy
+	// (health.stability_window). Zero means the default (60s).
+	StabilityWindow time.Duration
+
+	// Retention, when set, records the pre-update snapshot of a
+	// successful update instead of destroying it; PruneRetainedSnapshots
+	// destroys it once SnapshotRetention has elapsed and a later
+	// successful cycle has run. nil keeps the old behaviour (destroy at
+	// once).
+	Retention RetentionStorer
+
+	// SnapshotRetention is the minimum age of a retained snapshot before
+	// PruneRetainedSnapshots may destroy it (snapshots.retention). Zero
+	// means the next successful cycle.
+	SnapshotRetention time.Duration
 
 	// HealthThreshold is the number of consecutive healthy polls required
 	// before the new container is declared up (health.threshold). Zero or
@@ -103,12 +121,42 @@ type Updater struct {
 	// grace period. Tests only.
 	stopSettle time.Duration
 
+	// procRoot overrides /proc when reading bulwark's own network namespace
+	// owner (netnsOwnerID). Tests only.
+	procRoot string
+
 	// Verify, when non-nil, runs a supply-chain verification of the target image
 	// BEFORE the pull step (verify-before-pull, the verify-before-pull design). A block verdict aborts
 	// the update — the image is never pulled onto the host, and no side-effecting
 	// step (pre-update hook, snapshot, recreate) runs. nil disables it (default;
 	// no behaviour change).
 	Verify Verifier
+
+	// Journal, when set, records each update in flight so startup recovery
+	// (Recover) can finish or undo one a crash interrupted. An update whose
+	// first journal write fails is not started. nil disables journaling;
+	// recovery then only restores leftovers it can prove are safe.
+	Journal Journal
+
+	// LockPath, when set, is a file the apply lock also takes an exclusive
+	// flock on, so two bulwark processes sharing a data directory never
+	// update at the same time. The process-wide lock applies regardless.
+	LockPath string
+
+	// SelfID is the ID of the container bulwark itself runs in, when it
+	// runs in one. The updater refuses to update it: stopping it would kill
+	// the update half way. Empty disables the check.
+	SelfID string
+}
+
+// RestartPolicyUpdater is implemented by a DockerClient that can change a
+// container's restart policy (*docker.Client does). The updater clears the
+// old container's policy while it is out of service, so a daemon or host
+// restart mid-update cannot start it beside its replacement or on data that
+// was not restored. A client without it skips that step silently (test
+// doubles only; *docker.Client has it).
+type RestartPolicyUpdater interface {
+	UpdateRestartPolicy(ctx context.Context, id string, p docker.RestartPolicy) error
 }
 
 // Outcome is the single, truthful result class of one update attempt.
@@ -187,9 +235,14 @@ type Result struct {
 	// SnapshotID is the ID of the pre-update filesystem snapshot, when
 	// one was taken. On success it has been destroyed; on rollback it has
 	// been restored (or, for OutcomeRollbackFailed, kept for a manual
-	// restore). Always empty when no Snapshots backend was active or
+	// restore). With a Retention store a successful update's snapshot is
+	// kept instead (SnapshotRetained). Always empty when no Snapshots backend was active or
 	// no SnapshotTarget was supplied.
 	SnapshotID string
+
+	// SnapshotRetained is true when the snapshot of a successful update
+	// was recorded for retention rather than destroyed.
+	SnapshotRetained bool
 
 	// VerifyDecision is the verify-before-pull verdict (the verify-before-pull design) when a Verifier
 	// was configured; empty otherwise. VerifyBlocked is true when the pull was
@@ -200,6 +253,16 @@ type Result struct {
 	// VerifyBreakGlass is true when a block-mode trust failure was overridden
 	// by a valid, audited break-glass label at the verify-before-pull step.
 	VerifyBreakGlass bool
+
+	// DependentsBlocked is true when the update was refused because the
+	// containers sharing this one's network namespace could not be verified
+	// (ErrDependentsUnverifiable). Nothing was touched.
+	DependentsBlocked bool
+	// Dependents lists the shared-network dependents recreated onto the new
+	// container; set only when the update was applied.
+	Dependents []DependentResult
+	// Warnings are non-fatal conditions the operator should act on.
+	Warnings []string
 
 	Err error
 }
@@ -253,7 +316,7 @@ type ApplyOptions struct {
 // ApplyWithOptions runs the full update pipeline with the specified options.
 // The returned Result is always non-zero — Err is set when the update was
 // not successful (whether or not rollback succeeded).
-func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage string, opts ApplyOptions) Result {
+func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage string, opts ApplyOptions) (res Result) {
 	logger := u.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -262,7 +325,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	if hookRunner == nil {
 		hookRunner = hooks.ExecRunner{}
 	}
-	res := Result{NewImage: targetImage, Outcome: OutcomeFailed}
+	res = Result{NewImage: targetImage, Outcome: OutcomeFailed}
 
 	// A per-container bulwark.health.timeout that cannot succeed under the
 	// daemon's health interval/threshold/grace would guarantee a rollback
@@ -272,10 +335,23 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		return res
 	}
 
+	// --- 0. One update at a time, process-wide (and across processes
+	// sharing LockPath). Waiting gives up with ctx, before any side effect.
+	unlock, err := u.lockApply(ctx)
+	if err != nil {
+		res.Err = err
+		return res
+	}
+	defer unlock()
+
 	// --- 2. Inspect first (we need OldImage for the pre-update hook) ------
 	insp, err := u.Docker.InspectContainer(ctx, containerID)
 	if err != nil {
 		res.Err = fmt.Errorf("inspect: %w", err)
+		return res
+	}
+	if insp != nil && u.SelfID != "" && insp.ID == u.SelfID {
+		res.Err = errors.New("refusing to update bulwark's own container: stopping it would kill the update half way; update it by hand (docker compose pull && docker compose up -d)")
 		return res
 	}
 	if insp == nil {
@@ -352,6 +428,22 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		return res
 	}
 
+	// --- 1.441. Shared-network dependents (network_mode: container:X) ----
+	// Found and prepared before the parent is touched: they must be
+	// recreated onto the new parent, and an unverifiable set blocks the update.
+	deps, err := u.findDependents(ctx, insp)
+	if err != nil {
+		if isCtxErr(err) {
+			res.Err = err
+			return res
+		}
+		res.DependentsBlocked = true
+		res.Err = err
+		logger.Warn("updater: shared-network dependents unverifiable; NOT updating",
+			"container", originalName, "err", err)
+		return res
+	}
+
 	// --- 1.45. An auto-inferred snapshot target (ApplyOptions.
 	// SnapshotInferred) is only trusted while no other running container
 	// shares it; the caller resolved it with InferSnapshotTarget, and the
@@ -359,6 +451,15 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// refused here, before any side effect.
 	if opts.SnapshotInferred && opts.SnapshotTarget == "" {
 		res.Err = errors.New("snapshot auto-infer: no inferred target supplied")
+		return res
+	}
+
+	// --- 1.47. The preserved name must be free ----------------------------
+	// A leftover <name>-bulwark-old (a failed removal, an interrupted
+	// update awaiting recovery) would make the rename fail after the stop,
+	// bouncing the service on every cycle. Refuse before touching it.
+	if left, err := u.Docker.InspectContainer(ctx, originalName+PreservedSuffix); err == nil && left != nil {
+		res.Err = fmt.Errorf("container %s from an earlier update still exists; %s is not updated until it is gone (see the startup recovery report, or remove it by hand)", originalName+PreservedSuffix, originalName)
 		return res
 	}
 
@@ -417,6 +518,73 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		logger.Info("updater: filesystem snapshot taken", "id", snapID, "target", opts.SnapshotTarget)
 	}
 
+	// Right before the parent stops: a container that joined it during the
+	// hook or pull would lose its network. Nothing is touched yet.
+	if err := u.checkDependentSet(ctx, insp, deps); err != nil {
+		dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), u.recoveryTimeout())
+		u.tryDestroySnapshot(dctx, &res, logger)
+		dcancel()
+		res.Err = err
+		res.DependentsBlocked = !isCtxErr(err)
+		return res
+	}
+
+	// --- 2.9. Journal the update, then detach from the caller's context --
+	// From the stop on, containers change. The journal lets startup recovery
+	// finish or undo an update a crash interrupts; an update that cannot be
+	// journaled is not started. The recreate runs on a context the caller
+	// cannot cancel (a scan timeout, a shutdown): a cancelled stop, rename
+	// or health wait would otherwise strand the service half way. Its own
+	// deadline still bounds it.
+	// A caller that has already given up gets no recreate: past this point
+	// the update would no longer listen to it.
+	if err := ctx.Err(); err != nil {
+		res.Err = fmt.Errorf("not started: %w", err)
+		u.tryDestroySnapshot(context.WithoutCancel(ctx), &res, logger)
+		return res
+	}
+	origPolicy := insp.RestartPolicy()
+	keepJournal := false // set when a leftover must stay on record for recovery
+	entry := JournalEntry{
+		Container:  originalName,
+		OldID:      insp.ID,
+		OldImage:   insp.ImageRef,
+		NewImage:   targetImage,
+		SnapshotID: res.SnapshotID,
+		// SnapshotTarget and SnapshotInferred let recovery repeat the
+		// shared-dataset check before it restores an inferred target.
+		SnapshotTarget:   opts.SnapshotTarget,
+		SnapshotInferred: opts.SnapshotInferred,
+		RestartPolicy:    origPolicy,
+		Phase:            PhaseStopping,
+		Started:          u.now(),
+	}
+	for _, d := range deps {
+		entry.Dependents = append(entry.Dependents, JournalDependent{Name: d.name, ID: d.oldID, WasRunning: d.wasRunning, HealthTimeout: d.healthTimeout})
+	}
+	if u.Journal != nil {
+		if err := u.Journal.Put(entry); err != nil {
+			res.Err = fmt.Errorf("journal: %w", err)
+			logger.Warn("updater: cannot journal the update; not applying it", "container", originalName, "err", err)
+			u.tryDestroySnapshot(ctx, &res, logger)
+			return res
+		}
+		defer func() {
+			if keepJournal {
+				return
+			}
+			if err := u.Journal.Delete(insp.ID); err != nil {
+				logger.Warn("updater: could not clear the journal entry; startup recovery will report it", "container", originalName, "err", err)
+			}
+		}()
+	}
+	graceOverride, _ := insp.HealthcheckStartPeriod()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.recreateBudget(insp, deps, graceOverride, opts.HealthTimeout))
+	defer cancel()
+	advance := func(p Phase) error {
+		entry.Phase = p
+		return u.journalPut(entry, logger)
+	}
 	// An auto-inferred target is checked once more right before a rollback
 	// restores it: a container started since the snapshot may now share the
 	// dataset, and restoring would revert its data while it runs.
@@ -427,6 +595,11 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}
 	}
 
+	// Once the parent may go down, its dependents lose their network: unless
+	// the update ends Applied they are restarted, and a failure to do so
+	// downgrades the outcome.
+	defer func() { u.settleDependents(&res, deps, logger) }()
+
 	// --- 3. Stop the old container -----------------------------------------
 	logger.Info("updater: stopping old container", "container", originalName, "id", insp.ID)
 	if err := u.Docker.StopContainer(ctx, insp.ID, u.StopTimeoutSec); err != nil {
@@ -434,29 +607,51 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		// context, a daemon error): the old container can be down. Restart
 		// it and confirm it runs. The data was not touched by the new image,
 		// so the snapshot is not needed; destroy it so it doesn't leak.
-		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("stop old: %w", err), true, logger)
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("stop old: %w", err), true, origPolicy, logger)
+		return res
+	}
+
+	// --- 3.5. Keep the daemon's hands off the stopped old container --------
+	// Docker starts a container with restart policy "always" on a daemon
+	// or host restart even after a manual stop. Until the update finishes,
+	// that would run the old container beside the new one on the same data.
+	// Every path that starts it again puts the policy back.
+	if err := u.setRestartPolicy(ctx, insp.ID, origPolicy, docker.RestartPolicyNone); err != nil {
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("clear restart policy %q of the stopped old container: %w", origPolicy.Name, err), false, origPolicy, logger) // the clear may have applied with its response lost; putting it back is idempotent
 		return res
 	}
 
 	// --- 4. Rename old to preserve it for rollback -------------------------
-	preservedName := originalName + "-bulwark-old"
+	preservedName := originalName + PreservedSuffix
 	if err := u.Docker.RenameContainer(ctx, insp.ID, preservedName); err != nil {
-		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("rename old: %w", err), false, logger)
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("rename old: %w", err), false, origPolicy, logger)
 		return res
 	}
+	_ = advance(PhaseRecreating) // a stale "stopping" only makes recovery more careful
 
 	// --- 5. Create the new container ---------------------------------------
 	newID, err := u.Docker.CreateContainer(ctx, originalName, createCfg)
 	if err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", false, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
 		finishRollback(&res, fmt.Errorf("create new: %w", err), rbErr)
 		return res
 	}
 	res.NewContainerID = newID
+	entry.NewID = newID
+	// Not fatal: without the new ID, recovery treats the container holding
+	// the name as one it did not create and leaves it for a human.
+	_ = advance(PhaseRecreating)
 
 	// --- 6. Start the new container ----------------------------------------
+	// Fatal: recovery must know the new container may have written to the
+	// data, or it would destroy the snapshot instead of restoring it.
+	if err := advance(PhaseStarted); err != nil {
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, false, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+		finishRollback(&res, fmt.Errorf("journal: %w", err), rbErr)
+		return res
+	}
 	if err := u.Docker.StartContainer(ctx, newID); err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
 		finishRollback(&res, fmt.Errorf("start new: %w", err), rbErr)
 		return res
 	}
@@ -467,7 +662,6 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// back because Bulwark's 5s daemon default fired too early. The
 	// per-container value is read from the inspect we already did in
 	// step 2, so there's no extra Docker round-trip.
-	graceOverride, _ := insp.HealthcheckStartPeriod()
 	healthy, finalStatus, healthErr := u.waitForHealthyWithTimeout(ctx, newID, graceOverride, opts.HealthTimeout)
 	res.HealthStatus = finalStatus
 	if !healthy {
@@ -475,19 +669,75 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		if healthErr != nil {
 			cause = fmt.Errorf("health: %w", healthErr)
 		}
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, logger)
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
 		finishRollback(&res, cause, rbErr)
 		return res
 	}
 
+	// --- 7.5. Re-attach shared-network dependents to the new container ----
+	// Also re-lists right before the old parent is removed (race check).
+	// Fatal journal write, like "started": a crash mid re-point must not be
+	// read as a crash during the health wait and rolled back under
+	// dependents already moved to the new container.
+	if len(deps) > 0 {
+		if err := advance(PhaseRepointing); err != nil {
+			rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+			finishRollback(&res, fmt.Errorf("journal: %w", err), rbErr)
+			return res
+		}
+	}
+	results, late, cause, undoErr := u.repointDependents(ctx, insp, deps, newID, logger)
+	if cause != nil {
+		deps = append(deps, late...) // restarted after the rollback if running
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+		finishRollback(&res, cause, joinRollbackErrs(undoErr, rbErr))
+		return res
+	}
+	res.Dependents = results
+	res.Warnings = append(res.Warnings, dependentWarnings(results)...)
+
 	// --- 8. Cleanup: remove the preserved old container + snapshot --------
-	if err := u.Docker.RemoveContainer(ctx, insp.ID, true); err != nil {
+	// The update passed health. From here the journal is handled explicitly
+	// (not by the deferred delete), with one rule: the snapshot is destroyed
+	// only once no "started" entry is left on disk, because recovery would
+	// read such an entry as a crash during the health wait and roll back.
+	keepJournal = true
+	recorded := u.Journal == nil || advance(PhaseHealthy) == nil
+	removeErr := u.Docker.RemoveContainer(ctx, insp.ID, true)
+	if removeErr != nil {
 		// We don't roll back here — the new container is healthy. Leaving
 		// the old one around as orphan is recoverable; the user can
 		// `docker rm` it manually. Surface as a non-fatal warning.
-		logger.Warn("updater: failed to remove preserved old container", "id", insp.ID, "err", err)
+		logger.Warn("updater: failed to remove preserved old container", "id", insp.ID, "err", removeErr)
 	}
-	u.tryDestroySnapshot(ctx, &res, logger)
+	gone := u.Journal == nil
+	if !gone && (removeErr == nil || !recorded) {
+		// Done, or the entry still says "started": clear it. A leftover with
+		// no entry is never started by recovery, only reported.
+		if err := u.Journal.Delete(insp.ID); err != nil {
+			logger.Warn("updater: could not clear the journal entry; startup recovery will report it", "container", originalName, "err", err)
+		} else {
+			gone = true
+		}
+	}
+	if recorded && !gone && res.SnapshotID != "" {
+		// A "healthy" entry stays (the old container is still there, or the
+		// delete failed). Drop the snapshot from it before retention owns
+		// it; if that write fails the entry keeps it, and recovery of the
+		// healthy update destroys it then.
+		entry.SnapshotID = ""
+		if err := advance(PhaseHealthy); err != nil {
+			recorded = false
+			logger.Warn("updater: snapshot left to the journal entry that names it", "container", originalName, "snapshot", res.SnapshotID)
+		}
+	}
+	if recorded || gone {
+		// Kept for retention (U10k) or destroyed now; no journal entry
+		// names it any more.
+		u.retainSnapshot(ctx, &res, originalName, opts.SnapshotTarget, logger)
+	} else if res.SnapshotID != "" && entry.SnapshotID != "" {
+		logger.Warn("updater: journal still says the update is unfinished; keeping the snapshot a recovery would restore", "container", originalName, "snapshot", res.SnapshotID)
+	}
 
 	// --- 9. Post-update hook -----------------------------------------------
 	// The new container is healthy, the old has been cleaned up. Failure
@@ -545,7 +795,7 @@ func finishRollback(res *Result, cause, rbErr error) {
 //     acknowledged;
 //  4. only then destroys the snapshot, which nothing has written past, so a
 //     slow destroy cannot delay the restart.
-func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect, name string, cause error, stopFailed bool, logger *slog.Logger) {
+func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect, name string, cause error, stopFailed bool, policy docker.RestartPolicy, logger *slog.Logger) {
 	ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout()+u.stopSettleWindow(old))
 	defer cancel()
 	logger.Warn("updater: could not take old container out of service; restarting it",
@@ -560,6 +810,16 @@ func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect,
 	}
 	if err == nil {
 		err = u.ensureName(ctx, old.ID, name)
+	}
+	// The policy goes back after the start: a failure to restore it must
+	// not keep the service down, only be reported.
+	if err == nil {
+		if perr := u.restoreRestartPolicy(ctx, old.ID, policy); perr != nil {
+			u.tryDestroySnapshot(ctx, res, logger)
+			res.Outcome = OutcomeRollbackFailed
+			res.Err = fmt.Errorf("%w; %w: old container %s is running but %w, so it will not come back after a daemon restart", cause, ErrRollbackFailed, name, perr)
+			return
+		}
 	}
 	u.tryDestroySnapshot(ctx, res, logger)
 	if err != nil {
@@ -719,17 +979,19 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 // rollbackPreserved reverses a partially-completed update and returns nil
 // only when every step succeeded. Steps, in order:
 //
-//  1. Stop and remove the new container (if created). If it cannot be
+//  1. Stop and remove the new container (newID, if one exists). If it cannot be
 //     removed, stop: it may still hold the name and the data, so restoring
 //     under it or starting a second instance on the same data is worse
 //     than leaving the service down for a human.
 //  2. Restore the data snapshot (if taken), on a deadline of its own
-//     (restoreTimeout), before the old container can see the data. For an
-//     auto-inferred target, restoreGuard first re-runs the shared-dataset
-//     check; a refusal skips the restore and leaves the old container
-//     stopped, like a failed restore. The check narrows the window in
-//     which a newly started container can share the dataset; it cannot
-//     close it, since one may still start between the check and Restore.
+//     (restoreTimeout), before the old container can see the data. Only
+//     when newRan: a new container that was never started wrote nothing,
+//     so the snapshot is destroyed instead. For an auto-inferred target,
+//     restoreGuard first re-runs the shared-dataset check; a refusal skips
+//     the restore and leaves the old container stopped, like a failed
+//     restore. The check narrows the window in which a newly started
+//     container can share the dataset; it cannot close it, since one may
+//     still start between the check and Restore.
 //  3. Rename the old container back to its original name.
 //  4. Start the old container and confirm it runs, but ONLY if its data
 //     was restored (or no snapshot was involved). An old container is never
@@ -739,9 +1001,12 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 //     preserved name so the service is up, and the error says so.
 //  5. Fire the rollback hook, whatever happened, so on-call hears of it.
 //
+// policy is the old container's original restart policy: put back before
+// it is started, and kept cleared ("no") when it is left stopped.
+//
 // Every phase runs on a fresh context, never the caller's: rollback must
 // complete even when the update's own context was cancelled.
-func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, snapshotID string, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
+func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID string, newRan bool, snapshotID string, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, policy docker.RestartPolicy, logger *slog.Logger) error {
 	logger.Warn("updater: rolling back", "old_id", oldID, "new_id", newID, "snapshot", snapshotID)
 
 	var rbErrs []error
@@ -784,17 +1049,18 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 	switch {
 	case !newGone:
 		fail("old container left stopped under %s: the new container may still be running; snapshot %q not restored", preservedName, snapshotID)
+		u.keepStopped(oldID, policy, fail, logger)
 	default:
 		dataOK := true
 		var restoreRefused error // set when restoreGuard refused the restore
 		// Phase 2: data restore, on its own deadline (H6). Skipped when no
-		// new container was ever created: nothing has written past the
+		// new container ever ran: nothing has written past the
 		// snapshot, and a needless restore that fails would turn a harmless
 		// abort into an outage (ZFS rollback -r also destroys newer
 		// snapshots). The snapshot is destroyed instead.
 		// The destroy waits until after phase 3, so a slow destroy (restic
 		// prune) does not keep the service down.
-		if u.Snapshots != nil && snapshotID != "" && newID == "" {
+		if u.Snapshots != nil && snapshotID != "" && !newRan {
 			destroyUnused = true
 		} else if u.Snapshots != nil && snapshotID != "" {
 			var guardErr error
@@ -827,6 +1093,9 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 			}
 		}
 		if dataOK {
+			if err := u.restoreRestartPolicy(ctx, oldID, policy); err != nil {
+				fail("%w", err)
+			}
 			if err := u.startAndConfirm(ctx, oldID); err != nil {
 				fail("%w", err)
 			} else if runningAs != originalName {
@@ -842,6 +1111,9 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 			fail("old container left stopped as %s: its data could not be restored; restore snapshot %q by hand before starting it", runningAs, snapshotID)
 		}
 		cancel()
+		if !dataOK {
+			u.keepStopped(oldID, policy, fail, logger)
+		}
 
 		if destroyUnused {
 			ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
@@ -894,9 +1166,11 @@ func (e rollbackErrors) Unwrap() []error { return e }
 // waiting longer), the timeout elapses, or the context is cancelled.
 //
 // Containers without a HEALTHCHECK have no Health field. For those, we
-// require only that the container be Running after the StartupGrace
-// period elapses. This is weaker than a real health check but matches
-// what most homelab containers actually configure.
+// require that the container stay Running, with no restart, for the
+// stability window (default 60s) and past the StartupGrace period. This
+// is weaker than a real health check but matches what most homelab
+// containers actually configure. For every container, a restart
+// (RestartCount up, StartedAt changed, Restarting) is a terminal failure.
 func (u *Updater) waitForHealthy(ctx context.Context, id string, graceOverride time.Duration) (bool, docker.HealthStatus, error) {
 	return u.waitForHealthyWithTimeout(ctx, id, graceOverride, 0)
 }
@@ -928,6 +1202,100 @@ func (u *Updater) checkHealthTimeoutOverride(timeout time.Duration) error {
 	return nil
 }
 
+// defaultStabilityWindow is how long a no-HEALTHCHECK container must stay
+// Running with no restart when Updater.StabilityWindow is unset.
+const defaultStabilityWindow = 60 * time.Second
+
+// defaultHealthTimeout is the health wait when Updater.HealthTimeout is
+// unset: it must outlast the default stability window plus the startup grace.
+const defaultHealthTimeout = 120 * time.Second
+
+// effectiveStabilityWindow is the stability window an apply really uses:
+// the configured window, shortened to timeout-2*interval when the timeout is
+// too short to hold it (two polls of slack, because polls drift and the
+// accepting poll must still land before the deadline). The window only applies to containers without a
+// HEALTHCHECK and must never turn an existing timeout into a guaranteed
+// rollback, so an over-long window is clamped (clamped=true) rather than
+// refused. The result is never negative.
+func effectiveStabilityWindow(window, timeout, interval time.Duration) (eff time.Duration, clamped bool) {
+	maxWin := timeout - 2*interval
+	if maxWin < 0 {
+		maxWin = 0
+	}
+	if window > maxWin {
+		return maxWin, true
+	}
+	return window, false
+}
+
+// minUsefulWindow is the shortest effective stability window that still
+// catches a crash loop; below it detection is effectively off.
+const minUsefulWindow = 10 * time.Second
+
+// logWindowClamp reports a clamped stability window. It is called only for a
+// container without a HEALTHCHECK. An effective window below minUsefulWindow
+// (or zero) while a longer one is configured is an ERROR: crash-loop
+// detection is effectively disabled.
+func (u *Updater) logWindowClamp(eff time.Duration, clamped bool, timeout, interval time.Duration) {
+	if !clamped {
+		return
+	}
+	wl := u.Logger
+	if wl == nil {
+		wl = slog.Default()
+	}
+	configured := u.stabilityWindow()
+	if eff < minUsefulWindow && configured > eff {
+		wl.Error(fmt.Sprintf("updater: crash-loop detection for containers without a HEALTHCHECK is effectively disabled: raise health.timeout to more than %s", configured+2*interval),
+			"configured_window", configured.String(), "effective_window", eff.String(), "timeout", timeout.String(), "interval", interval.String())
+		return
+	}
+	wl.Warn("updater: health.stability_window is longer than the health timeout allows; using a shorter window for this update (raise health.timeout to restore it)",
+		"configured_window", configured.String(), "effective_window", eff.String(), "timeout", timeout.String(), "interval", interval.String())
+}
+
+func (u *Updater) stabilityWindow() time.Duration {
+	if u.StabilityWindow > 0 {
+		return u.StabilityWindow
+	}
+	return defaultStabilityWindow
+}
+
+// restartWatch detects a container that restarted (restart-policy crash
+// loop) or stopped during the health wait. The new container is fresh, so
+// its RestartCount baseline is 0 (a restart between StartContainer and the
+// first inspect must fail); the StartedAt baseline is the first observed.
+type restartWatch struct {
+	everUp     bool
+	baseStart  time.Time
+	runningSet bool
+	runningAt  time.Time
+}
+
+// observe returns a non-empty reason when insp shows a restart or a stop.
+func (w *restartWatch) observe(insp *docker.ContainerInspect, at time.Time) string {
+	if w.baseStart.IsZero() && !insp.StartedAt.IsZero() {
+		w.baseStart = insp.StartedAt
+	}
+	switch {
+	case insp.RestartCount > 0:
+		return fmt.Sprintf("container restarted during health wait (restart count %d -> %d)", 0, insp.RestartCount)
+	case insp.Restarting:
+		return "container is restarting (restart policy crash loop)"
+	case !w.baseStart.IsZero() && !insp.StartedAt.IsZero() && !insp.StartedAt.Equal(w.baseStart):
+		return "container restarted during health wait (start time changed)"
+	case w.everUp && !insp.Running:
+		return "container stopped running during health wait"
+	}
+	if insp.Running {
+		w.everUp = true
+		if !w.runningSet {
+			w.runningSet, w.runningAt = true, at
+		}
+	}
+	return ""
+}
+
 // waitForHealthyWithTimeout is waitForHealthy with an optional per-apply
 // timeout (from the bulwark.health.timeout label) that wins over the
 // daemon-wide u.HealthTimeout when positive.
@@ -941,7 +1309,7 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 		timeout = timeoutOverride
 	}
 	if timeout <= 0 {
-		timeout = 60 * time.Second
+		timeout = defaultHealthTimeout
 	}
 	interval := u.HealthInterval
 	if interval <= 0 {
@@ -970,6 +1338,9 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 	graceUntil := now().Add(grace)
 	var lastStatus docker.HealthStatus
 	healthyRun := 0 // consecutive healthy polls (health.threshold)
+	window, clamped := effectiveStabilityWindow(u.stabilityWindow(), timeout, interval)
+	clampLogged := false // logged lazily, the first time a poll shows no HEALTHCHECK
+	var watch restartWatch
 
 	for {
 		select {
@@ -987,6 +1358,13 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 		}
 		lastStatus = insp.Health
 
+		// A restart-policy crash loop is a failed update with or without a
+		// HEALTHCHECK: fail now rather than wait out the timeout (or, for a
+		// container without a HEALTHCHECK, accept a flickering Running).
+		if reason := watch.observe(insp, now()); reason != "" {
+			return false, insp.Health, errors.New(reason)
+		}
+
 		if insp.Health != docker.HealthHealthy {
 			healthyRun = 0
 		}
@@ -999,8 +1377,14 @@ func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, grac
 		case docker.HealthUnhealthy:
 			return false, insp.Health, nil
 		case docker.HealthNone:
-			// No HEALTHCHECK — accept once Running has held through the grace period.
-			if insp.Running && !now().Before(graceUntil) {
+			if !clampLogged {
+				clampLogged = true
+				u.logWindowClamp(window, clamped, timeout, interval)
+			}
+			// No HEALTHCHECK — accept once Running has held, with no restart,
+			// for the stability window (measured from the first Running
+			// poll) and the startup grace has passed.
+			if insp.Running && !now().Before(graceUntil) && !now().Before(watch.runningAt.Add(window)) {
 				return true, insp.Health, nil
 			}
 		}

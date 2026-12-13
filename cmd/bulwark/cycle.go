@@ -53,9 +53,18 @@ type scanCycleConfig struct {
 	Gate *verify.Gate
 	// Metrics receives verdict counters; nil-safe.
 	Metrics *api.Metrics
-	Now     func() time.Time // injected for deterministic tests
-	Logger  *slog.Logger
-	All     bool // include stopped containers
+	// ApplyOnly, when non-nil, limits the APPLY phase to results it accepts
+	// (a per-image API trigger). The scan, notifications and history still
+	// cover every container. Unselected peers are never applied, but one that
+	// is failed-held, restarting or has an apply-eligible update (whose trust
+	// gate, labels and snapshot target are NOT evaluated for it) holds the
+	// selected container's compose project and bulwark.depends-on
+	// neighbours: fail closed, see withPeerHolds.
+	// nil is today's behaviour: every eligible update applies.
+	ApplyOnly func(scanner.Result) bool
+	Now       func() time.Time // injected for deterministic tests
+	Logger    *slog.Logger
+	All       bool // include stopped containers
 }
 
 // scanCycleResult holds everything callers want to render afterwards. We
@@ -64,6 +73,7 @@ type scanCycleConfig struct {
 type scanCycleResult struct {
 	Results          []scanner.Result
 	Dispatch         []notifier.DispatchResult
+	Dispatched       []notifier.Event        // events handed to the dispatcher this cycle (not digest-buffered)
 	DedupSilenced    int                     // events suppressed by TTL silencing
 	ApprovalSilenced int                     // events suppressed by an existing user decision
 	DigestQueued     int                     // events buffered for later digest flush
@@ -72,8 +82,95 @@ type scanCycleResult struct {
 	// filter blocked the apply phase. Surfaced so callers can render a
 	// clear "outside window" message instead of "nothing eligible".
 	ApplyGated bool
-	StartedAt  time.Time
-	FinishedAt time.Time
+	// OutsideWindow is true when a maintenance window is configured and the
+	// cycle ran outside it (whether it applied urgent updates or nothing).
+	// Such a cycle never prunes retained snapshots.
+	OutsideWindow bool
+	StartedAt     time.Time
+	FinishedAt    time.Time
+	// RecordErr is set when the scan could not be persisted to the store.
+	RecordErr error
+}
+
+// cycleHealthError decides whether a completed cycle counts as broken for the
+// dead-man ping (nil: send the success ping). Exactly these rules:
+//
+//   - the scan itself failed (listing containers): err is returned;
+//   - every non-skipped result has a scan error (and at least one exists):
+//     the registry or docker side is down;
+//   - an apply ended rollback_failed or stop_failed_restored (the service
+//     may be down, or the update machinery could not stop the old container);
+//   - the scan could not be recorded to the store;
+//   - notifications were dispatched but delivered nowhere: every channel that
+//     was handed events failed, so no channel delivered anything. A
+//     failure-class event (rollback, failed apply, trust-gate hold) bypasses
+//     every channel's min_level, so it is attempted on all channels and is
+//     undelivered exactly in that case. No configured notifier, nothing to
+//     dispatch, or channels that merely filtered the events out is healthy.
+//
+// Partial per-container registry errors alone are healthy (they are logged)
+// so one flaky private registry does not page; a good rollback is healthy
+// (it is notified separately).
+func cycleHealthError(res scanCycleResult, err error) error {
+	if err != nil {
+		return err
+	}
+	scanned, errored := 0, 0
+	for _, r := range res.Results {
+		if r.Skipped {
+			continue
+		}
+		scanned++
+		if r.Err != nil {
+			errored++
+		}
+	}
+	if scanned > 0 && errored == scanned {
+		return fmt.Errorf("every scanned container errored (%d)", errored)
+	}
+	for name, oc := range res.Applies {
+		if oc.Outcome == updater.OutcomeRollbackFailed || oc.Outcome == updater.OutcomeStopFailedRestored {
+			return fmt.Errorf("apply of %s ended %s", name, oc.Outcome)
+		}
+	}
+	if res.RecordErr != nil {
+		return fmt.Errorf("scan not recorded: %w", res.RecordErr)
+	}
+	if err := undeliveredNotifications(res); err != nil {
+		return err
+	}
+	return nil
+}
+
+// undeliveredNotifications reports an error when the cycle dispatched events
+// and no channel delivered any of them.
+func undeliveredNotifications(res scanCycleResult) error {
+	if len(res.Dispatched) == 0 || len(res.Dispatch) == 0 {
+		return nil
+	}
+	attempted, delivered := 0, 0
+	for _, d := range res.Dispatch {
+		if d.Sent == 0 {
+			continue // the channel filtered everything out; it attempted nothing
+		}
+		attempted++
+		if d.Ok() {
+			delivered++
+		}
+	}
+	if attempted == 0 || delivered > 0 {
+		return nil
+	}
+	failures := 0
+	for _, e := range res.Dispatched {
+		if e.IsFailure() {
+			failures++
+		}
+	}
+	if failures > 0 {
+		return fmt.Errorf("%d failure/rollback notification(s) were delivered on no channel (%d channel(s) errored)", failures, attempted)
+	}
+	return fmt.Errorf("notifications were delivered on no channel (%d channel(s) errored)", attempted)
 }
 
 // runScanCycle executes one full pipeline iteration: scan → events → dedup
@@ -115,6 +212,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		// pending work even outside the window.
 		applyResults := results
 		if len(cfg.MaintenanceWindows) > 0 && !scheduler.AnyActive(now(), cfg.MaintenanceWindows) {
+			res.OutsideWindow = true
 			// Outside the window we normally skip all mutation. Exception:
 			// with AutoApplyUrgentSafe, security-urgent SAFE updates (those
 			// closing CRITICAL CVEs) may apply on this tighter schedule —
@@ -139,6 +237,17 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 					"windows", len(cfg.MaintenanceWindows))
 				applyResults = nil
 			}
+		}
+		if cfg.ApplyOnly != nil && applyResults != nil {
+			var selected []scanner.Result
+			for _, r := range applyResults {
+				if cfg.ApplyOnly(r) {
+					selected = append(selected, r)
+				}
+			}
+			logger.Info("apply: per-image trigger limits apply to matching containers",
+				"selected", len(selected), "scanned", len(applyResults))
+			applyResults = withPeerHolds(selected, applyResults, cfg.Store, cfg.Gate)
 		}
 		for _, r := range applyResults {
 			considered[r.Container.Name] = true
@@ -186,6 +295,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 				toDispatch = urgent
 			}
 			if len(toDispatch) > 0 {
+				res.Dispatched = toDispatch
 				res.Dispatch = cfg.Dispatcher.Dispatch(ctx, toDispatch)
 				markSentEvents(cfg.Store, toDispatch, res.Dispatch, res.FinishedAt, logger)
 			}
@@ -198,6 +308,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		recorded, err := cfg.Store.RecordScan(rec)
 		if err != nil {
 			logger.Warn("could not persist scan record", "err", err)
+			res.RecordErr = err
 		} else {
 			scanID = recorded.ID
 		}
@@ -208,6 +319,8 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		ScanID: scanID,
 		Detail: scanCompletionDetail(res),
 	})
+
+	pruneRetainedSnapshots(ctx, cfg, res, logger)
 
 	return res, nil
 }

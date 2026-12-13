@@ -26,6 +26,17 @@ func redactSecrets(v any) {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, vv := range x {
+			// notifications.deadman.{url,fail_url} embed a secret push token.
+			if k == "deadman" {
+				if dm, ok := vv.(map[string]any); ok {
+					for _, f := range []string{"url", "fail_url"} {
+						if s, ok := dm[f].(string); ok && s != "" {
+							dm[f] = "***"
+						}
+					}
+				}
+				continue
+			}
 			if _, ok := sensitiveKeys[k]; ok {
 				if s, ok := vv.(string); ok && s != "" {
 					x[k] = "***"

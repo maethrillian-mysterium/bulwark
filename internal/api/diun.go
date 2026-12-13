@@ -221,10 +221,18 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	current := types.ImageInfo{Repository: ref.FullName(), Tag: ref.Tag}
 	available := types.ImageInfo{Repository: ref.FullName(), Tag: ref.Tag, Digest: payload.Digest}
 
-	matched := h.findLocalContainer(r.Context(), ref)
+	matched, newTag := h.findLocalContainer(r.Context(), ref)
+	// newTag: matched through the repository-level fallback (no container runs
+	// the announced tag), including a digest-only running reference.
 	if matched != nil {
 		resp.ContainerMatched = true
 		resp.ContainerName = matched.Name
+		// New tag of a running image: compare against the tag it runs, so the
+		// classifier sees the version change (1.2.3 -> 1.2.4), not a same-tag
+		// digest check.
+		if got, perr := registry.Parse(matched.Image); perr == nil && got.Tag != "" {
+			current.Tag = got.Tag
+		}
 		if h.Docker != nil && matched.ImageID != "" {
 			if insp, err := h.Docker.InspectImage(r.Context(), matched.ImageID); err == nil && insp != nil {
 				current.Digest = insp.DigestFor(ref.FullName())
@@ -257,6 +265,11 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		resp.Note = "classification error: " + err.Error()
 		writeJSON(w, http.StatusOK, resp)
 		return
+	}
+	if newTag && assessment.Level == types.RiskSafe {
+		// A tag nobody pinned yet is never SAFE: review until pinned.
+		assessment.Level = types.RiskReview
+		assessment.Rationale = strings.TrimSpace(assessment.Rationale + " new tag: review until pinned")
 	}
 	resp.ClassificationPerformed = true
 	resp.Level = assessment.Level.String()
@@ -332,6 +345,11 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Stack:   matched.ComposeProject(),
 			Service: resp.ContainerName,
 			Source:  "diun",
+			NewTag:  newTag,
+			// Pre-fill the candidate's review with the changelog the
+			// classifier found; the gate's verdict fills the rest.
+			ReleaseURL: assessment.ReleaseURL,
+			Changelog:  assessment.Changelog,
 		})
 		if rerr != nil {
 			logger.Warn("api: reconcile failed", "err", rerr)
@@ -345,19 +363,21 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // findLocalContainer looks for a running container whose image reference
 // matches the webhook's. Returns nil if Docker is unavailable or no match
-// is found.
-func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Reference) *docker.Container {
+// is found. The bool is true when the match came from the repository-level
+// fallback (no container runs the announced tag).
+func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Reference) (*docker.Container, bool) {
 	if h.Docker == nil {
-		return nil
+		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	containers, err := h.Docker.ListContainers(ctx, false)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	wantFull := want.FullName()
 	wantTag := want.Tag
+	var sameRepo []docker.Container
 	for _, c := range containers {
 		if c.Image == "" {
 			continue
@@ -366,12 +386,39 @@ func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Refe
 		if err != nil {
 			continue
 		}
-		if got.FullName() == wantFull && got.Tag == wantTag {
-			c := c
-			return &c
+		if got.FullName() != wantFull {
+			continue
 		}
+		if got.Tag == wantTag {
+			c := c
+			return &c, false
+		}
+		sameRepo = append(sameRepo, c)
 	}
-	return nil
+	// A NEW tag of an image a container runs (running app:1.2.3, DIUN sends
+	// app:1.2.4): no container runs the announced tag, so fall back to the
+	// repository, but only when exactly one container runs it. Two or more is
+	// ambiguous (which one is the update for?) and fails closed to "no match":
+	// no reconcile, logged.
+	switch len(sameRepo) {
+	case 0:
+		return nil, false
+	case 1:
+		c := sameRepo[0]
+		return &c, true
+	default:
+		names := make([]string, 0, len(sameRepo))
+		for _, c := range sameRepo {
+			names = append(names, c.Name)
+		}
+		logger := h.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Warn("diun: new tag matches several containers running the same repository; not reconciling (ambiguous)",
+			"image", want.String(), "containers", strings.Join(names, ","))
+		return nil, false
+	}
 }
 
 // authOK validates the shared-secret header(s) using a constant-time compare

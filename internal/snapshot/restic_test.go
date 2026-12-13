@@ -111,16 +111,16 @@ func TestRestic_RestoreMissingIDFails(t *testing.T) {
 	}
 }
 
-func TestRestic_DestroyUsesForgetWithPrune(t *testing.T) {
+func TestRestic_DestroyForgetsWithoutPrune(t *testing.T) {
 	r, fr := newRestic(t)
-	invocation := "restic --repo /srv/backups/repo --password-file /etc/bulwark/restic.password forget xyz999 --prune"
+	invocation := "restic --repo /srv/backups/repo --password-file /etc/bulwark/restic.password forget xyz999"
 	fr.On(invocation, []byte(""), nil)
 	if err := r.Destroy(context.Background(), "xyz999"); err != nil {
 		t.Fatalf("Destroy: %v", err)
 	}
 	calls := fr.Calls()
 	if len(calls) != 1 || calls[0] != invocation {
-		t.Errorf("expected forget --prune call; got %v", calls)
+		t.Errorf("expected plain forget call (no --prune); got %v", calls)
 	}
 }
 

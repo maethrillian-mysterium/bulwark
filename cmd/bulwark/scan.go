@@ -81,7 +81,7 @@ Flags:`)
 	notify := fs.Bool("notify", false, "after scanning, dispatch notifications to channels enabled in config")
 	apply := fs.Bool("apply", false, "auto-apply qualifying updates: digests approved via `bulwark queue approve`, plus SAFE updates with a verified trusted signature. Every candidate must clear the verify gate (on by default with --apply). BREAKING never auto-applies.")
 	dryRun := fs.Bool("dry-run", false, "with --apply, log what would be applied without actually pulling/recreating containers")
-	healthTimeout := fs.Duration("health-timeout", 60*time.Second, "how long to wait for the recreated container to become healthy before rolling back")
+	healthTimeout := fs.Duration("health-timeout", 120*time.Second, "how long to wait for the recreated container to become healthy before rolling back")
 	dataDir := fs.String("data-dir", os.Getenv("BULWARK_DATA_DIR"), "directory for persistent state (notification dedup, scan history)")
 	dedupTTL := fs.Duration("dedup-ttl", 24*time.Hour, "minimum interval between repeat notifications for the same (container, digest) pair")
 	verbose := fs.Bool("v", false, "verbose progress logging on stderr")
@@ -132,7 +132,9 @@ Flags:`)
 	regClient := deps.Registry
 	if regClient == nil {
 		c := registry.New()
-		c.Auth = buildRegistryAuth(loaded, logger)
+		if err := configureRegistryClient(c, loaded, logger); err != nil {
+			return fmt.Errorf("%s: %w", "registries", err)
+		}
 		regClient = c
 	}
 
@@ -222,9 +224,9 @@ Flags:`)
 		// when --apply is set; tests inject one via deps.
 		if dc, ok := dockerClient.(*docker.Client); ok {
 			var err error
-			upd, err = newApplyUpdater(dc, snapBackend, loaded, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
+			upd, err = newApplyUpdater(dc, snapBackend, loaded, *dataDir, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
 			if err != nil {
-				return fmt.Errorf("scan: health settings: %w", err)
+				return fmt.Errorf("scan: apply updater: %w", err)
 			}
 		} else if deps.Updater != nil {
 			upd = deps.Updater
@@ -246,6 +248,12 @@ Flags:`)
 				return fmt.Errorf("scan: verify: %w", err)
 			}
 			verifyGate = g
+		}
+		enableCrashSafety(context.Background(), upd, *dataDir, dockerLister(dockerClient), logger)
+		// Recover only with a data directory: its lock is what keeps this
+		// one-shot run off an update the daemon is running.
+		if *dataDir != "" && !*dryRun {
+			runStartupRecovery(context.Background(), upd, dockerLister(dockerClient), st, nil, dispatcher.Dispatch, logger)
 		}
 	}
 

@@ -235,11 +235,11 @@ func TestU10e_SignedPath(t *testing.T) {
 	})
 	t.Run("dry-run runs the signature check", func(t *testing.T) {
 		st, _ := store.Open(t.TempDir())
-		out := applyEligibleDryRun(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, &updater.Updater{}, st, quietLogger(), signingGate(true), nil)
+		out := applyEligibleDryRun(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, u10eUpdater(u10eStub(docker.HealthHealthy)), st, quietLogger(), signingGate(true), nil)
 		if !out["sonarr"].Success {
 			t.Fatalf("dry-run should list a verified signed update, got %+v", out)
 		}
-		out = applyEligibleDryRun(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, &updater.Updater{}, st, quietLogger(), signingGate(false), nil)
+		out = applyEligibleDryRun(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, u10eUpdater(u10eStub(docker.HealthHealthy)), st, quietLogger(), signingGate(false), nil)
 		if len(out) != 0 {
 			t.Fatalf("dry-run must not list an unverified unpinned update, got %+v", out)
 		}
@@ -564,5 +564,25 @@ func TestU10e_VerifyBeforePullRefusalIsAHold(t *testing.T) {
 	}
 	if rec, _ := st.LookupFailedDigest(u10eDigest); rec != nil {
 		t.Fatal("a refusal before the pull is not a failure of the update")
+	}
+}
+
+// A per-image trigger carries an unselected peer as a hold only when a full
+// cycle might apply it. A cooldown-deferred (unpinned) peer waits in a full
+// cycle and holds nothing, so it is not carried; an eligible one is.
+func TestWithPeerHolds_SkipsCooldownDeferredPeer(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := u10eResult(types.RiskSafe)
+	sel := u10eResult(types.RiskSafe)
+	sel.Container.Name, sel.Container.ID = "app", "app-id"
+	if got := withPeerHolds([]scanner.Result{sel}, []scanner.Result{sel, peer}, st, signingGate(true)); len(got) != 2 || !got[1].HoldOnly {
+		t.Fatalf("an eligible unselected peer must ride along as HoldOnly, got %d results", len(got))
+	}
+	peer.CooldownReason = "image younger than cooldown"
+	if got := withPeerHolds([]scanner.Result{sel}, []scanner.Result{sel, peer}, st, signingGate(true)); len(got) != 1 {
+		t.Fatalf("a cooldown-deferred peer must not be carried, got %d results", len(got))
 	}
 }

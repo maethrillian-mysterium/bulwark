@@ -296,15 +296,18 @@ func normalizeNetError(err error) error {
 // We keep the wire shape internal and expose only the normalized Container
 // type to callers, so changes upstream don't ripple through Bulwark.
 type containerListItem struct {
-	ID      string            `json:"Id"`
-	Names   []string          `json:"Names"`
-	Image   string            `json:"Image"`
-	ImageID string            `json:"ImageID"`
-	Command string            `json:"Command"`
-	Created int64             `json:"Created"`
-	State   string            `json:"State"`
-	Status  string            `json:"Status"`
-	Labels  map[string]string `json:"Labels"`
+	ID         string            `json:"Id"`
+	Names      []string          `json:"Names"`
+	Image      string            `json:"Image"`
+	ImageID    string            `json:"ImageID"`
+	Command    string            `json:"Command"`
+	Created    int64             `json:"Created"`
+	State      string            `json:"State"`
+	Status     string            `json:"Status"`
+	Labels     map[string]string `json:"Labels"`
+	HostConfig struct {
+		NetworkMode string `json:"NetworkMode"`
+	} `json:"HostConfig"`
 }
 
 func (item containerListItem) normalize() Container {
@@ -317,14 +320,15 @@ func (item containerListItem) normalize() Container {
 		labels = map[string]string{}
 	}
 	return Container{
-		ID:        item.ID,
-		Name:      name,
-		Image:     item.Image,
-		ImageID:   item.ImageID,
-		State:     item.State,
-		Status:    item.Status,
-		Labels:    labels,
-		CreatedAt: time.Unix(item.Created, 0).UTC(),
+		ID:          item.ID,
+		Name:        name,
+		Image:       item.Image,
+		ImageID:     item.ImageID,
+		State:       item.State,
+		Status:      item.Status,
+		Labels:      labels,
+		CreatedAt:   time.Unix(item.Created, 0).UTC(),
+		NetworkMode: item.HostConfig.NetworkMode,
 	}
 }
 
