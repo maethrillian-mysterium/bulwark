@@ -732,10 +732,12 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	keepJournal = true
 	recorded := u.Journal == nil || advance(PhaseHealthy) == nil
 	// The update is decided: record the image it supersedes BEFORE the old
-	// container goes, so a sweep in another process never sees it unused
-	// and unrecorded. Only when the healthy phase is journaled: otherwise
-	// recovery would roll the update back, and not recording merely keeps
-	// the image (the safe direction).
+	// container goes (the apply lock already excludes a concurrent sweep;
+	// this order is defence in depth). Only when the healthy phase is
+	// journaled: if that write failed, a crash before the entry is cleared
+	// leaves a "started" entry that recovery may not treat as applied, so
+	// the image is left unrecorded. Unrecorded is never removed (the safe
+	// direction), at the cost of leaking it.
 	if recorded {
 		u.recordSupersededImage(ctx, &res, originalName, insp, newID, logger)
 	}
