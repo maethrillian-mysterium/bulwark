@@ -886,3 +886,155 @@ func TestU10o_SelfHoldIsNotRecorded(t *testing.T) {
 		t.Fatalf("the self hold must not be recorded, got %v %v", holds, err)
 	}
 }
+
+// Review round 6, major 1: an incomplete scan recorded in history is not a
+// "last good scan": it must not hide a failure recorded before it.
+func TestU10o_IncompleteHistoryRowDoesNotHideFailure(t *testing.T) {
+	st := openStore(t)
+	d := "sha256:" + strings.Repeat("1", 64)
+	running := "sha256:" + strings.Repeat("9", 64)
+	at := time.Now().UTC()
+	rows := []struct {
+		row store.ScanResultRecord
+		at  time.Time
+	}{
+		{store.ScanResultRecord{ContainerID: "db-id", ContainerName: "db", UpdateAvailable: true, LocalDigest: running, RegistryDigest: d, Level: types.RiskSafe}, at.Add(-3 * time.Hour)},
+		// Image inspect failed: no running digest, no error.
+		{store.ScanResultRecord{ContainerID: "db-id", ContainerName: "db", RegistryDigest: d, Level: types.RiskSafe}, at.Add(-time.Hour)},
+	}
+	for _, r := range rows {
+		if _, err := st.RecordScan(store.ScanRecord{StartedAt: r.at, Results: []store.ScanResultRecord{r.row}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.RecordFailedApply(store.FailedApplyRecord{ContainerID: "db-id", ContainerName: "db", RegistryDigest: d, RolledBack: true, FailedAt: at.Add(-2 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	results, _ := stackFixture(nil)
+	db := results[1]
+	erroredAt(&db)
+	db.LocalDigest = running
+	if why := erroredScanHold(db, st, scanGate(), newScanHistory(st)); why == "" {
+		t.Fatal("the failure before an incomplete history row must still hold")
+	}
+}
+
+// listHookDocker runs onList while the scanner lists containers.
+type listHookDocker struct {
+	*fakeDocker
+	onList func()
+}
+
+func (l listHookDocker) ListContainers(ctx context.Context, all bool) ([]docker.Container, error) {
+	l.onList()
+	return l.fakeDocker.ListContainers(ctx, all)
+}
+
+// Review round 6, minor 1: runScanCycle bounds the clears by the scan's
+// start: a hold another process records during the scan survives.
+func TestU10o_ScanCycleClearBoundWiring(t *testing.T) {
+	st := openStore(t)
+	img := "registry.example.com/acme/app:1"
+	old := "sha256:oldapp"
+	fd := &fakeDocker{
+		containers: []docker.Container{{ID: "id-app", Name: "app", Image: img, ImageID: "sha256:lapp", Labels: map[string]string{}}},
+		images:     map[string]*docker.ImageInspect{"sha256:lapp": {RepoDigests: []string{"registry.example.com/acme/app@" + old}}},
+	}
+	fr := &fakeRegistry{digests: map[string]string{img: old}} // no update: a clean verdict
+	hook := listHookDocker{fd, func() {
+		if err := st.UpdateStackHolds([]store.StackHoldRecord{{ContainerID: "id-app", ContainerName: "app", Reason: "other process"}}, nil, time.Time{}); err != nil {
+			t.Error(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}}
+	cfg := config.Defaults()
+	stub := &stubUpdaterDocker{startupHealth: docker.HealthHealthy, containers: map[string]*docker.ContainerInspect{}}
+	_, err := runScanCycle(context.Background(), scanCycleConfig{
+		Scanner: &scanner.Scanner{Docker: hook, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg},
+		Store:   st,
+		Updater: &updater.Updater{Docker: stub},
+		Apply:   true,
+		Gate:    scanGate(),
+		Now:     time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if holds, err := st.StackHoldsForContainer("id-app", "app", ""); err != nil || len(holds) != 1 {
+		t.Fatalf("a hold recorded during the scan must survive its verdict, got %v %v", holds, err)
+	}
+}
+
+// Review round 6, minor 3 and nits: a monitor-only container whose scan is
+// incomplete keeps its record; bulwark's own container with an incomplete
+// scan holds no peers.
+func TestU10o_MonitorOnlyIncompleteAndSelfIncomplete(t *testing.T) {
+	t.Run("monitor-only incomplete keeps", func(t *testing.T) {
+		st := openStore(t)
+		seedHold(t, st, "app-id", "app", "media")
+		results, stub := stackFixture(nil)
+		results[0].MonitorOnly = true
+		results[0].LocalDigest = ""
+		applyEligibleUpdates(context.Background(), results[:1], &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+		if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 1 {
+			t.Fatalf("an incomplete monitor-only scan must keep the record, got %v %v", holds, err)
+		}
+	})
+	t.Run("self incomplete holds no peers", func(t *testing.T) {
+		st := openStore(t)
+		results, stub := stackFixture(nil)
+		erroredAt(&results[0])
+		pinResults(t, st, results)
+		// Unreadable hold memory: any other errored container would hold.
+		if err := os.WriteFile(filepath.Join(st.DataDir, "stack-holds.json"), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		upd := &updater.Updater{Docker: stub, Logger: quietLogger(), SelfID: "app-id"}
+		out := applyEligibleUpdates(context.Background(), results, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+		if !out["db"].Success {
+			t.Fatalf("bulwark's own errored scan must not hold db, got %+v", out)
+		}
+	})
+}
+
+// Review round 6, nit 1: a clean evaluation also clears an unwritten hold
+// from the backstop while writes still fail.
+func TestU10o_BackstopClearWhileWritesFail(t *testing.T) {
+	st := openStore(t)
+	if err := os.Mkdir(filepath.Join(st.DataDir, "stack-holds.lock"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	holdApp(t, st)
+	results, stub := stackFixture(nil)
+	applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if got := unrecordedHolds.forContainer(st, "app-id", "app", "media"); len(got) != 0 {
+		t.Fatalf("a clean evaluation must clear the unwritten hold, got %v", got)
+	}
+}
+
+// Review round 6, minor 2: a phase-2 refusal is on disk before the next
+// apply in the same phase runs.
+func TestU10o_PhaseTwoRefusalWrittenAtOnce(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	for i := range results {
+		results[i].RegistryDigest = "sha256:" + strings.Repeat(string(rune('a'+i)), 64)
+	}
+	solo := standalone(stub, "solo")
+	solo.RegistryDigest = "sha256:" + strings.Repeat("e", 64)
+	results = append(results, solo)
+	pinResults(t, st, results)
+	saw := false
+	peek := func() {
+		holds, err := st.StackHoldsForContainer("db-id", "db", "media")
+		saw = saw || (err == nil && len(holds) == 1)
+	}
+	upd := &updater.Updater{Docker: peekDocker{stub, peek}, Logger: quietLogger(), Verify: vulnGate("/db:")}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if !out["db"].Blocked || !out["solo"].Success {
+		t.Fatalf("db refused, solo applied, got %+v", out)
+	}
+	if !saw {
+		t.Fatal("db's refusal must be on disk before solo's pull")
+	}
+}

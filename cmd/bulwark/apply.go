@@ -253,6 +253,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			// update nobody approved again, or was held when it was last
 			// evaluated, it is a held dependency all the same: its compose
 			// peers and depends-on dependents must not move on without it.
+			if u != nil && u.SelfID != "" && r.Container.ID == u.SelfID {
+				continue // bulwark itself: never applied, and it holds no peers
+			}
 			if why := erroredScanHold(r, rec.st, gate, hist); why != "" {
 				logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "reason", why, "dry_run", rec.dryRun)
 				markHeld(project, r.Container.Name)
@@ -457,6 +460,15 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			idmap.learn(r.Container.ID, oc)
 		}
 		out[r.Container.Name] = oc
+		if oc.Blocked && !oc.Success {
+			// Refused without touching anything: record it now, as phase 1
+			// does, so a crash later in this phase cannot lose it. The
+			// final write below records it again with the rest.
+			rememberHolds(rec.st, []store.StackHoldRecord{{
+				ContainerID: r.Container.ID, ContainerName: r.Container.Name, ComposeProject: c.project,
+				RegistryDigest: r.RegistryDigest, Kind: "apply-refused", Reason: oc.HoldReason,
+			}}, nil, time.Time{}, logger)
+		}
 		if !oc.Success && c.project != "" {
 			// Record this stack as failed so subsequent peers in the
 			// same compose project will be skipped — even rolled-back
@@ -1122,6 +1134,9 @@ func rememberHolds(st *store.Store, holds []store.StackHoldRecord, cleared []sto
 	// time), unless this phase cleared them, so a write that works again
 	// persists them before a restart can lose them.
 	pending := store.ApplyStackHolds(unrecordedHolds.all(st), nil, cleared, clearBefore)
+	if len(holds) == 0 && len(cleared) == 0 && len(pending) == 0 {
+		return // nothing to record: no lock, no rewrite
+	}
 	write := append(pending, holds...) // this phase's holds replace pending ones
 	if err := st.UpdateStackHolds(write, cleared, clearBefore); err != nil {
 		logger.Error("apply: could not record stack holds; holds are kept in memory for this process only", "err", err, "held", len(holds))
@@ -1284,8 +1299,8 @@ func (h *scanHistory) lastGood(id, name string) (*goodScan, error) {
 			if (id == "" || row.ContainerID != id) && row.ContainerName != name {
 				continue
 			}
-			if row.Error != "" || row.Skipped {
-				continue // learned nothing about its candidate
+			if row.Error != "" || row.Skipped || row.LocalDigest == "" || row.RegistryDigest == "" {
+				continue // learned nothing about its candidate (see incompleteScan)
 			}
 			return &goodScan{row: row, at: sc.StartedAt}, nil
 		}

@@ -117,7 +117,7 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    lock for more than 30 seconds). A held container still holds its compose
    project and its `bulwark.depends-on` dependents in a cycle where its own
    scan errors: its last candidate digest is taken from its newest good scan
-   in history (the last 20 recorded scans) and judged the same way, and its
+   (one that learned both digests) in history (the last 20 recorded scans) and judged the same way, and its
    own failures recorded after that scan, or with no such scan, hold until
    re-approved. Recreating it releases nothing. Any failure counts, including a pull or
    pre-update hook failure that never touched the container, so a transient
