@@ -17,7 +17,7 @@ variable. It covers operator-facing behaviour, precedence, failure semantics,
 and the migration from the former entrypoint-wrapper approach. It does not
 cover the trust gate's cosign binary pin, which is public integrity metadata
 rather than a secret (see `docs/verify-gate.md` and
-`docs/the design notes-signature-verifier.md`).
+`docs/design/decision-signature-verifier.md`).
 
 ## 2. Background
 
