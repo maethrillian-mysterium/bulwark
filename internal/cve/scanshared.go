@@ -78,3 +78,22 @@ func refMatchesFilename(ref, filename string) bool {
 	}
 	return san(ref) == strings.ToLower(base)
 }
+
+// mergeSeverity picks the severity to keep when one vulnerability ID is
+// reported more than once (OS and language results, repeated matches). It
+// keeps the most severe. SeverityUnknown sorts lowest but the gate treats it
+// as blocking, so it must outrank every known severity except Critical:
+// otherwise a later Unknown could be dropped in favour of a Low, or an
+// earlier Low could hide a later Unknown.
+func mergeSeverity(a, b Severity) Severity {
+	if a == SeverityCritical || b == SeverityCritical {
+		return SeverityCritical
+	}
+	if a == SeverityUnknown || b == SeverityUnknown {
+		return SeverityUnknown
+	}
+	if b > a {
+		return b
+	}
+	return a
+}
