@@ -219,3 +219,16 @@ func TestRestic_BackupErrorPropagates(t *testing.T) {
 		t.Error("backup error should propagate")
 	}
 }
+
+func TestRestic_SnapshotCleansTrailingSlash(t *testing.T) {
+	r, fr := newRestic(t)
+	tag := snapshotName("sonarr", r.Now())
+	inv := "restic --repo /srv/backups/repo --password-file /etc/bulwark/restic.password backup /var/lib/sonarr --tag bulwark --tag " + tag + " --json"
+	fr.On(inv, []byte(`{"message_type":"summary","snapshot_id":"abc123de"}`), nil)
+	if _, err := r.Snapshot(context.Background(), "/var/lib/sonarr/", "sonarr"); err != nil {
+		t.Fatal(err)
+	}
+	if c := fr.Calls(); len(c) != 1 || c[0] != inv {
+		t.Errorf("calls = %v", c)
+	}
+}

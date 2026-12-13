@@ -234,6 +234,7 @@ func (b *ResticBackend) List(ctx context.Context, target string) ([]Snapshot, er
 	if target == "" {
 		return nil, fmt.Errorf("restic: target path is required")
 	}
+	target = filepath.Clean(target)
 	args := append(b.repoArgs(),
 		"snapshots",
 		"--tag", labelPrefix,
