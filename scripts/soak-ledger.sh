@@ -183,6 +183,15 @@ if [ "$since_last" = 1 ]; then
   [ -n "$ledger" ] || die "--since-last-entry needs --ledger FILE"
   : >"$work/entries.tsv"
   if [ -f "$ledger" ]; then
+    # A ledger written in the other format would be read as "no entry" (md) or
+    # fail late (json), and the new entry would be appended in the wrong format.
+    first_line="$(grep -m1 -v '^[[:space:]]*$' "$ledger" || true)"
+    if [ "$format" = "md" ] && [[ "$first_line" =~ ^[[:space:]]*\{ ]]; then
+      die "$ledger looks like a json ledger (first line is a JSON object) but --format is md; use --format json, or the right ledger file"
+    fi
+    if [ "$format" = "json" ] && grep -q '^## Soak ledger entry' "$ledger"; then
+      die "$ledger looks like a markdown ledger (## Soak ledger entry) but --format is json; use --format md, or the right ledger file"
+    fi
     # One line per entry: generated, window_since, verdict class (ok|incomplete|none).
     if [ "$format" = "json" ]; then
       grep -v '^[[:space:]]*$' "$ledger" >"$work/ledger.lines" || true

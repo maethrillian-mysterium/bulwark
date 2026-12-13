@@ -1087,3 +1087,37 @@ func TestSoakLedger_StartupRecovery(t *testing.T) {
 		}
 	})
 }
+
+// --since-last-entry must not append an entry in the wrong format to a ledger
+// written in the other one.
+func TestSoakLedger_LedgerFormatMismatch(t *testing.T) {
+	script := filepath.Join(repoRoot(t), "scripts", "soak-ledger.sh")
+	mdEntry := "## Soak ledger entry 2026-12-05T00:00:00Z\n- Window since: 2026-12-01T00:00:00Z\nVERDICT: no rollback exercised yet\n"
+	jsonEntry := `{"generated":"2026-12-05T00:00:00Z","window_since":"2026-12-01T00:00:00Z","verdict":"VERDICT: no rollback exercised yet"}` + "\n"
+	cases := []struct{ name, format, content string }{
+		{"md format meets a json ledger", "md", jsonEntry},
+		{"md format meets a json ledger after blank lines", "md", "\n\n" + jsonEntry},
+		{"json format meets a md ledger", "json", mdEntry},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ledger := filepath.Join(t.TempDir(), "ledger")
+			if err := os.WriteFile(ledger, []byte(c.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dir := writeAudit(t)
+			out, code := runLedger(t, script, "--no-docker", "--data-dir", dir, "--ledger", ledger,
+				"--format", c.format, "--since-last-entry", "--since", "2026-12-01T00:00:00Z")
+			if code != 1 {
+				t.Errorf("exit %d, want 1\n%s", code, out)
+			}
+			got, err := os.ReadFile(ledger) //nolint:gosec // test-owned path
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != c.content {
+				t.Errorf("the ledger was changed:\n%s", got)
+			}
+		})
+	}
+}
