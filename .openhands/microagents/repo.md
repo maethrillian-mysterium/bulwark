@@ -44,7 +44,7 @@ work complete without proof it is green.
   `go test -race -count=1 ./...`.
 - `make lint` — `golangci-lint` (pinned `v1.64.8`; config `.golangci.yml`).
 - `make cover` — **risk-tiered** per-package coverage floors
-  (`scripts/coverage-floors.sh`; see `docs/the design notes-testing-quality-tiers.md`):
+  (`scripts/coverage-floors.sh`; see `docs/design/decision-testing-quality-tiers.md`):
   security/logic packages carry an ~85% floor, the config/notifier base tier
   `COVER_MIN=74.0`; boilerplate is excluded, not padded. Floors **ratchet up**,
   never down.

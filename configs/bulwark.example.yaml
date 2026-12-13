@@ -533,7 +533,7 @@ verify:
   signature:
     mode: block                  # off | warn | block  (default: block; no identity/key = trust no publisher)
     # Signature backend. cosign (default) shells out to a PINNED cosign binary;
-    # sigstore-go is experimental and rejected at startup (see docs/the design notes-signature-verifier.md).
+    # sigstore-go is experimental and rejected at startup (see docs/design/decision-signature-verifier.md).
     verifier: cosign
     # Keyless (Fulcio/OIDC) allowed signers. Any single match trusts the image.
     # Empty = trust no publisher: every update waits for a human pin. Listing

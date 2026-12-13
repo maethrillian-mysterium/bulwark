@@ -75,7 +75,7 @@ sec:
 	$(GOBIN)/gosec -quiet ./...
 
 # Coverage floor (blocking) — RISK-TIERED, per package. See
-# docs/the design notes-testing-quality-tiers.md. Security/logic packages carry an 85%
+# docs/design/decision-testing-quality-tiers.md. Security/logic packages carry an 85%
 # target floor, the config/configstore/notifier base tier 74%, and genuine
 # boilerplate (pkg/types, cmd/*, internal/api/ui) is excluded from the metric
 # rather than padded with hollow tests. Floors RATCHET up as behavioural tests

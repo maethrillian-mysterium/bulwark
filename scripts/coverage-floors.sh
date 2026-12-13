@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Risk-tiered, per-package coverage gate (blocking).
 #
-# Rationale (see docs/the design notes-testing-quality-tiers.md): a single global floor
+# Rationale (see docs/design/decision-testing-quality-tiers.md): a single global floor
 # lets a security package regress as long as boilerplate elsewhere props up the
 # average, and it invites hollow "line-filling" tests on struct/wiring code that
 # add a number but no assurance. Instead we hold each package to a floor sized to

@@ -242,7 +242,7 @@ func (c *Config) validateSignatureVerifier() error {
 	case sigVerifierCosign:
 		return validateCosignPin(c.Verify.Signature.Cosign)
 	case sigVerifierSigstore:
-		return fmt.Errorf("verify.signature.verifier %q is experimental and not enabled in this build; use %q (see docs/verify-gate.md and docs/the design notes-signature-verifier.md)", sigVerifierSigstore, sigVerifierCosign)
+		return fmt.Errorf("verify.signature.verifier %q is experimental and not enabled in this build; use %q (see docs/verify-gate.md and docs/design/decision-signature-verifier.md)", sigVerifierSigstore, sigVerifierCosign)
 	default:
 		return fmt.Errorf("verify.signature.verifier %q is not recognised (want %q or %q)", c.Verify.Signature.Verifier, sigVerifierCosign, sigVerifierSigstore)
 	}
