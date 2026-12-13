@@ -677,6 +677,49 @@ func TestNetDeps_StoppedDependentThatRanInBetweenDoesNotHold(t *testing.T) {
 	}
 }
 
+// The pre-stop list says running but the inspect a moment later says
+// exited (started during the pull, then crashed): the update would start it,
+// so the changed start time holds.
+func TestNetDeps_ListRunningInspectExitedAtPreStopHolds(t *testing.T) {
+	u, fd := ndFixture(false)
+	base := fd.listFn
+	fd.listFn = func(n int) []docker.Container {
+		out := base(n)
+		if n == 2 {
+			for i := range out {
+				if out[i].ID == "d-id" {
+					out[i].State = "running"
+				}
+			}
+			fd.containers["d-id"].StartedAt = time.Now()
+		}
+		return out
+	}
+	res := ndApply(u)
+	if !res.DependentsBlocked || opIndex(fd.ops, "start:new-sidecar") >= 0 {
+		t.Fatalf("outcome %s blocked=%v err %v\nops %v", res.Outcome, res.DependentsBlocked, res.Err, fd.ops)
+	}
+}
+
+// A dependent stopped at both checks but started before the repoint is
+// still started on the new parent, not left stopped.
+func TestNetDeps_DependentStartedAfterPreStopIsStarted(t *testing.T) {
+	u, fd := ndFixture(false)
+	// inspects of d-id: pre-flight (0), pre-stop (1), repoint (2)
+	fd.inspectMutate = func(id string, n int, c *docker.ContainerInspect) {
+		if id == "d-id" && n >= 2 {
+			c.Running = true
+		}
+	}
+	res := ndApply(u)
+	if res.Outcome != OutcomeApplied {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+	if opIndex(fd.ops, "start:new-sidecar") < 0 || !res.Dependents[0].Restarted {
+		t.Errorf("dependent left stopped: %v / %+v", fd.ops, res.Dependents)
+	}
+}
+
 // A running dependent with no readable start time holds (fail closed).
 func TestNetDeps_RunningDependentWithoutStartTimeHolds(t *testing.T) {
 	u, fd := ndFixture(true)

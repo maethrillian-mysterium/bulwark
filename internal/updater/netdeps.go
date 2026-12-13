@@ -418,7 +418,7 @@ func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.Containe
 			// too.
 			// A dependent stopped then and stopped now is not started by the
 			// update, whatever it did in between.
-			stillStopped := !d.wasRunning && !live.Running && !live.Restarting && c.State != "restarting"
+			stillStopped := !d.wasRunning && c.State != "running" && c.State != "restarting" && !live.Running && !live.Restarting
 			if !stillStopped && (c.State == "restarting" || live.Restarting || live.RestartCount > d.restartCount ||
 				!live.StartedAt.Equal(d.startedAt)) {
 				return fmt.Errorf("%w: %s: dependent restarted since the pre-flight (crash loop?); %s", ErrDependentsUnverifiable, d.name, unsettledWayOut)
@@ -426,7 +426,8 @@ func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.Containe
 			if reason := u.notSettled(live); reason != "" {
 				return fmt.Errorf("%w: %s: %s", ErrDependentsUnverifiable, d.name, reason)
 			}
-			d.wasRunning = d.wasRunning || c.State == "running"
+			// the live state notSettled vetted, not the list's
+			d.wasRunning = d.wasRunning || live.Running
 		} else {
 			return fmt.Errorf("%w: %s joined the network of %s since the pre-flight", ErrDependentsUnverifiable, c.Name, parent.NameWithoutSlash())
 		}
@@ -747,7 +748,7 @@ func (u *Updater) notSettled(c *docker.ContainerInspect) string {
 	if c.StartedAt.IsZero() {
 		// Fail closed: without a start time there is no telling how long
 		// it has been up.
-		return "dependent is running but its start time is unknown; " + unsettledWayOut
+		return "dependent is running but its start time is unknown; update the parent by hand"
 	}
 	if u.now().Sub(c.StartedAt) < u.stabilityWindow() {
 		return fmt.Sprintf("dependent started less than %s ago (restarts %d; crash loop?); %s", u.stabilityWindow(), c.RestartCount, unsettledWayOut)
