@@ -80,7 +80,7 @@ get public provenance). It:
 6. builds the multi-arch image into the local registry with SBOM and max-mode
    provenance (stamped with the same snapshot version string and commit date
    as the binaries), signs it by digest, runs `cosign verify` with the exact
-   identity, checks an SBOM exists for both platforms and that the image's
+   identity, checks an SBOM and a provenance attestation exist for both platforms and that the image's
    `bulwark version` is stamped;
 7. uploads `dist/` as the `release-dry-run` workflow artifact (kept 7 days).
 
@@ -221,6 +221,8 @@ Sigstore bundle format.
 | syft | v1.57.2 | `.github/actions/install-release-tools` (version and sha256) |
 | cosign | the `cosign-installer` default (v3.x) | `sigstore/cosign-installer` pin in `release.yml` |
 | Node | 22 | `release.yml`, for the web bundle |
+| BuildKit | v0.35.2, by digest | `release.yml` `driver-opts` (bumped by hand; Renovate does not see it) |
+| BuildKit SBOM scanner | docker/buildkit-syft-scanner 1.13.0, by digest | `release.yml` `sbom:` (bumped by hand) |
 
 Every action in the workflow is pinned to a full commit SHA with a version
 comment. Renovate proposes bumps. To bump GoReleaser or syft, change the

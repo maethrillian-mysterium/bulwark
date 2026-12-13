@@ -101,6 +101,6 @@ snapshot:
 # release body empty.)
 
 git:
-  # A tag with a "-" suffix (v1.0.0-rc.1) is a prerelease; a final v1.0.0 on
-  # the same commit is still selected by GORELEASER_CURRENT_TAG in the workflow.
+  # Sorts v1.0.0 above v1.0.0-rc.1 when both point at HEAD. The workflow also
+  # sets GORELEASER_CURRENT_TAG; prerelease marking comes from release.prerelease.
   prerelease_suffix: "-"
