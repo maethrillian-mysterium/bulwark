@@ -23,11 +23,11 @@ func netParent(version string, serve bool) string {
 	if serve {
 		cmd = `mkdir -p /www && echo ` + version + ` > /www/index.html && exec httpd -f -p 8080 -h /www`
 	}
-	return "FROM busybox:1.36\nCMD [\"sh\",\"-c\",\"" + strings.ReplaceAll(cmd, `"`, `\"`) + "\"]\n"
+	return "FROM " + busyboxImage + "\nCMD [\"sh\",\"-c\",\"" + strings.ReplaceAll(cmd, `"`, `\"`) + "\"]\n"
 }
 
 func netDependent(extra string) string {
-	return "FROM busybox:1.36\n" + extra +
+	return "FROM " + busyboxImage + "\n" + extra +
 		"HEALTHCHECK --interval=1s --timeout=2s --retries=1 CMD wget -q -T 2 -O /dev/null http://127.0.0.1:8080/\n" +
 		"CMD [\"sh\",\"-c\",\"exec sleep 3600\"]\n"
 }
@@ -174,7 +174,7 @@ func TestNetDeps_SharedMovingTagNeverMovesTheDependent(t *testing.T) {
 	reg := localRegistry(t)
 	ref := reg + "/bulwark-it/ndm:latest"
 	img := func(v string) string {
-		return "FROM busybox:1.36\nLABEL bulwark.it.version=" + v + "\nCMD [\"sh\",\"-c\",\"exec sleep 3600\"]\n"
+		return "FROM " + busyboxImage + "\nLABEL bulwark.it.version=" + v + "\nCMD [\"sh\",\"-c\",\"exec sleep 3600\"]\n"
 	}
 	buildAndPush(t, ref, img("v1"))
 	v1 := dockerCLI(t, "image", "inspect", "-f", "{{.Id}}", ref)
@@ -220,7 +220,7 @@ func TestNetDeps_DependentExitingOnNetworkLossIsRunningAfterUpdate(t *testing.T)
 	depImg := "bulwark-it/ndx-dep:v1"
 	buildAndPush(t, p1, netParent("v1", true))
 	buildAndPush(t, p2, netParent("v2", true))
-	buildImage(t, depImg, "FROM busybox:1.36\n"+
+	buildImage(t, depImg, "FROM "+busyboxImage+"\n"+
 		"HEALTHCHECK --interval=1s --timeout=2s --retries=1 CMD wget -q -T 2 -O /dev/null http://127.0.0.1:8080/\n"+
 		"CMD [\"sh\",\"-c\",\"while [ -e /sys/class/net/eth0 ]; do sleep 0.2; done; exit 1\"]\n")
 	rmAll(t, dep, parent)
