@@ -81,13 +81,16 @@ func TestClassifyFloating_Table(t *testing.T) {
 		wantLevel types.RiskLevel
 		wantKind  types.ChangeKind
 	}{
-		{"same version rebuild", "16", "16.4", "16.4", types.RiskSafe, types.ChangeDigest},
+		{"same version rebuild", "16", "16.4.1", "16.4.1", types.RiskSafe, types.ChangeDigest},
 		{"three-part patch under major tag", "20", "20.11.0", "20.11.1", types.RiskSafe, types.ChangePatch},
 		{"named tag never proven", "lts", "20.11.0", "20.11.1", types.RiskReview, types.ChangeDigest},
 		{"inherited base label under stable", "stable", "24.04", "24.04", types.RiskReview, types.ChangeDigest},
 		{"two-part bump under stable", "stable", "29.0", "29.1", types.RiskReview, types.ChangeDigest},
 		{"two-part bump under two-part tag", "16.3", "16.3", "16.4", types.RiskReview, types.ChangeDigest},
-		{"two-part rebuild under two-part tag", "16.3", "16.3", "16.3", types.RiskSafe, types.ChangeDigest},
+		{"two-part rebuild under two-part tag is not proven", "16.3", "16.3", "16.3", types.RiskReview, types.ChangeDigest},
+		{"vague equal labels under major tag", "2", "2", "2", types.RiskReview, types.ChangeDigest},
+		{"vague equal labels under variant tag", "3-alpine", "3", "3", types.RiskReview, types.ChangeDigest},
+		{"two-part equal labels under major tag", "16", "16.4", "16.4", types.RiskReview, types.ChangeDigest},
 		{"three-part patch under two-part tag", "3.19", "3.19.1", "3.19.2", types.RiskSafe, types.ChangePatch},
 		{"named-suffix tag rebuild", "1.2.3-stable", "1.2.3", "1.2.3", types.RiskSafe, types.ChangeDigest},
 		{"named-suffix tag moved", "1.2.3-stable", "1.2.3", "1.2.4", types.RiskReview, types.ChangeDigest},
@@ -99,7 +102,7 @@ func TestClassifyFloating_Table(t *testing.T) {
 		{"downgrade", "16", "16.4", "16.3", types.RiskReview, types.ChangeDigest},
 		{"component count change", "16", "16.4", "16.4.1", types.RiskReview, types.ChangeDigest},
 		{"prerelease suffix", "16", "16.4", "16.5-rc1", types.RiskReview, types.ChangeDigest},
-		{"same prerelease rebuild", "17", "17.0-beta1", "17.0-beta1", types.RiskSafe, types.ChangeDigest},
+		{"same prerelease rebuild", "17", "17.0.0-beta1", "17.0.0-beta1", types.RiskSafe, types.ChangeDigest},
 		{"variant suffix differs", "stable", "1.2.3-alpine", "1.2.4-debian", types.RiskReview, types.ChangeDigest},
 		{"non-numeric label", "stable", "stable", "stable", types.RiskReview, types.ChangeDigest},
 		{"tag prefix mismatch", "16", "15.3", "15.4", types.RiskReview, types.ChangeDigest},

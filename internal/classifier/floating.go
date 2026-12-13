@@ -182,6 +182,13 @@ func judgeFloating(tag string, ev *VersionEvidence) (floatingOutcome, string) {
 			}
 		}
 	}
+	// "Same version" proves a rebuild only when the label is itself precise.
+	// A label as vague as the tag ("2" on tag "2", "16" on "16") is equal on
+	// both digests while the release moves 2.1 -> 2.5, so equal vague labels
+	// prove nothing. Unlabelled-precision stays REVIEW.
+	if sameLabel(ev) && !(preciseTagRE.MatchString(strings.TrimSpace(ev.Current))) {
+		return floatingUnproven, fmt.Sprintf("Floating tag %q: image version labels (%q → %q) are equal but not a precise release (major.minor.patch), so a rebuild of the same release cannot be shown.", tag, ev.Current, ev.Available)
+	}
 	suffixOK := func(v labelVersion) bool { return v.suffix == "" || v.lsio }
 	if !suffixOK(cur) || !suffixOK(avl) {
 		if strings.TrimSpace(ev.Current) == strings.TrimSpace(ev.Available) {
@@ -209,6 +216,10 @@ func judgeFloating(tag string, ev *VersionEvidence) (floatingOutcome, string) {
 		return floatingUnproven, fmt.Sprintf("Floating tag %q moved from version %q to %q, which is not a forward patch bump.", tag, ev.Current, ev.Available)
 	}
 	return floatingPatch, fmt.Sprintf("Floating tag %q: image version moved %s → %s, a patch-only change.", tag, ev.Current, ev.Available)
+}
+
+func sameLabel(ev *VersionEvidence) bool {
+	return strings.TrimSpace(ev.Current) == strings.TrimSpace(ev.Available)
 }
 
 // applyFloating rewrites a digest-kind delta on a floating tag according to
