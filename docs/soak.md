@@ -486,7 +486,12 @@ the decision down. Look at the "Evidence gaps" lines and do exactly one of:
 
 1. **The evidence is recoverable:** fix the cause (restore the audit file from
    backup, remove the stray partial line after reading what it was, put the
-   container back) and rerun; the window is re-covered.
+   container back) and rerun; the window is re-covered. The image runs as
+   user `bulwark`, so an edit as root (`sed -i` writes a new file) can change
+   the file's owner and silently stop all auditing. Run `ls -ln` on
+   `audit.jsonl` before and after, and keep owner and mode (edit as bulwark's
+   uid, or `chown --reference` the old file's values back). Moving the
+   file aside, as in option 2, is safer than editing it.
 2. **It is not, and the window held no rollback you need to count:** check the
    container and the audit file by hand, then restart the window from now. Move
    the damaged `audit.jsonl` aside (keep it, for example `audit.jsonl.bad-<date>`
@@ -495,14 +500,32 @@ the decision down. Look at the "Evidence gaps" lines and do exactly one of:
    new ledger stating what was damaged, what you checked by hand and the date,
    and start the new ledger with `--since <now, RFC 3339>`. The window before
    that start has no complete evidence and is not counted; say so in the note.
-   If a rollback may have happened in it and cannot be shown good, the soak
-   clock restarts at the new start (see "What restarts the clock"); if you can
-   show from the container's logs and state that none did, say that instead.
+   Also change `--since` in the cron line to the same new start (or write the
+   first entry of the new ledger first): a cron run that finds a ledger holding
+   only the note has no entry to continue from, falls back to the old
+   `SOAK_START` and re-covers the window you just wrote off.
+   If the window may have held an apply or a rollback, the 28 days are not
+   consecutive and the soak clock restarts at the new start (see "What restarts
+   the clock"). The clock is bridged only if other evidence shows that the
+   window held no apply and no rollback (for example the scan history files and
+   the container's `StartedAt` and logs); the note must give that evidence.
    That call is yours, not the script's.
 3. **It is a rollback you checked by hand** (a manual restart): the rollback is
    proven only by you. Record in the note what you saw (container running,
-   healthy, on the old image) and restart the window as in 2; the clock
-   restarts only if the rollback itself was bad.
+   healthy, on the old image) and restart the ledger window as in 2, including
+   the cron `--since`. Only the ledger window restarts: leave `audit.jsonl`
+   where it is, because moving it would lose the drill and `apply.success`
+   evidence the final cumulative run needs. The clock restarts only if the
+   rollback itself was bad.
+
+**The maintainer note.** Options 2 and 3 end in a dated note at the top of the
+new ledger. It is what closes the INCOMPLETE entries for the pass criteria. It
+must give: the date; the cause (the "Evidence gaps" lines); which option you
+took; what you checked by hand and the evidence; the decision on the clock
+(restarted at which date, or bridged, with the evidence that the window held no
+apply or rollback); and the **window restart date** (the date the audit file
+was moved aside, or for option 3 the new `--since`). A note without all of
+these closes nothing.
 
 Do not edit an INCOMPLETE entry into a complete one, and do not hand-write a
 `VERDICT:` line to get a window past a gap.
@@ -596,9 +619,14 @@ Restart the clock (and note the new `SOAK_START`) when:
 
 The soak **passes** when all of these hold:
 
-1. 28 consecutive days since `SOAK_START` with no manual intervention in
-   bulwark itself (the dead-man monitor shows no gap and restarts are
-   explained).
+1. 28 consecutive days since `SOAK_START` (or since the latest restart of the
+   clock) with no manual intervention in bulwark itself (the dead-man monitor
+   shows no gap and restarts are explained). A window that was written off
+   under "When a rerun cannot clear INCOMPLETE" is uncounted. If it may have
+   held an apply or a rollback, it breaks consecutiveness and the clock starts
+   again at the window restart. If the maintainer note shows by other evidence
+   that it held neither, the note bridges it and the days before and after
+   count together.
 2. Real updates were applied (`apply.success` entries for your actual
    services, not only the drill).
 3. At least one rollback was exercised and came out good: a `[verified]`
@@ -608,18 +636,29 @@ The soak **passes** when all of these hold:
    the marker check is the evidence for data restore.
 4. No bad rollback at any point (the latest ledger verdict is not FAIL, and no
    earlier entry in the current clock period is either), and a final
-   **cumulative entry from `SOAK_START`**, recorded in `soak-cumulative.md` (run it
-   with `--ledger soak-cumulative.md` and `--since <SOAK_START>`, with the default horizon, so old
-   rollbacks are not re-judged on current state; their daily `[verified]`
-   entries are the evidence), whose verdict is not FAIL or INCOMPLETE. The
+   **cumulative entry**, recorded in `soak-cumulative.md` (run it with
+   `--ledger soak-cumulative.md`, with the default horizon, so old rollbacks
+   are not re-judged on current state; their daily `[verified]` entries are
+   the evidence), whose verdict is not FAIL or INCOMPLETE. Its `--since` is the
+   latest window restart (the date `audit.jsonl` was moved aside), or
+   `SOAK_START` only if `audit.jsonl` was never moved; the maintainer note says
+   which. From `SOAK_START` after a move, the run would compare the retained
+   container logs with the fresh audit file and stay INCOMPLETE for good. The
    daily entries must be contiguous (`--since-last-entry`), and every
-   `INCOMPLETE` daily entry must be followed by a later entry whose window
-   covers it and that is not `INCOMPLETE` (rerunning the same cron line does
-   this).
+   `INCOMPLETE` daily entry must be closed in one of two ways: by a later
+   entry whose window covers it and that is not `INCOMPLETE` (rerunning the
+   same cron line does this), or, when no rerun can clear it, by a dated
+   maintainer note under "When a rerun cannot clear INCOMPLETE" that has all
+   the fields listed there.
 5. Alerts reached you on both channels for the applied updates and for the
    rollback, with no `failed` counts you cannot explain.
 
-It **fails** on any bad rollback, and the clock restarts after the fix.
+It **fails** on any bad rollback, and the clock restarts after the fix. This
+is strict on purpose: any FAIL restarts the clock. That includes a single
+automatic restart after a rollback (for example a transient `unhealthy` at
+night): a crash after a rollback can mean the data was not restored, so the
+ledger cannot tell it from a bad rollback. Investigate it, fix what you find,
+and restart the clock; do not argue it away.
 
 ## What to send back
 
@@ -644,6 +683,9 @@ sharing.
   updater.
 - The engine check looks at the container as it is when the ledger runs, not
   at the moment of the rollback.
+- A `needs_human` startup recovery is counted as a bad rollback even if the
+  service is up now (conservative).
+- A paused container passes the engine check as running.
 - The engine check covers the updated container only. It does not check the
   network dependents (`network_mode: container:X` containers) that bulwark
   recreates with it (U09); their health is not in the ledger.
