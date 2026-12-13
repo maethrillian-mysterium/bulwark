@@ -596,6 +596,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		RestartPolicy:    origPolicy,
 		Phase:            PhaseStopping,
 		Started:          u.now(),
+		HealthTimeout:    opts.HealthTimeout,
 	}
 	for _, d := range deps {
 		entry.Dependents = append(entry.Dependents, JournalDependent{Name: d.name, ID: d.oldID, WasRunning: d.wasRunning, HealthTimeout: d.healthTimeout})

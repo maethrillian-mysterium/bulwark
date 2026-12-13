@@ -830,3 +830,36 @@ func TestRecover_FailedRollbackNamesDependents(t *testing.T) {
 		t.Fatalf("dependent restarted while the old container is down: %v", d.ops)
 	}
 }
+
+// Startup recovery waits for the restarted old container with the journaled
+// bulwark.health.timeout, not the daemon default. The daemon-wide timeout here
+// is 20ms; the entry's is 1s, so a container that never turns healthy must be
+// waited on for about a second.
+func TestRecover_StartedPhase_HonoursJournaledHealthTimeout(t *testing.T) {
+	d := crashState(t, nil)
+	d.hook = func(op string) {
+		if op == "start:old-id" {
+			d.healthByID = map[string]docker.HealthStatus{"old-id": docker.HealthStarting}
+		}
+	}
+	u := fastUpdater(d)
+	u.HealthTimeout = 20 * time.Millisecond
+	u.Journal = journalWith(JournalEntry{Phase: PhaseStarted, HealthTimeout: time.Second})
+
+	start := time.Now()
+	r := recoverOne(t, u, d)
+	if r.Action != RecoveryFailed {
+		t.Fatalf("an old container that never turns healthy must fail recovery: %s err %v", r.Action, r.Err)
+	}
+	if el := time.Since(start); el < 800*time.Millisecond {
+		t.Fatalf("recovery gave up after %v; the journaled 1s health timeout was ignored", el)
+	}
+}
+
+// A journal written before the field existed decodes to 0 (the default).
+func TestJournalEntry_HealthTimeoutBackwardCompatible(t *testing.T) {
+	var e JournalEntry
+	if err := json.Unmarshal([]byte(`{"container":"app","old_id":"o","phase":"started"}`), &e); err != nil || e.HealthTimeout != 0 {
+		t.Fatalf("err %v timeout %v", err, e.HealthTimeout)
+	}
+}

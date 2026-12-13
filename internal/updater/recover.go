@@ -327,7 +327,7 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		}
 	}
 	rollback := func(newID string, newRan bool) Recovery {
-		err := u.rollbackPreserved(e.OldID, e.Container, preserved, newID, newRan, e.SnapshotID, &r.snapDestroyed, restoreGuard, hctx, "", nil, e.RestartPolicy, 0, logger)
+		err := u.rollbackPreserved(e.OldID, e.Container, preserved, newID, newRan, e.SnapshotID, &r.snapDestroyed, restoreGuard, hctx, "", nil, e.RestartPolicy, e.HealthTimeout, logger)
 		if err != nil {
 			r.Action = RecoveryFailed
 			r.Err = fmt.Errorf("%w: %w", ErrRollbackFailed, err)
@@ -359,7 +359,7 @@ func (u *Updater) recoverEntry(e JournalEntry, byID, byName map[string]docker.Co
 		// process asked for; wait for it to settle before restarting, or
 		// the restart is a no-op on a container about to be killed.
 		res := Result{SnapshotID: e.SnapshotID}
-		u.recoverBeforeCreate(&res, insp, e.Container, errors.New("bulwark stopped mid-update"), true, e.RestartPolicy, 0, logger)
+		u.recoverBeforeCreate(&res, insp, e.Container, errors.New("bulwark stopped mid-update"), true, e.RestartPolicy, e.HealthTimeout, logger)
 		r.snapDestroyed = res.SnapshotDestroyed
 		if res.Outcome != OutcomeStopFailedRestored {
 			r.Action = RecoveryFailed
