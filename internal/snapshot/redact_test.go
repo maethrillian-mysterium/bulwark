@@ -202,7 +202,7 @@ func TestResticErrorsNeverLeakRepoCredentials(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 
 	_, errSnap := b.Snapshot(ctx, "/srv/app", "pre-update")
-	errRestore := b.Restore(ctx, "abc123")
+	errRestore := b.Restore(ctx, "abc123de")
 	errDestroy := b.Destroy(ctx, "abc123")
 	_, errList := b.List(ctx, "/srv/app")
 

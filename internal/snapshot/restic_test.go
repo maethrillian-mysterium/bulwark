@@ -93,14 +93,65 @@ func TestRestic_SnapshotNoSummaryIDFails(t *testing.T) {
 
 func TestRestic_RestoreFormsCorrectInvocation(t *testing.T) {
 	r, fr := newRestic(t)
-	invocation := "restic --repo /srv/backups/repo --password-file /etc/bulwark/restic.password restore abc123 --target / --delete"
-	fr.On(invocation, []byte(""), nil)
-	if err := r.Restore(context.Background(), "abc123"); err != nil {
+	base := "restic --repo /srv/backups/repo --password-file /etc/bulwark/restic.password "
+	lookup := base + "snapshots --json abc123de"
+	restore := base + "restore abc123de:/var/lib/sonarr --target /var/lib/sonarr --delete"
+	fr.On(lookup, []byte(`[{"id":"abc123def456","paths":["/var/lib/sonarr"],"tags":["bulwark","bulwark-x-20260501T090000Z"]}]`), nil)
+	fr.On(restore, []byte(""), nil)
+	if err := r.Restore(context.Background(), "abc123de"); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
 	calls := fr.Calls()
-	if len(calls) != 1 || calls[0] != invocation {
-		t.Errorf("expected exactly one matching call; got %v", calls)
+	if len(calls) != 2 || calls[0] != lookup || calls[1] != restore {
+		t.Errorf("unexpected calls: %v", calls)
+	}
+	for _, c := range calls {
+		if strings.Contains(c, "--target / ") {
+			t.Errorf("must never restore to /: %s", c)
+		}
+	}
+}
+
+func TestRestic_RestoreRefusesUnsafeSnapshots(t *testing.T) {
+	cases := map[string]string{
+		"untagged":    `[{"id":"abc123def456","paths":["/var/lib/sonarr"],"tags":["other"]}]`,
+		"root":        `[{"id":"abc123def456","paths":["/"],"tags":["bulwark"]}]`,
+		"relative":    `[{"id":"abc123def456","paths":["var/lib"],"tags":["bulwark"]}]`,
+		"dash":        `[{"id":"abc123def456","paths":["-rf"],"tags":["bulwark"]}]`,
+		"unclean":     `[{"id":"abc123def456","paths":["/var/lib/../.."],"tags":["bulwark"]}]`,
+		"two paths":   `[{"id":"abc123def456","paths":["/a","/b"],"tags":["bulwark"]}]`,
+		"no paths":    `[{"id":"abc123def456","paths":[],"tags":["bulwark"]}]`,
+		"empty":       `[]`,
+		"wrong id":    `[{"id":"ffffffffffff","paths":["/a"],"tags":["bulwark"]}]`,
+		"control":     `[{"id":"abc123def456","paths":["/a\nb"],"tags":["bulwark"]}]`,
+		"not json":    `oops`,
+		"two results": `[{"id":"abc123def456","paths":["/a"],"tags":["bulwark"]},{"id":"abc123de0000","paths":["/b"],"tags":["bulwark"]}]`,
+	}
+	for name, out := range cases {
+		t.Run(name, func(t *testing.T) {
+			r, fr := newRestic(t)
+			fr.On("restic --repo /srv/backups/repo --password-file /etc/bulwark/restic.password snapshots --json abc123de", []byte(out), nil)
+			if err := r.Restore(context.Background(), "abc123de"); err == nil {
+				t.Fatal("expected refusal")
+			}
+			for _, c := range fr.Calls() {
+				if strings.Contains(c, " restore ") {
+					t.Errorf("restore must not run: %s", c)
+				}
+			}
+		})
+	}
+}
+
+func TestRestic_RestoreRejectsNonHexID(t *testing.T) {
+	r, fr := newRestic(t)
+	for _, id := range []string{"latest", "--help", "abc123de:/etc", "ABC123DE", "abc"} {
+		if err := r.Restore(context.Background(), id); err == nil {
+			t.Errorf("id %q should be refused", id)
+		}
+	}
+	if len(fr.Calls()) != 0 {
+		t.Errorf("no restic call expected, got %v", fr.Calls())
 	}
 }
 
