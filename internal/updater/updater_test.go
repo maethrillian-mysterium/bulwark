@@ -308,6 +308,7 @@ func sampleInspect(id, name, image string) *docker.ContainerInspect {
 		Image:           "sha256:old-" + id,
 		ImageRef:        image,
 		Running:         true,
+		StartedAt:       time.Now().Add(-time.Hour), // settled: up longer than the stability window
 		Health:          docker.HealthNone,
 		Config:          json.RawMessage(`{"Image":"` + image + `","Env":["TZ=UTC"]}`),
 		HostConfig:      json.RawMessage(`{"Binds":["/data:/data"]}`),

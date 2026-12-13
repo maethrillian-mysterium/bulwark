@@ -416,8 +416,11 @@ func (u *Updater) checkDependentSet(ctx context.Context, parent *docker.Containe
 			// A manual or tool-driven restart (autoheal, compose up) resets
 			// RestartCount to 0, so a changed start time counts as a restart
 			// too.
-			if c.State == "restarting" || live.Restarting || live.RestartCount > d.restartCount ||
-				!live.StartedAt.Equal(d.startedAt) {
+			// A dependent stopped then and stopped now is not started by the
+			// update, whatever it did in between.
+			stillStopped := !d.wasRunning && !live.Running && !live.Restarting && c.State != "restarting"
+			if !stillStopped && (c.State == "restarting" || live.Restarting || live.RestartCount > d.restartCount ||
+				!live.StartedAt.Equal(d.startedAt)) {
 				return fmt.Errorf("%w: %s: dependent restarted since the pre-flight (crash loop?); %s", ErrDependentsUnverifiable, d.name, unsettledWayOut)
 			}
 			if reason := u.notSettled(live); reason != "" {
@@ -723,7 +726,7 @@ func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*ne
 // unsettledWayOut ends every not-settled hold: the hold clears on its own
 // once the dependent is stable, except when the parent's current version is
 // what breaks it, which only a manual update of the parent can fix.
-const unsettledWayOut = "the update waits until it is stable; if it fails because of the parent itself, update the parent by hand"
+const unsettledWayOut = "held until it is stable; if the parent breaks it, update the parent by hand"
 
 // notSettled returns why a running dependent cannot pass the health wait's
 // checks right now, or "" when it can. The health wait fails a dependent
@@ -741,11 +744,16 @@ func (u *Updater) notSettled(c *docker.ContainerInspect) string {
 	if !c.Running {
 		return ""
 	}
-	if !c.StartedAt.IsZero() && u.now().Sub(c.StartedAt) < u.stabilityWindow() {
-		return fmt.Sprintf("dependent started less than %s ago (restart count %d; crash loop?); %s", u.stabilityWindow(), c.RestartCount, unsettledWayOut)
+	if c.StartedAt.IsZero() {
+		// Fail closed: without a start time there is no telling how long
+		// it has been up.
+		return "dependent is running but its start time is unknown; " + unsettledWayOut
+	}
+	if u.now().Sub(c.StartedAt) < u.stabilityWindow() {
+		return fmt.Sprintf("dependent started less than %s ago (restarts %d; crash loop?); %s", u.stabilityWindow(), c.RestartCount, unsettledWayOut)
 	}
 	if c.Health != docker.HealthNone && c.Health != docker.HealthHealthy {
-		return fmt.Sprintf("dependent's health check is %s, not healthy; %s", c.Health, unsettledWayOut)
+		return fmt.Sprintf("dependent's health check is %s; %s, or fix its health check", c.Health, unsettledWayOut)
 	}
 	return ""
 }

@@ -542,7 +542,10 @@ func TestNetDeps_StartWindowUsesUpdaterClock(t *testing.T) {
 	started := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	fd.containers["d-id"].StartedAt = started
 	u.Now = func() time.Time { return started.Add(10 * time.Second) }
-	if res := ndApply(u); !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "started less than") {
+	// bounded: without the fix the frozen clock would stall the health wait
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if res := u.ApplyWithOptions(ctx, "p-id", ndTarget, ApplyOptions{}); !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "started less than") {
 		t.Fatalf("outcome %s blocked=%v err %v", res.Outcome, res.DependentsBlocked, res.Err)
 	}
 }
@@ -642,19 +645,44 @@ func TestNetDeps_ImageMovedByPullFailsAndRollsBack(t *testing.T) {
 }
 
 // A dependent started during the pull must not be left stopped.
-func TestNetDeps_DependentStartedDuringPullIsStarted(t *testing.T) {
+func TestNetDeps_DependentStartedDuringPullHolds(t *testing.T) {
 	u, fd := ndFixture(false)
 	fd.hook = func(op string) {
 		if op == "list" && fd.listCalls == 2 {
 			fd.containers["d-id"].Running = true
+			fd.containers["d-id"].StartedAt = time.Now()
 		}
 	}
 	res := ndApply(u)
-	if res.Outcome != OutcomeApplied {
-		t.Fatalf("outcome %s err %v", res.Outcome, res.Err)
+	if !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "restarted since the pre-flight") {
+		t.Fatalf("outcome %s blocked=%v err %v", res.Outcome, res.DependentsBlocked, res.Err)
 	}
-	if opIndex(fd.ops, "start:new-sidecar") < 0 || !res.Dependents[0].Restarted {
-		t.Errorf("dependent left stopped: %v / %+v", fd.ops, res.Dependents)
+	if opIndex(fd.ops, "stop:p-id") >= 0 {
+		t.Errorf("parent stopped: %v", fd.ops)
+	}
+}
+
+// A dependent stopped at the pre-flight and stopped again at the pre-stop
+// re-check is not started by the update, whatever it did in between: no hold.
+func TestNetDeps_StoppedDependentThatRanInBetweenDoesNotHold(t *testing.T) {
+	u, fd := ndFixture(false)
+	fd.hook = func(op string) {
+		if op == "list" && fd.listCalls == 2 {
+			fd.containers["d-id"].StartedAt = time.Now().Add(-time.Minute)
+			fd.containers["d-id"].RestartCount = 2
+		}
+	}
+	if res := ndApply(u); res.Outcome != OutcomeApplied {
+		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
+	}
+}
+
+// A running dependent with no readable start time holds (fail closed).
+func TestNetDeps_RunningDependentWithoutStartTimeHolds(t *testing.T) {
+	u, fd := ndFixture(true)
+	fd.containers["d-id"].StartedAt = time.Time{}
+	if res := ndApply(u); !res.DependentsBlocked || !strings.Contains(res.Err.Error(), "start time is unknown") {
+		t.Fatalf("outcome %s blocked=%v err %v", res.Outcome, res.DependentsBlocked, res.Err)
 	}
 }
 
