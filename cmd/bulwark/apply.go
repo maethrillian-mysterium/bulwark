@@ -186,8 +186,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 	// why; they are remembered (rememberHolds) so a later cycle where the
 	// container's scan errors keeps holding (erroredScanHold).
 	// evalStart bounds what this phase may clear: a hold another process
-	// records after it is newer than this evaluation and survives.
-	evalStart := time.Now().UTC()
+	// records after it is newer than this evaluation and survives. The
+	// evaluation starts with the scan whose results it judges.
+	evalStart := scanStartFrom(ctx)
 	// judged are the containers this phase reached a definite verdict on
 	// that is not a hold (no update, monitor-only, BREAKING, REVIEW awaiting
 	// approval, rejected, cooldown, unsigned SAFE, applied). Only they clear
@@ -338,35 +339,14 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		}
 		candidates = append(candidates, c)
 	}
-	// An incomplete scan in a held compose project, or depending on a held
-	// container, would have been stack-skipped had its scan succeeded, and
-	// that skip would hold its own depends-on dependents: hold it live (to a
-	// fixed point), so a chain does not apply around it. It is not recorded:
-	// what holds it is live or remembered on its own.
-	incompleteProj := make(map[string]string) // not held: name -> project
-	for changed := true; changed; {
-		changed = false
-		for _, r := range ordered {
-			name := r.Container.Name
-			if !incompleteScan(r) || r.MonitorOnly || r.HoldOnly || heldNames[name] {
-				continue
-			}
-			project := r.Container.ComposeProject()
-			_, held := heldStacks[project]
-			held = held && project != ""
-			for _, dep := range r.Dependencies {
-				held = held || heldNames[dep]
-			}
-			if held {
-				logger.Info("apply: incomplete scan behind a held peer holds its dependents", "container", name, "project", project, "dry_run", rec.dryRun)
-				markHeld(project, name)
-				changed = true
-			}
-		}
-	}
+	// An unheld incomplete scan holds no project, but had its scan
+	// succeeded it would have been stack-skipped behind a held or failed
+	// peer, and that skip would hold its own depends-on dependents: phase 2
+	// treats it as not clean then (incompleteUnclean).
+	incompleteByName := make(map[string]scanner.Result)
 	for _, r := range ordered {
 		if incompleteScan(r) && !r.MonitorOnly && !r.HoldOnly && !heldNames[r.Container.Name] {
-			incompleteProj[r.Container.Name] = r.Container.ComposeProject()
+			incompleteByName[r.Container.Name] = r
 		}
 	}
 
@@ -391,10 +371,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		}
 		for _, dep := range depPeers {
 			doc, ok := out[dep]
-			// An incomplete scan in a project that failed earlier in this
-			// cycle would have been stack-skipped: not clean either.
-			_, depFailed := failedStacks[incompleteProj[dep]]
-			depFailed = depFailed && incompleteProj[dep] != ""
+			// An incomplete scan behind a failure earlier in this cycle
+			// would have been stack-skipped: not clean either.
+			depFailed := !ok && incompleteUnclean(dep, incompleteByName, out, heldNames, heldStacks, failedStacks, map[string]bool{})
 			if (ok && !doc.Success) || (!ok && (heldNames[dep] || depFailed)) {
 				out[r.Container.Name] = applyOutcome{StackSkipped: true, StackPeer: dep, OldImage: r.Container.Image, NewImage: r.Reference.String()}
 				detail := fmt.Sprintf("bulwark.depends-on: dependency %q did not apply cleanly earlier in this cycle", dep)
@@ -497,17 +476,15 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 				remembered[c.r.Container.Name] = true
 			}
 		}
-		for changed := true; changed; {
-			changed = false
-			for _, c := range candidates {
-				oc, ok := out[c.r.Container.Name]
-				if !ok || !oc.StackSkipped || remembered[c.r.Container.Name] || !remembered[oc.StackPeer] {
-					continue
-				}
-				remember(c.r, c.project, "stack-skipped", fmt.Sprintf("stack-skipped behind %q", oc.StackPeer))
-				remembered[c.r.Container.Name] = true
-				changed = true
+		// One pass in candidate order is enough: a skip names a peer that
+		// was either held before phase 2 or decided earlier in it.
+		for _, c := range candidates {
+			oc, ok := out[c.r.Container.Name]
+			if !ok || !oc.StackSkipped || remembered[c.r.Container.Name] || !remembered[oc.StackPeer] {
+				continue
 			}
+			remember(c.r, c.project, "stack-skipped", fmt.Sprintf("stack-skipped behind %q", oc.StackPeer))
+			remembered[c.r.Container.Name] = true
 		}
 		for _, c := range candidates {
 			if oc, ok := out[c.r.Container.Name]; ok && oc.Success {
@@ -1091,6 +1068,22 @@ func erroredScanHold(r scanner.Result, st *store.Store, gate *verify.Gate, hist 
 	return ""
 }
 
+type scanStartKey struct{}
+
+// withScanStart records when the scan whose results an apply phase judges
+// started (wall clock), so the phase never clears a hold recorded after it.
+func withScanStart(ctx context.Context, t time.Time) context.Context {
+	return context.WithValue(ctx, scanStartKey{}, t.UTC())
+}
+
+// scanStartFrom returns the scan start recorded in ctx, or now.
+func scanStartFrom(ctx context.Context) time.Time {
+	if t, ok := ctx.Value(scanStartKey{}).(time.Time); ok && !t.IsZero() {
+		return t
+	}
+	return time.Now().UTC()
+}
+
 // rememberHolds records an apply phase's holds in the stack-hold memory (not
 // in dry-run) and clears the containers in cleared whose record is older than
 // clearBefore (a hold another process recorded meanwhile survives). The
@@ -1106,18 +1099,46 @@ func rememberHolds(st *store.Store, holds []store.StackHoldRecord, cleared []sto
 	for i := range holds {
 		holds[i].HeldAt = now
 	}
-	if err := st.UpdateStackHolds(holds, cleared, clearBefore); err != nil {
+	// Holds an earlier write could not record go along (with their own
+	// time), unless this phase cleared them, so a write that works again
+	// persists them before a restart can lose them.
+	pending := store.ApplyStackHolds(unrecordedHolds.all(st), nil, cleared, clearBefore)
+	write := append(pending, holds...) // this phase's holds replace pending ones
+	if err := st.UpdateStackHolds(write, cleared, clearBefore); err != nil {
 		logger.Error("apply: could not record stack holds; holds are kept in memory for this process only", "err", err, "held", len(holds))
 		unrecordedHolds.update(st, holds, cleared, clearBefore)
 		return
 	}
-	// Written: the file now speaks for these containers.
-	var written []store.StackHoldRef
-	for _, h := range holds {
-		written = append(written, store.StackHoldRef{ContainerID: h.ContainerID, ContainerName: h.ContainerName, ComposeProject: h.ComposeProject})
+	unrecordedHolds.forget(st) // the file now holds all of them
+}
+
+// incompleteUnclean reports whether name, an unheld incomplete scan
+// (incomplete), would not have applied cleanly this cycle had its scan
+// succeeded: its compose project is held or failed earlier in phase 2, or
+// one of its depends-on dependencies did not apply cleanly, is held, or is
+// itself such an incomplete scan.
+func incompleteUnclean(name string, incomplete map[string]scanner.Result, out map[string]applyOutcome, held map[string]bool, heldStacks, failedStacks map[string]string, seen map[string]bool) bool {
+	r, ok := incomplete[name]
+	if !ok || seen[name] {
+		return false
 	}
-	unrecordedHolds.update(st, nil, written, now.Add(time.Nanosecond))
-	unrecordedHolds.update(st, nil, cleared, clearBefore)
+	seen[name] = true
+	if p := r.Container.ComposeProject(); p != "" {
+		_, isHeld := heldStacks[p]
+		_, failed := failedStacks[p]
+		if isHeld || failed {
+			return true
+		}
+	}
+	for _, dep := range r.Dependencies {
+		if doc, ok := out[dep]; ok && !doc.Success {
+			return true
+		}
+		if held[dep] || incompleteUnclean(dep, incomplete, out, held, heldStacks, failedStacks, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 // incompleteScan reports whether r's scan ran but learned too little to
@@ -1168,6 +1189,20 @@ func (b *holdBackstop) forContainer(st *store.Store, id, name, project string) [
 		}
 	}
 	return out
+}
+
+// all returns every unrecorded hold of st's data dir.
+func (b *holdBackstop) all(st *store.Store) []store.StackHoldRecord {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]store.StackHoldRecord(nil), b.recs[holdKey(st)]...)
+}
+
+// forget drops st's unrecorded holds once they are written.
+func (b *holdBackstop) forget(st *store.Store) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.recs, holdKey(st))
 }
 
 // reset forgets every in-process hold (tests: simulates a restart).

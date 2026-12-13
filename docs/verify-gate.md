@@ -138,9 +138,10 @@ behind one of those or behind a container held from this memory. In a later cycl
 where such a container's scan errors, or succeeds without learning both its
 running and its registry digest, it keeps holding its compose project and its
 `bulwark.depends-on` dependents, whatever changed since (a new approval, a
-fixed label). Such an incomplete scan in a compose project held or failed
-this cycle, or depending on a held container, also holds its own
-`bulwark.depends-on` dependents, as the stack-skip it would have had would.
+fixed label). An incomplete scan that would have been stack-skipped this
+cycle (its compose project held or failed, or a dependency held, failed or
+itself such a scan, to any depth) also holds its own `bulwark.depends-on`
+dependents, as that stack-skip would have.
 
 A record is cleared only by a cycle that reaches a definite verdict on the
 container that is not a hold: no update (both digests known), BREAKING,
@@ -152,17 +153,19 @@ no blocking vulnerability scan, a signature check that errored, an apply
 cancelled before it ran) and a skipped
 container (excluded, opted out, crash-looping) keep the record as it is. A
 crash-looping container holds its stack live for as long as it crash-loops,
-and neither it nor a skip behind it is recorded (a skip behind a failure this
-cycle is not recorded either: the failure memory holds the failed one). A record matches the
+and neither it nor a skip behind it is recorded (nor is a skip behind a
+failure this cycle, which the failure memory covers, or behind an unselected
+peer of a per-image trigger, which holds live). A record matches the
 container's ID, or its name in the same compose project, so recreating it
 releases nothing. Writers in different processes serialise on
-`stack-holds.lock`, and a clear never drops a hold recorded after its own
-evaluation started. An unreadable or damaged file holds every container whose
+`stack-holds.lock`, and a clear never drops a hold recorded after the scan
+it judges started. An unreadable or damaged file holds every container whose
 scan errors or misses a digest (an image without a registry digest, too) and
 is never overwritten; restore or delete it after review
 (deleting it releases every remembered hold). A record that cannot be written
-is held in memory until a later write succeeds or the process exits, which
-for a one-shot `scan --apply` is the end of that run. A container that was
+is held in memory and written by the next write that succeeds; until then it
+lasts until the process exits, which for a one-shot `scan --apply` is the
+end of that run. A container that was
 held and whose registry lookup now always fails (a locally built image)
 therefore keeps its stack and its dependents held until the lookup works
 again, until it is recreated in another compose project, or until the file is

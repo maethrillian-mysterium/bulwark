@@ -13,6 +13,7 @@ import (
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/updater"
@@ -86,6 +87,14 @@ func TestU10o_ErroredScanKeepsNonFailureHold(t *testing.T) {
 			}
 			if sub := withPeerHolds(results[1:], results, st, scanGate()); len(sub) != 2 {
 				t.Fatalf("a per-image trigger for db must carry the held app along, got %d", len(sub))
+			}
+			// End to end, from the file alone: the subset still skips db.
+			unrecordedHolds.reset()
+			sub := withFailedHolds(results[1:], results, st, scanGate())
+			_, stub3 := stackFixture(tc.labels)
+			out3 := applyEligibleUpdates(context.Background(), sub, &updater.Updater{Docker: stub3, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+			if oc := out3["db"]; !oc.StackSkipped || oc.StackPeer != "app" || len(stub3.pullOrder) != 0 {
+				t.Fatalf("urgent subset: db must stay behind app, got %+v pulls %v", out3, stub3.pullOrder)
 			}
 		})
 	}
@@ -747,4 +756,116 @@ func TestU10o_SkipBehindMemoryHoldIsRecorded(t *testing.T) {
 	if holds, err := st.StackHoldsForContainer("db-id", "db", "media"); err != nil || len(holds) != 1 {
 		t.Fatalf("db's skip behind a memory hold must be recorded, got %v %v", holds, err)
 	}
+}
+
+// Review round 5, major 1: a hold kept only in memory (its write failed) is
+// written once writes work again, so a restart after that keeps it.
+func TestU10o_BackstopHoldPersistedWhenWritesRecover(t *testing.T) {
+	st := openStore(t)
+	lock := filepath.Join(st.DataDir, "stack-holds.lock")
+	if err := os.Mkdir(lock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	holdApp(t, st)
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	for cycle := 2; cycle <= 3; cycle++ {
+		if cycle == 3 {
+			unrecordedHolds.reset() // restart
+		}
+		results, stub := stackFixture(nil)
+		results = erroredApp(results)
+		out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+		if oc := out["db"]; !oc.StackSkipped || oc.StackPeer != "app" || len(stub.pullOrder) != 0 {
+			t.Fatalf("cycle %d: db must stay behind app, got %+v pulls %v", cycle, out, stub.pullOrder)
+		}
+	}
+}
+
+// Review round 5, minor 1: the phase clears nothing recorded after the scan
+// it judges started, even if that was before the phase itself.
+func TestU10o_ClearBoundIsScanStart(t *testing.T) {
+	st := openStore(t)
+	scanStart := time.Now().UTC().Add(-10 * time.Second)
+	if err := st.UpdateStackHolds([]store.StackHoldRecord{{ContainerID: "app-id", ContainerName: "app", ComposeProject: "media", Reason: "other process", HeldAt: scanStart.Add(time.Second)}}, nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	results, stub := stackFixture(nil)
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(withScanStart(context.Background(), scanStart), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if !out["app"].Success {
+		t.Fatalf("app must apply, got %+v", out)
+	}
+	if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 1 {
+		t.Fatalf("a hold recorded after the scan started must survive, got %v %v", holds, err)
+	}
+}
+
+// standalone returns a pinned-able standalone result with an update.
+func standalone(stub *stubUpdaterDocker, name string, deps ...string) scanner.Result {
+	stub.containers[name+"-id"] = sampleUpdaterInspect(name+"-id", name, "example.com/"+name+":1")
+	r := scanner.Result{
+		Container:      docker.Container{ID: name + "-id", Name: name, Image: "example.com/" + name + ":1", Labels: map[string]string{}},
+		LocalDigest:    "sha256:old",
+		RegistryDigest: "sha256:new",
+		Assessment:     &types.RiskAssessment{Level: types.RiskSafe},
+		Dependencies:   deps,
+	}
+	r.Reference, _ = registry.Parse(r.Container.Image)
+	return r
+}
+
+// Review round 5, minor 2 and t1/t2: chains through incomplete scans of any
+// depth and order: behind a held container (no project), and behind a
+// failure earlier in the cycle.
+func TestU10o_DeepChainsThroughIncompleteScans(t *testing.T) {
+	t.Run("behind a held container, out of order", func(t *testing.T) {
+		st := openStore(t)
+		_, stub := stackFixture(nil)
+		x1, x2 := standalone(stub, "x1", "h"), standalone(stub, "x2", "x1")
+		erroredAt(&x1)
+		erroredAt(&x2)
+		// Scan order puts every dependent first.
+		results := []scanner.Result{standalone(stub, "d", "x2"), x2, x1, standalone(stub, "h")}
+		pinResults(t, st, results)
+		out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), vulnGate("/h:"), api.NewMetrics(), nil)
+		if !out["h"].Blocked {
+			t.Fatalf("test setup: h must be held, got %+v", out)
+		}
+		if oc := out["d"]; !oc.StackSkipped || oc.StackPeer != "x2" || len(stub.pullOrder) != 0 {
+			t.Fatalf("d must stay behind x2 -> x1 -> h, got %+v pulls %v", out, stub.pullOrder)
+		}
+	})
+	t.Run("behind a memory hold with no outcome", func(t *testing.T) {
+		st := openStore(t)
+		_, stub := stackFixture(nil)
+		h, x1 := standalone(stub, "h"), standalone(stub, "x1", "h")
+		erroredAt(&h)
+		erroredAt(&x1)
+		seedHold(t, st, "h-id", "h", "")
+		results := []scanner.Result{standalone(stub, "d", "x1"), x1, h}
+		pinResults(t, st, results)
+		out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+		if oc := out["d"]; !oc.StackSkipped || oc.StackPeer != "x1" || len(stub.pullOrder) != 0 {
+			t.Fatalf("d must stay behind x1 -> memory-held h, got %+v pulls %v", out, stub.pullOrder)
+		}
+	})
+	t.Run("behind a failure", func(t *testing.T) {
+		st := openStore(t)
+		results, stub := stackFixture(nil)
+		erroredAt(&results[1]) // db in media; app's apply fails
+		y := standalone(stub, "y", "db")
+		erroredAt(&y)
+		results = append(results, y, standalone(stub, "d", "y"))
+		pinResults(t, st, results)
+		stub.failPull = true
+		out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+		if out["app"].Success || out["app"].StackSkipped {
+			t.Fatalf("test setup: app must fail, got %+v", out)
+		}
+		if oc := out["d"]; !oc.StackSkipped || oc.StackPeer != "y" {
+			t.Fatalf("d must stay behind y -> db -> failed media, got %+v", out)
+		}
+	})
 }
