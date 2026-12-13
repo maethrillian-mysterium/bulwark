@@ -869,3 +869,20 @@ func TestU10o_DeepChainsThroughIncompleteScans(t *testing.T) {
 		}
 	})
 }
+
+// Merge with U10i: bulwark's own container is held without holding its
+// project, so it is never recorded either (its errored scan must not start
+// holding its peers).
+func TestU10o_SelfHoldIsNotRecorded(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	pinResults(t, st, results)
+	upd := &updater.Updater{Docker: stub, Logger: quietLogger(), SelfID: "app-id"}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if !out["app"].Blocked || !out["db"].Success {
+		t.Fatalf("app (self) held, db applied, got %+v", out)
+	}
+	if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 0 {
+		t.Fatalf("the self hold must not be recorded, got %v %v", holds, err)
+	}
+}

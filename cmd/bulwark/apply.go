@@ -488,7 +488,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			remembered[name] = true
 		}
 		for _, c := range candidates {
-			if oc, ok := out[c.r.Container.Name]; ok && oc.Blocked && !oc.Success && !remembered[c.r.Container.Name] {
+			// Held before phase 2 (c.held) is remembered already, or is not a
+			// stack hold at all (bulwark's own container).
+			if oc, ok := out[c.r.Container.Name]; ok && c.held == nil && oc.Blocked && !oc.Success && !remembered[c.r.Container.Name] {
 				remember(c.r, c.project, "apply-refused", oc.HoldReason)
 				remembered[c.r.Container.Name] = true
 			}
