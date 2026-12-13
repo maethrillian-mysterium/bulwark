@@ -646,7 +646,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		// context, a daemon error): the old container can be down. Restart
 		// it and confirm it runs. The data was not touched by the new image,
 		// so the snapshot is not needed; destroy it so it doesn't leak.
-		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("stop old: %w", err), true, origPolicy, logger)
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("stop old: %w", err), true, origPolicy, opts.HealthTimeout, logger)
 		return res
 	}
 
@@ -656,14 +656,14 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// that would run the old container beside the new one on the same data.
 	// Every path that starts it again puts the policy back.
 	if err := u.setRestartPolicy(ctx, insp.ID, origPolicy, docker.RestartPolicyNone); err != nil {
-		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("clear restart policy %q of the stopped old container: %w", origPolicy.Name, err), false, origPolicy, logger) // the clear may have applied with its response lost; putting it back is idempotent
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("clear restart policy %q of the stopped old container: %w", origPolicy.Name, err), false, origPolicy, opts.HealthTimeout, logger) // the clear may have applied with its response lost; putting it back is idempotent
 		return res
 	}
 
 	// --- 4. Rename old to preserve it for rollback -------------------------
 	preservedName := originalName + PreservedSuffix
 	if err := u.Docker.RenameContainer(ctx, insp.ID, preservedName); err != nil {
-		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("rename old: %w", err), false, origPolicy, logger)
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("rename old: %w", err), false, origPolicy, opts.HealthTimeout, logger)
 		return res
 	}
 	_ = advance(PhaseRecreating) // a stale "stopping" only makes recovery more careful
@@ -687,7 +687,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 			}
 		}
 		scancel()
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, strayID, false, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, strayID, false, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, opts.HealthTimeout, logger)
 		finishRollback(&res, fmt.Errorf("create new: %w", err), rbErr)
 		return res
 	}
@@ -701,12 +701,12 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// Fatal: recovery must know the new container may have written to the
 	// data, or it would destroy the snapshot instead of restoring it.
 	if err := advance(PhaseStarted); err != nil {
-		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, false, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, false, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, opts.HealthTimeout, logger)
 		finishRollback(&res, fmt.Errorf("journal: %w", err), rbErr)
 		return res
 	}
 	if err := u.Docker.StartContainer(ctx, newID); err != nil {
-		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, opts.HealthTimeout, logger)
 		finishRollback(&res, fmt.Errorf("start new: %w", err), rbErr)
 		return res
 	}
@@ -724,7 +724,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		if healthErr != nil {
 			cause = fmt.Errorf("health: %w", healthErr)
 		}
-		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, opts.HealthTimeout, logger)
 		finishRollback(&res, cause, rbErr)
 		return res
 	}
@@ -736,7 +736,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// dependents already moved to the new container.
 	if len(deps) > 0 {
 		if err := advance(PhaseRepointing); err != nil {
-			rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+			rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, opts.HealthTimeout, logger)
 			finishRollback(&res, fmt.Errorf("journal: %w", err), rbErr)
 			return res
 		}
@@ -744,7 +744,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	results, late, cause, undoErr := u.repointDependents(ctx, insp, deps, newID, logger)
 	if cause != nil {
 		deps = append(deps, late...) // restarted after the rollback if running
-		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
+		rbErr := u.rollbackWithStrays(insp, deps, originalName, preservedName, newID, true, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, opts.HealthTimeout, logger)
 		finishRollback(&res, cause, joinRollbackErrs(undoErr, rbErr))
 		return res
 	}
@@ -884,7 +884,7 @@ func finishRollback(res *Result, cause, rbErr error) {
 //     acknowledged;
 //  4. only then destroys the snapshot, which nothing has written past, so a
 //     slow destroy cannot delay the restart.
-func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect, name string, cause error, stopFailed bool, policy docker.RestartPolicy, logger *slog.Logger) {
+func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect, name string, cause error, stopFailed bool, policy docker.RestartPolicy, healthTimeout time.Duration, logger *slog.Logger) {
 	ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout()+u.stopSettleWindow(old))
 	defer cancel()
 	logger.Warn("updater: could not take old container out of service; restarting it",
@@ -912,7 +912,7 @@ func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect,
 		// Running is not recovered: the restarted old container must also
 		// pass the health rule of a normal update (own deadline). The data
 		// was never touched, so the snapshot is destroyed either way.
-		err = u.confirmOldHealthy(name, old.ID, logger)
+		err = u.confirmOldHealthy(name, old.ID, healthTimeout, logger)
 	}
 	u.tryDestroySnapshot(ctx, res, logger)
 	if err != nil {
@@ -1025,7 +1025,7 @@ func (u *Updater) startAndConfirm(ctx context.Context, id string) error {
 // window. A restart that "runs" at the first inspect but then crash-loops or
 // turns unhealthy must not be reported as a clean rollback. The container is
 // left as it is on failure: never stopped again.
-func (u *Updater) confirmOldHealthy(name, id string, logger *slog.Logger) error {
+func (u *Updater) confirmOldHealthy(name, id string, healthTimeout time.Duration, logger *slog.Logger) error {
 	ictx, icancel := context.WithTimeout(context.Background(), recoveryTimeout)
 	insp, err := u.Docker.InspectContainer(ictx, id)
 	icancel()
@@ -1035,12 +1035,9 @@ func (u *Updater) confirmOldHealthy(name, id string, logger *slog.Logger) error 
 	if insp == nil {
 		return fmt.Errorf("old container %s restarted but is gone", name)
 	}
-	var cc struct {
-		Labels map[string]string `json:"Labels"`
-	}
-	_ = json.Unmarshal(insp.Config, &cc)
-	override := docker.ParseLabels(docker.OperatorLabels(cc.Labels, nil).Labels).HealthTimeout
-	override = u.coverFirstProbe(name, insp, override, logger)
+	// The forward path's timeout, not a fresh read of the labels: an
+	// image-baked bulwark.health.timeout must not stretch the rollback wait.
+	override := u.coverFirstProbe(name, insp, healthTimeout, logger)
 	grace, _ := insp.HealthcheckStartPeriod()
 	ctx, cancel := context.WithTimeout(context.Background(), u.healthBudget(grace, override))
 	defer cancel()
@@ -1141,7 +1138,7 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 // newRan false: none was created, or it was never started), which sets *snapshotDestroyed. After a clean restore it is
 // KEPT, untracked: nothing destroys or retains it, so image cleanup pins the
 // image it needs (see pinKeptSnapshotImage).
-func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID string, newRan bool, snapshotID string, snapshotDestroyed *bool, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, policy docker.RestartPolicy, logger *slog.Logger) error {
+func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID string, newRan bool, snapshotID string, snapshotDestroyed *bool, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, policy docker.RestartPolicy, healthTimeout time.Duration, logger *slog.Logger) error {
 	logger.Warn("updater: rolling back", "container", originalName, "old_id", oldID, "new_id", newID, "snapshot", snapshotID)
 
 	var rbErrs []error
@@ -1241,7 +1238,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID st
 				// Running at one inspect is not a recovered service: wait
 				// for health like a normal update would. Left as it is on
 				// failure; the snapshot is kept then.
-				if herr := u.confirmOldHealthy(runningAs, oldID, logger); herr != nil {
+				if herr := u.confirmOldHealthy(runningAs, oldID, healthTimeout, logger); herr != nil {
 					fail("%w", herr)
 					healthBad = true
 				}

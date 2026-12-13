@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/ranklancer/bulwark/internal/docker"
 )
@@ -122,4 +123,29 @@ func countOps(ops []string, op string) int {
 		}
 	}
 	return n
+}
+
+// The rollback's wait for the restarted old container is bounded by the
+// forward path's health timeout, not by a bulwark.health.timeout baked into
+// the container's image labels (up to 1h).
+func TestRollback_OldHealthWaitIgnoresBakedHealthTimeoutLabel(t *testing.T) {
+	d := newOutcomeDocker()
+	old := d.containers["old-id"]
+	old.Config = []byte(`{"Image":"ghcr.io/owner/app:1.0","Labels":{"bulwark.health.timeout":"1h"}}`)
+	d.failurePoints["start:new-app"] = errors.New("boom")
+	d.hook = func(op string) {
+		if op == "start:old-id" {
+			d.healthByID = map[string]docker.HealthStatus{"old-id": docker.HealthStarting}
+		}
+	}
+	done := make(chan Result, 1)
+	go func() {
+		done <- fastUpdater(d).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	}()
+	select {
+	case res := <-done:
+		assertOutcome(t, res, OutcomeRollbackFailed)
+	case <-time.After(10 * time.Second):
+		t.Fatal("rollback waited on the image-baked health timeout label")
+	}
 }
