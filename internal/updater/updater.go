@@ -870,6 +870,10 @@ func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect,
 			res.Err = fmt.Errorf("%w; %w: old container %s is running but %w, so it will not come back after a daemon restart", cause, ErrRollbackFailed, name, perr)
 			return
 		}
+		// Running is not recovered: the restarted old container must also
+		// pass the health rule of a normal update (own deadline). The data
+		// was never touched, so the snapshot is destroyed either way.
+		err = u.confirmOldHealthy(name, old.ID, logger)
 	}
 	u.tryDestroySnapshot(ctx, res, logger)
 	if err != nil {
@@ -972,6 +976,41 @@ func (u *Updater) startAndConfirm(ctx context.Context, id string) error {
 	}
 	if insp == nil || !insp.Running {
 		return errors.New("start old: container is not running after start")
+	}
+	return nil
+}
+
+// confirmOldHealthy waits, on a fresh context, until a restarted old container
+// passes the same health rule as a normal update: its HEALTHCHECK (the wait
+// covers the first probe), or, with none, a stable Running for the stability
+// window. A restart that "runs" at the first inspect but then crash-loops or
+// turns unhealthy must not be reported as a clean rollback. The container is
+// left as it is on failure: never stopped again.
+func (u *Updater) confirmOldHealthy(name, id string, logger *slog.Logger) error {
+	ictx, icancel := context.WithTimeout(context.Background(), recoveryTimeout)
+	insp, err := u.Docker.InspectContainer(ictx, id)
+	icancel()
+	if err != nil {
+		return fmt.Errorf("old container %s restarted but its health could not be checked: %w", name, err)
+	}
+	if insp == nil {
+		return fmt.Errorf("old container %s restarted but is gone", name)
+	}
+	var cc struct {
+		Labels map[string]string `json:"Labels"`
+	}
+	_ = json.Unmarshal(insp.Config, &cc)
+	override := docker.ParseLabels(docker.OperatorLabels(cc.Labels, nil).Labels).HealthTimeout
+	override = u.coverFirstProbe(name, insp, override, logger)
+	grace, _ := insp.HealthcheckStartPeriod()
+	ctx, cancel := context.WithTimeout(context.Background(), u.healthBudget(grace, override))
+	defer cancel()
+	healthy, status, herr := u.waitForHealthyWithTimeout(ctx, id, grace, override)
+	if herr != nil {
+		return fmt.Errorf("old container %s restarted but did not stay healthy: %w", name, herr)
+	}
+	if !healthy {
+		return fmt.Errorf("old container %s restarted but is not healthy: status=%s", name, status)
 	}
 	return nil
 }
@@ -1109,6 +1148,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID st
 		u.keepStopped(oldID, policy, fail, logger)
 	default:
 		dataOK := true
+		healthBad := false       // the restarted old container did not become healthy
 		var restoreRefused error // set when restoreGuard refused the restore
 		// Phase 2: data restore, on its own deadline (H6). Skipped when no
 		// new container ever ran: nothing has written past the
@@ -1155,8 +1195,17 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID st
 			}
 			if err := u.startAndConfirm(ctx, oldID); err != nil {
 				fail("%w", err)
-			} else if runningAs != originalName {
-				fail("old container is running under %s, not %s", preservedName, originalName)
+			} else {
+				if runningAs != originalName {
+					fail("old container is running under %s, not %s", preservedName, originalName)
+				}
+				// Running at one inspect is not a recovered service: wait
+				// for health like a normal update would. Left as it is on
+				// failure; the snapshot is kept then.
+				if herr := u.confirmOldHealthy(runningAs, oldID, logger); herr != nil {
+					fail("%w", herr)
+					healthBad = true
+				}
 			}
 		} else if errors.Is(restoreRefused, detect.ErrSharedTarget) {
 			// Never "restore by hand" here, nor "stop the sharers first":
@@ -1172,7 +1221,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID st
 			u.keepStopped(oldID, policy, fail, logger)
 		}
 
-		if destroyUnused {
+		if destroyUnused && !healthBad {
 			ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
 			if err := u.Snapshots.Destroy(ctx, snapshotID); err != nil {
 				logger.Warn("updater: failed to destroy unused filesystem snapshot", "container", originalName, "id", snapshotID, "err", err)

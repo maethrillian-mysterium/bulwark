@@ -191,7 +191,10 @@ func (f *fakeDocker) InspectContainer(_ context.Context, id string) (*docker.Con
 	if f.healthTimeline != nil || f.inspectMutate != nil {
 		// Clone so the timeline doesn't mutate stored state.
 		cp := *c
-		if f.healthTimeline != nil {
+		// The timeline scripts the NEW container's health. The restarted old
+		// container (rollback health confirmation) keeps its stored health
+		// unless a test pins it with healthByID (ids starting "old" are the old container).
+		if f.healthTimeline != nil && !strings.HasPrefix(id, "old") {
 			cp.Health = f.healthTimeline(idx)
 		}
 		if f.inspectMutate != nil {
@@ -694,7 +697,7 @@ func TestApply_RenameFailure_TriesToStartOldBackUp(t *testing.T) {
 		},
 		failurePoints: map[string]error{"rename": errors.New("name conflict")},
 	}
-	u := &Updater{Docker: fd}
+	u := fastUpdater(fd) // the restarted old container is health-confirmed
 	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 	if res.Err == nil || !strings.Contains(res.Err.Error(), "rename old") {
 		t.Fatalf("expected rename error, got %v", res.Err)

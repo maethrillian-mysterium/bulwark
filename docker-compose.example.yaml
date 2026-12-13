@@ -98,7 +98,7 @@ services:
     # next start finishes or undoes the interrupted update, or reports it for
     # a human. Until then the service may stay down, and rollback hooks do
     # not run on recovery. See docs/DEPLOY.md, "Deployment notes".
-    stop_grace_period: 30m
+    stop_grace_period: 35m
     depends_on:
       socket-proxy:
         condition: service_healthy

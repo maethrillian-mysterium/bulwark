@@ -96,7 +96,7 @@ services:
     container_name: bulwark
     restart: unless-stopped
     # Longer than bulwark's longest update step; see "Deployment notes" below.
-    stop_grace_period: 30m
+    stop_grace_period: 35m
     command:
       - run
       - --config=/config/bulwark.yaml
@@ -1243,7 +1243,7 @@ All are off by default; see `configs/bulwark.example.yaml` for the keys.
 ### `stop_grace_period` for bulwark
 
 Set `stop_grace_period` on the bulwark service. The example compose uses
-`30m`, which covers managed containers whose own stop grace is up to about
+`35m`, which covers managed containers whose own stop grace is up to about
 5m, at default health settings and with no `network_mode` dependents (the
 arithmetic is below). Compute a larger value if you have containers with a
 longer grace, a longer health timeout, or network dependents. Docker sends
@@ -1289,6 +1289,9 @@ order (the 60s figures are bulwark's fixed per-step budget):
    below); rename back, restore the restart policy and start the old
    container (60s); when the data was not restored (a refused or timed-out
    restore or re-check), keeping the old container stopped instead (60s);
+   then the old container's health: an inspect (60s) and a health wait
+   like step 1's (the same `max(...)` term plus one poll), since a restarted
+   old container must pass health before the rollback counts as clean;
    the rollback hook, when one is configured (60s);
 3. per `network_mode` dependent (`service:` or `container:`): its own
    stop, recreate and health wait in step 1 and, after a rollback, its
@@ -1299,18 +1302,18 @@ As a rule of thumb, with G the largest stop grace of a managed container
 
 ```
 stop_grace_period >= G + max(G, 10m)
-                   + max(health.timeout, start_period + health.interval,
-                         first probe)
-                   + 13m
+                   + 2 * max(health.timeout, start_period + health.interval,
+                             first probe)
+                   + 14m
 ```
 
-The 13m covers the fixed 60s steps above and the extra health poll (about
-12m17s when every optional step runs), which leaves room for the up to 30s
+The 14m covers the fixed 60s steps above and the two extra health polls
+(about 13m19s when every optional step runs), which leaves room for the up to 30s
 bulwark allows for sending the update's notification after shutdown began. `health.interval` is
 bulwark's own setting (default 2s), not the container's `HEALTHCHECK`
 interval. The second term is `max(G, 10m)` because a hung daemon makes the
 rollback's stop use the 10 minute cap whatever the container's grace. The
-example `30m` is G = 5m: 5m + 10m + 2m (default health timeout) + 13m = 30m.
+example `30m` is G = 5m: 5m + 10m + 2m + 2m (default health timeout, twice) + 14m = 33m, rounded up to 35m.
 For each `network_mode` dependent, add its step-1 terms and its restart
 (step 3); the data restore runs only when the new container had started, has
 a deadline of its own set by the snapshot backend (2 hours for every
@@ -1393,7 +1396,7 @@ an update has started stopping a container, a scan timeout no longer cuts
 it short and bulwark's own shutdown no longer cancels it. Docker still kills
 bulwark when its stop grace period runs out (10s by default) and the next
 start recovers the update, so give the bulwark service a longer
-`stop_grace_period` (the example compose uses `30m`; see
+`stop_grace_period` (the example compose uses `35m`; see
 [Deployment notes](#deployment-notes)) if you want a `docker compose down`
 to let a running update finish, scheduled or started from the API or
 dashboard.
