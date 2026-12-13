@@ -70,6 +70,12 @@ every item holds; that moment starts the clock.
      refused the unmount that a rollback needs; if so, run bulwark as root in
      its container and accept the wider blast radius, or fix the delegation.
      Find this out now, not during the drill.
+   - Keep periodic snapshot tasks (TrueNAS or OpenZFS scheduled snapshots,
+     sanoid and similar) off the datasets bulwark manages, or schedule them
+     away from bulwark's apply window. A rollback is refused when any newer
+     snapshot or bookmark exists on the dataset, so a periodic snapshot that
+     fires between bulwark's snapshot and a rollback leaves the service down.
+     See Step 12 of [DEPLOY.md](DEPLOY.md).
    - Bind-mount the host's `/mnt` into bulwark at the same path with
      `rslave` propagation (long form: `type: bind`, `source: /mnt`,
      `target: /mnt`, `bind: { propagation: rslave }`), so snapshot targets can

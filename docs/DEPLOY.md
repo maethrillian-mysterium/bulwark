@@ -686,6 +686,15 @@ inferred from a container's bind mounts).
   ```
 
   Running the container as root also works, with a wider blast radius.
+- **Keep periodic snapshot tasks off bulwark-managed datasets.** Bulwark's
+  ZFS rollback is deliberately refused when any snapshot or bookmark newer
+  than its own exists on the dataset (it will not destroy someone else's
+  snapshots to roll back). A periodic snapshot task (a TrueNAS or OpenZFS
+  scheduled snapshot, `zfs-auto-snapshot`, sanoid and similar) that fires
+  between bulwark's pre-update snapshot and a rollback therefore makes the
+  rollback fail and leaves the service stopped for manual recovery. Exclude
+  datasets bulwark manages from periodic snapshot tasks, or schedule those
+  tasks well away from bulwark's apply window.
 - To infer snapshot targets from containers' bind mounts, bulwark needs the
   host's mount table, so bind-mount the host path that holds your datasets
   (for example `/mnt` on TrueNAS SCALE) into bulwark at the **same path**
