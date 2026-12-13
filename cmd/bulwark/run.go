@@ -757,7 +757,14 @@ Flags:`)
 			serverErrCh <- nil
 			return
 		}
-		serverErrCh <- srv.Run(ctx, 30*time.Second)
+		err := srv.Run(ctx, 30*time.Second)
+		if err != nil {
+			// The server could not run (e.g. the listen address is taken):
+			// bring the daemon down rather than leave it running without
+			// its API, and so the shutdown drain below can finish.
+			stop()
+		}
+		serverErrCh <- err
 	}()
 
 	// Shutdown drains the scan cycle lock: a cycle in flight, scheduled or

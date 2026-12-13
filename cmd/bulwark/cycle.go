@@ -299,7 +299,9 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 			}
 			if len(toDispatch) > 0 {
 				res.Dispatched = toDispatch
-				res.Dispatch = cfg.Dispatcher.Dispatch(ctx, toDispatch)
+				dctx, cancel := outcomeDispatchContext(ctx, res.Applies)
+				res.Dispatch = cfg.Dispatcher.Dispatch(dctx, toDispatch)
+				cancel()
 				markSentEvents(cfg.Store, toDispatch, res.Dispatch, res.FinishedAt, logger)
 			}
 		}
@@ -382,4 +384,22 @@ func filterUrgentSafe(results []scanner.Result) []scanner.Result {
 		}
 	}
 	return out
+}
+
+// outcomeDispatchBudget bounds the notification of apply outcomes that is
+// sent after the cycle's own context has ended.
+const outcomeDispatchBudget = 30 * time.Second
+
+// outcomeDispatchContext is the context the cycle's notifications are sent
+// on. An update runs to its end on a detached context even when the cycle's
+// context ends (a shutdown drain, a trigger timeout), and its journal entry
+// is cleared when it does, so startup recovery will not report it either: a
+// cancelled context here would silently drop the "updated" or "rolled back"
+// alarm. When the cycle attempted applies and its context has ended, the
+// notifications go out on a detached context with a bound of their own.
+func outcomeDispatchContext(ctx context.Context, applies map[string]applyOutcome) (context.Context, context.CancelFunc) {
+	if ctx.Err() == nil || len(applies) == 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), outcomeDispatchBudget)
 }

@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,9 +17,11 @@ import (
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 // A manual (API or dashboard) cycle in flight at shutdown: Drain cancels its
@@ -111,6 +115,25 @@ func TestSerializedScans_LockWonDuringDrainSkipsJob(t *testing.T) {
 	}
 }
 
+// liveCtxRecorder records the events it is handed on a live context; on a
+// cancelled one it fails, as every HTTP notifier does.
+type liveCtxRecorder struct {
+	mu     sync.Mutex
+	events []notifier.Event
+}
+
+func (r *liveCtxRecorder) Name() string              { return "drain-recorder" }
+func (r *liveCtxRecorder) MinLevel() types.RiskLevel { return types.RiskSafe }
+func (r *liveCtxRecorder) Notify(ctx context.Context, e []notifier.Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, e...)
+	return nil
+}
+
 // stopGateDocker blocks the first StopContainer until released, so a test can
 // begin shutdown while an update is in flight.
 type stopGateDocker struct {
@@ -170,14 +193,17 @@ func TestSerializedScans_DrainFinishesInFlightUpdateAndStartsNoOther(t *testing.
 	cfg.Snapshots.AllowApplyWithoutBackend = true
 
 	var applies map[string]applyOutcome
+	rec := &liveCtxRecorder{}
+	disp := notifier.NewDispatcher([]notifier.Notifier{rec}, nil, 0) // no per-call timeout: the cycle must bound it
 	scans := serializeScans(func(ctx context.Context, only *api.ScanFilter) error {
 		res, err := runScanCycle(ctx, scanCycleConfig{
-			Scanner: &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg},
-			Store:   st,
-			Updater: upd,
-			Apply:   true,
-			Gate:    scanGate(),
-			Now:     time.Now,
+			Scanner:    &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg},
+			Store:      st,
+			Updater:    upd,
+			Dispatcher: disp,
+			Apply:      true,
+			Gate:       scanGate(),
+			Now:        time.Now,
 		})
 		applies = res.Applies
 		return err
@@ -219,6 +245,19 @@ func TestSerializedScans_DrainFinishesInFlightUpdateAndStartsNoOther(t *testing.
 	}
 	if applied != 1 {
 		t.Fatalf("applied updates = %d, want exactly the in-flight one; applies %+v", applied, applies)
+	}
+	// The outcome of the update finished during the drain is still notified:
+	// its journal entry is gone, so startup recovery would not report it.
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	notified := false
+	for _, e := range rec.events {
+		if e.Action == types.ActionAutoUpdated {
+			notified = true
+		}
+	}
+	if !notified {
+		t.Fatalf("the update finished during the drain was not notified; events %+v", rec.events)
 	}
 }
 
@@ -297,5 +336,32 @@ func TestRun_ShutdownWaitsForAPITriggeredCycle(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("run did not exit after the cycle finished")
+	}
+}
+
+// A server that cannot start brings the daemon down with its error, even
+// with nothing else running to cancel the shutdown drain.
+func TestRun_ServerStartFailureExits(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	var stdout, stderr bytes.Buffer
+	go func() {
+		done <- cmdRunWith([]string{"--listen", l.Addr().String(), "--no-docker"}, &stdout, &stderr, runDeps{Ctx: ctx})
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "run: server") {
+			t.Fatalf("run = %v, want the server's listen error", err)
+		}
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("run kept running after its HTTP server failed to start")
 	}
 }
