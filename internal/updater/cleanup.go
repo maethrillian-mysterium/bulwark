@@ -675,6 +675,14 @@ func (u *Updater) CleanupSupersededImages(ctx context.Context, skip map[string]b
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// The sweep holds the apply lock (U10i), in-process and across processes
+	// sharing the data dir, so no update runs while it decides and removes.
+	// The leases and rechecks below stay as a second layer.
+	unlock, err := u.lockApply(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	// A stale lease (a crashed update) becomes a pin of its image, never
 	// vanishes; one without an image blocks the sweep through the marker.
 	pinnedNow, droppedNow, err := u.ImageCleanup.ConvertStaleLeases(u.now())

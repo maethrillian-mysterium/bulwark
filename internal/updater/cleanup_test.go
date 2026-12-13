@@ -46,6 +46,19 @@ func (d *imgDocker) CreateContainer(ctx context.Context, name string, cfg docker
 	return nid, nil
 }
 
+// RemoveContainer also forgets the container, like the engine: a chain of
+// updates must not trip over the previous update's preserved container
+// (the U10i preserved-name check).
+func (d *imgDocker) RemoveContainer(ctx context.Context, id string, force bool) error {
+	if err := d.fakeDocker.RemoveContainer(ctx, id, force); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.containers, id)
+	return nil
+}
+
 type cleanupFixture struct {
 	t     *testing.T
 	fd    *imgDocker
@@ -500,8 +513,10 @@ func TestCleanup_ContextCancelled(t *testing.T) {
 	u, fd := sweeper(store)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := u.CleanupSupersededImages(ctx, nil); err != nil {
-		t.Fatal(err)
+	// A cancelled context gives up waiting for the apply lock: an error, and
+	// nothing removed.
+	if _, err := u.CleanupSupersededImages(ctx, nil); err == nil {
+		t.Fatal("want an error from a cancelled sweep")
 	}
 	if len(fd.removedImages) != 0 {
 		t.Errorf("removed after cancel: %v", fd.removedImages)
@@ -928,5 +943,31 @@ func TestCleanup_NotDeletedKeepsRecords(t *testing.T) {
 	}
 	if got := store2List(t, store); len(got) != 2 {
 		t.Fatalf("records = %+v, want both kept", got)
+	}
+}
+
+// The sweep takes the apply lock (U10i): while an update holds it, the sweep
+// waits, and gives up with its context, removing nothing.
+func TestCleanup_SweepWaitsForApplyLock(t *testing.T) {
+	a, b, c := imgID("a"), imgID("b"), imgID("c")
+	f := newCleanupFixture(t, a, b, c)
+	if res := f.update("old-id"); res.Outcome != OutcomeApplied {
+		t.Fatalf("update 1: %+v", res)
+	}
+	if res := f.update("c1"); res.Outcome != OutcomeApplied {
+		t.Fatalf("update 2: %+v", res)
+	}
+	f.fd.listed = []docker.Container{{ID: "c2", Name: "sonarr", ImageID: c}}
+	applySem <- struct{}{} // an update is running
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	removed, err := f.u.CleanupSupersededImages(ctx, nil)
+	<-applySem
+	if err == nil || len(removed) != 0 {
+		t.Fatalf("sweep ran under a held apply lock: removed=%v err=%v", removed, err)
+	}
+	removed, err = f.u.CleanupSupersededImages(context.Background(), nil)
+	if err != nil || len(removed) != 1 || removed[0] != a {
+		t.Fatalf("after the lock is free: removed=%v err=%v, want [%s]", removed, err, a)
 	}
 }
