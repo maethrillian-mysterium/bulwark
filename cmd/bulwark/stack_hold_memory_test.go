@@ -17,6 +17,7 @@ import (
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/updater"
 	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 // U10o: a container held at its last evaluation keeps holding its stack on a
@@ -597,5 +598,153 @@ func TestU10o_BackstopReleasesAfterCleanWrite(t *testing.T) {
 	out2 := applyEligibleUpdates(context.Background(), results2, &updater.Updater{Docker: stub2, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
 	if !out2["db"].Success {
 		t.Fatalf("a released hold must not keep db skipped, got %+v", out2)
+	}
+}
+
+// chainFixture: compose project media = {app, db}; c outside it depends on db.
+func chainFixture() ([]scanner.Result, *stubUpdaterDocker) {
+	results, stub := stackFixture(nil)
+	c := results[1]
+	c.Container = docker.Container{ID: "c-id", Name: "c", Image: "example.com/c:1", Labels: map[string]string{}}
+	c.Dependencies = []string{"db"}
+	stub.containers["c-id"] = sampleUpdaterInspect("c-id", "c", "example.com/c:1")
+	return append(results, c), stub
+}
+
+func erroredAt(r *scanner.Result) {
+	r.Err = errors.New("registry resolve: 503")
+	r.RegistryDigest, r.Assessment = "", nil
+}
+
+// Review round 4, major 1: an incomplete scan behind a crash loop (held
+// live) or behind a failure this cycle holds its own depends-on dependents,
+// as the stack-skip it would have had on a good scan would; in a full cycle
+// and in the urgent subset.
+func TestU10o_ChainThroughIncompleteScan(t *testing.T) {
+	t.Run("crash loop", func(t *testing.T) {
+		st := openStore(t)
+		results, stub := chainFixture()
+		results[0] = scanRestarting(t)
+		erroredAt(&results[1])
+		pinResults(t, st, results)
+		upd := &updater.Updater{Docker: stub, Logger: quietLogger()}
+		out := applyEligibleUpdates(context.Background(), results, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+		if oc := out["c"]; !oc.StackSkipped || oc.StackPeer != "db" || len(stub.pullOrder) != 0 {
+			t.Fatalf("c must stay behind db, got %+v pulls %v", out, stub.pullOrder)
+		}
+		sub := withFailedHolds(results[2:], results, st, scanGate())
+		out = applyEligibleUpdates(context.Background(), sub, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+		if oc := out["c"]; !oc.StackSkipped || len(stub.pullOrder) != 0 {
+			t.Fatalf("urgent subset: c must stay behind db, got %+v pulls %v", out, stub.pullOrder)
+		}
+	})
+	t.Run("failure this cycle", func(t *testing.T) {
+		st := openStore(t)
+		results, stub := chainFixture()
+		erroredAt(&results[1])
+		pinResults(t, st, results)
+		stub.failPull = true // app's apply fails
+		out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+		if out["app"].Success || out["app"].StackSkipped {
+			t.Fatalf("test setup: app must fail, got %+v", out)
+		}
+		if oc := out["c"]; !oc.StackSkipped || oc.StackPeer != "db" {
+			t.Fatalf("c must stay behind db, whose project failed, got %+v", out)
+		}
+	})
+}
+
+func seedHold(t *testing.T, st *store.Store, id, name, project string) {
+	t.Helper()
+	if err := st.UpdateStackHolds([]store.StackHoldRecord{{ContainerID: id, ContainerName: name, ComposeProject: project, Reason: "earlier hold", HeldAt: time.Now().UTC().Add(-time.Hour)}}, nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// errSigVerifier cannot complete any signature check.
+type errSigVerifier struct{}
+
+func (errSigVerifier) Verify(context.Context, string, verify.SignaturePolicy) verify.SignatureResult {
+	return verify.SignatureResult{Evaluated: true, Err: errors.New("rekor unreachable")}
+}
+
+// Review round 4, major 2 and minor 3: which verdicts clear a remembered
+// hold (definite, not a hold) and which keep it (a check that did not run).
+func TestU10o_VerdictsThatClear(t *testing.T) {
+	sig := func(v verify.SignatureVerifier) *verify.Gate {
+		g := sigGate(verify.ModeBlock, "")
+		g.Signature = v
+		return g
+	}
+	cases := map[string]struct {
+		arrange func(*testing.T, *store.Store, *scanner.Result) *verify.Gate
+		keep    bool
+	}{
+		// Unpinned and signed: a pin would bypass the cooldown.
+		"cooldown measured": {func(_ *testing.T, _ *store.Store, r *scanner.Result) *verify.Gate {
+			r.CooldownReason, r.CooldownUntil = "image first seen recently", time.Now().Add(time.Hour)
+			return sigGate(verify.ModeBlock, "")
+		}, false},
+		"cooldown unchecked": {func(_ *testing.T, _ *store.Store, r *scanner.Result) *verify.Gate {
+			r.CooldownReason = "first-seen memory unreadable or unwritable: boom"
+			return sigGate(verify.ModeBlock, "")
+		}, true},
+		"definitely unsigned": {func(*testing.T, *store.Store, *scanner.Result) *verify.Gate {
+			return sig(refSigVerifier{bad: "app"})
+		}, false},
+		"signature check errored": {func(*testing.T, *store.Store, *scanner.Result) *verify.Gate {
+			return sig(errSigVerifier{})
+		}, true},
+		"approval state unreadable": {func(t *testing.T, st *store.Store, _ *scanner.Result) *verify.Gate {
+			if err := os.WriteFile(filepath.Join(st.DataDir, "approvals.json"), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return scanGate()
+		}, true},
+		"breaking": {func(_ *testing.T, _ *store.Store, r *scanner.Result) *verify.Gate {
+			r.Assessment.Level = types.RiskBreaking
+			return scanGate()
+		}, false},
+		"review awaiting approval": {func(_ *testing.T, _ *store.Store, r *scanner.Result) *verify.Gate {
+			r.Assessment.Level = types.RiskReview
+			return scanGate()
+		}, false},
+		"rejected": {func(t *testing.T, st *store.Store, r *scanner.Result) *verify.Gate {
+			if err := st.RecordDecision(store.ApprovalRecord{ApprovalKey: store.ApprovalKey{ContainerID: "app", RegistryDigest: r.RegistryDigest}, Decision: store.DecisionRejected, DecidedAt: time.Now().UTC()}); err != nil {
+				t.Fatal(err)
+			}
+			return scanGate()
+		}, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			st := openStore(t)
+			seedHold(t, st, "app-id", "app", "media")
+			results, stub := stackFixture(nil)
+			results[0].Assessment = &types.RiskAssessment{Level: types.RiskSafe}
+			gate := tc.arrange(t, st, &results[0])
+			applyEligibleUpdates(context.Background(), results[:1], &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), gate, api.NewMetrics(), nil)
+			holds, err := st.StackHoldsForContainer("app-id", "app", "media")
+			if err != nil || (len(holds) == 1) != tc.keep {
+				t.Fatalf("keep=%v, got %v %v", tc.keep, holds, err)
+			}
+		})
+	}
+}
+
+// Review round 4, minor 3c: a stack-skip behind a container held only from
+// memory (its scan errored) is recorded, so a chain survives the next cycle.
+func TestU10o_SkipBehindMemoryHoldIsRecorded(t *testing.T) {
+	st := openStore(t)
+	seedHold(t, st, "app-id", "app", "media")
+	results, stub := stackFixture(nil)
+	results = erroredApp(results)
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if !out["db"].StackSkipped {
+		t.Fatalf("db must be skipped behind app, got %+v", out)
+	}
+	if holds, err := st.StackHoldsForContainer("db-id", "db", "media"); err != nil || len(holds) != 1 {
+		t.Fatalf("db's skip behind a memory hold must be recorded, got %v %v", holds, err)
 	}
 }

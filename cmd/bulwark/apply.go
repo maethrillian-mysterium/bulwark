@@ -220,7 +220,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			continue
 		}
 		if r.MonitorOnly {
-			if r.Err == nil {
+			if !incompleteScan(r) {
 				judged[r.Container.Name] = r // never a hold, whatever it carried
 			}
 			continue // bulwark.monitor-only: scanned and notified, never applied, not a hold
@@ -290,7 +290,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		if r.Deferred() && tier != tierPinned {
 			logger.Info("apply: deferred by cooldown", "container", r.Container.Name, "image", r.Container.Image,
 				"reason", r.CooldownReason, "until", r.CooldownUntil.UTC().Format(time.RFC3339), "dry_run", rec.dryRun)
-			judged[r.Container.Name] = r
+			if !r.CooldownUntil.IsZero() {
+				judged[r.Container.Name] = r // a measured age; a cooldown that could not be checked is no verdict
+			}
 			continue
 		}
 		// An unpinned SAFE update applies only when the gate VERIFIED a
@@ -336,6 +338,38 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		}
 		candidates = append(candidates, c)
 	}
+	// An incomplete scan in a held compose project, or depending on a held
+	// container, would have been stack-skipped had its scan succeeded, and
+	// that skip would hold its own depends-on dependents: hold it live (to a
+	// fixed point), so a chain does not apply around it. It is not recorded:
+	// what holds it is live or remembered on its own.
+	incompleteProj := make(map[string]string) // not held: name -> project
+	for changed := true; changed; {
+		changed = false
+		for _, r := range ordered {
+			name := r.Container.Name
+			if !incompleteScan(r) || r.MonitorOnly || r.HoldOnly || heldNames[name] {
+				continue
+			}
+			project := r.Container.ComposeProject()
+			_, held := heldStacks[project]
+			held = held && project != ""
+			for _, dep := range r.Dependencies {
+				held = held || heldNames[dep]
+			}
+			if held {
+				logger.Info("apply: incomplete scan behind a held peer holds its dependents", "container", name, "project", project, "dry_run", rec.dryRun)
+				markHeld(project, name)
+				changed = true
+			}
+		}
+	}
+	for _, r := range ordered {
+		if incompleteScan(r) && !r.MonitorOnly && !r.HoldOnly && !heldNames[r.Container.Name] {
+			incompleteProj[r.Container.Name] = r.Container.ComposeProject()
+		}
+	}
+
 	if !rec.dryRun && len(holds) > 0 {
 		// Record phase 1's holds now (no clears yet), so a crash during
 		// phase 2 cannot lose them.
@@ -357,10 +391,14 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		}
 		for _, dep := range depPeers {
 			doc, ok := out[dep]
-			if (ok && !doc.Success) || (!ok && heldNames[dep]) {
+			// An incomplete scan in a project that failed earlier in this
+			// cycle would have been stack-skipped: not clean either.
+			_, depFailed := failedStacks[incompleteProj[dep]]
+			depFailed = depFailed && incompleteProj[dep] != ""
+			if (ok && !doc.Success) || (!ok && (heldNames[dep] || depFailed)) {
 				out[r.Container.Name] = applyOutcome{StackSkipped: true, StackPeer: dep, OldImage: r.Container.Image, NewImage: r.Reference.String()}
 				detail := fmt.Sprintf("bulwark.depends-on: dependency %q did not apply cleanly earlier in this cycle", dep)
-				if !ok && heldNames[dep] {
+				if !ok && (heldNames[dep] || depFailed) {
 					detail = fmt.Sprintf("bulwark.depends-on: %q is held or not selected and may not apply cleanly", dep)
 				}
 				logger.Warn("apply: stack-skipped", "container", r.Container.Name, "peer", dep, "reason", detail, "dry_run", rec.dryRun)
@@ -442,8 +480,10 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		// its own depends-on dependents and network sharers this cycle, so
 		// it is remembered as well: when its scan errors next, a dependency
 		// chain must not apply around it. A skip behind a crash loop, a
-		// hold-only peer or a failure this cycle is not (those hold live or
-		// through the failure memory), and is not cleared either.
+		// hold-only peer or a failure this cycle is not recorded (and not
+		// cleared): those hold live, and an incomplete scan behind them is
+		// held live too (above), so one crash loop does not freeze a
+		// container whose registry lookup always fails.
 		remembered := make(map[string]bool, len(holds))
 		for _, h := range holds {
 			remembered[h.ContainerName] = true
@@ -906,7 +946,6 @@ func carryPeers(subset, all []scanner.Result, st *store.Store, gate *verify.Gate
 		in[r.Container.Name] = true
 	}
 	out := append([]scanner.Result(nil), subset...)
-	hist := newScanHistory(st)
 	for _, r := range all {
 		if in[r.Container.Name] {
 			continue
@@ -919,7 +958,10 @@ func carryPeers(subset, all []scanner.Result, st *store.Store, gate *verify.Gate
 			continue
 		}
 		if incompleteScan(r) {
-			if !r.MonitorOnly && erroredScanHold(r, st, gate, hist) != "" {
+			// Never applied. Carried always: the apply phase decides whether
+			// it holds (from memory, or live behind a held peer), and either
+			// way its dependents in the subset must see it.
+			if !r.MonitorOnly {
 				out = append(out, r)
 			}
 			continue
