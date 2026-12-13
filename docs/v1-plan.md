@@ -61,8 +61,8 @@ produces its evidence.
 
 **B. Feature parity** with the combined feature set of Watchtower and DIUN,
 minus the items listed as out of scope in the README and the two items moved
-after v1 in section 6 (U11 to U13, U16, U17), plus the read-only MCP surface
-(U18).
+after v1 in section 6 (U11 to U13, U16, U17). The read-only MCP surface (U18)
+is v1.1.
 
 **C. Proven in production**
 
@@ -207,7 +207,6 @@ functions they own are disjoint, and the later PR rebases.
 | U13 | **Label modes.** Opt-in mode (`bulwark.enable=true` required), per-container monitor-only label, explicit `depends-on` label. | `internal/docker/labels.go`, `internal/scanner/` new file | U03, U05, U10c | Sonnet / Sonnet | Tests: in opt-in mode an unlabelled container is ignored; monitor-only produces a notification and never applies; `depends-on` orders apply. |
 | U16 | **Image cooldown.** Minimum image age before an update is eligible, globally and per container; a supply-chain delay, applied before verify. | new `internal/scanner/cooldown.go` | U03 | Sonnet / Opus | Test: an image younger than the cooldown is deferred with a reason; it becomes eligible once old enough. |
 | U17 | **Small parity items.** Per-image API trigger (`?image=`), scan jitter, dead-man ping (healthchecks.io style URL after each cycle), include-restarting containers, and an explicit insecure or plain-HTTP registry option that is off by default and logged loudly. Also: a review-queue entry for a new reference (for example a new tag from DIUN) is pre-filled with the scan result, changelog and signature status, so approving it is one action. | `internal/api/` new handler file, new `internal/scheduler/jitter.go`, new `internal/notifier/deadman.go`, registry option in `internal/registry/` | U03 | Sonnet / Opus | One test per item; a new-tag review entry shows all three fields; the insecure-registry option is refused unless the registry is named explicitly. |
-| U18 | **Read-only MCP server.** Tools to list containers and pending updates, explain a verdict, show history and audit, and dry-run a scan. No tool can approve, pin, apply or break-glass; those functions are not linked into the MCP surface. Token-scoped, off by default. | new `internal/mcp/`, new `cmd/bulwark/mcp.go` | U03 | Opus / Opus (fresh) | Test enumerates every MCP tool and asserts none reaches a write path (build-time check that the package does not import the approve, pin or apply code); dry-run produces no Docker write calls. |
 
 ### Wave 3: proof, docs and release
 
@@ -224,7 +223,7 @@ functions they own are disjoint, and the later PR rebases.
 - Wave 0: U01, U03, U04 start together; U02 follows U01.
 - Wave 1, **start now in parallel** (no open dependency, disjoint files or functions): U10a, U10d, U06, U10f, U10g, U10h.
 - Wave 1, next: U10b after U10a; U07 after U10b; U08 after U07; U10i after U10d; U10c and U10e once U03 lands; U10k after U10d and U03; U05 after U10c; U09 after U05, U07 and U10d.
-- Wave 2: U12, U16, U17, U18 in parallel once their wave 1 dependencies land; U13 after U05; U11 after U09.
+- Wave 2: U12, U16, U17 in parallel once their wave 1 dependencies land; U13 after U05; U11 after U09.
 - Wave 3: U19 and U20 in parallel; then U21, U22, soak.
 
 Critical path: U10a, U10b, U07, U09 (with U03, U10c, U05 feeding it), U11, U19 and U20, U21, U22, soak.
@@ -245,6 +244,8 @@ Critical path: U10a, U10b, U07, U09 (with U03, U10c, U05 feeding it), U11, U19 a
 4. **Published docs:** user-facing only (section 2D).
 5. **Moved after v1:** U14 (scope / multiple instances) and U15 (native
    new-tag discovery; DIUN covers it in v1). Their specs stay below for later.
+6. **Read-only MCP server (U18) is v1.1** (maintainer, 2026-12-12), so it
+   does not reset the soak. Its spec moves to section 7.
 
 ## 7. After v1
 
@@ -255,3 +256,4 @@ Critical path: U10a, U10b, U07, U09 (with U03, U10c, U05 feeding it), U11, U19 a
 |---|---|---|---|---|---|
 | U14 | **Scope (multiple instances).** A `scope` setting and label so two bulwark instances on one host manage disjoint sets; a lock so one instance never acts on another's containers. | new `internal/scope/`, one filter call in the scanner | U13 | Sonnet / Opus | Test: two instances with scopes A and B each update only their own containers; an unscoped container is handled only by the unscoped instance. |
 | U15 | **New-tag discovery.** Watch registries for newer tags (semver, with include/exclude/sort/max), feed them into classify and verify. A new tag is a new reference, so under the trust rule it is REVIEW until pinned. Classifier changes carry tests and a rationale note. | new `internal/registry/tags.go`, new `internal/scanner/tagwatch.go`, classifier rationale note | U03 | Opus / Opus | Fake registry: running `1.2.3` with `1.2.4` and `2.0.0` published offers both with correct risk; neither auto-applies while unpinned; include/exclude filters work. |
+| U18 | **Read-only MCP server.** Tools to list containers and pending updates, explain a verdict, show history and audit, and dry-run a scan. No tool can approve, pin, apply or break-glass; those functions are not linked into the MCP surface. Token-scoped, off by default. | new `internal/mcp/`, new `cmd/bulwark/mcp.go` | U03 | Opus / Opus (fresh) | Test enumerates every MCP tool and asserts none reaches a write path (build-time check that the package does not import the approve, pin or apply code); dry-run produces no Docker write calls. |
