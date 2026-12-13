@@ -361,3 +361,72 @@ func TestProxmox_Snapshot_RejectsMissingUPIDAndBadStatus(t *testing.T) {
 		t.Error("status endpoint error must fail closed")
 	}
 }
+
+// Proxmox ends a task that logged warnings with exitstatus "WARNINGS: N"
+// (pve-common PVE::UPID::read_status); the snapshot exists.
+func TestProxmox_Snapshot_WarningsExitStatusIsSuccess(t *testing.T) {
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:6"}`)
+	})
+	stubTaskStatus(fake, "UPID:pve01:6", `{"data":{"status":"stopped","exitstatus":"WARNINGS: 2"}}`)
+	b := fastProxmox(t, fake, time.Second)
+	if _, err := b.Snapshot(context.Background(), "", "x"); err != nil {
+		t.Fatalf("WARNINGS: N must be success: %v", err)
+	}
+	stubTaskStatus(fake, "UPID:pve01:6", `{"data":{"status":"stopped","exitstatus":"WARNINGS: x"}}`)
+	if _, err := b.Snapshot(context.Background(), "", "x"); err == nil {
+		t.Fatal("malformed WARNINGS status must fail")
+	}
+}
+
+// A wait that fails after the POST succeeded (here the status endpoint errors
+// then the task is seen stopped) destroys the snapshot it named, once, and
+// still fails closed.
+func TestProxmox_Snapshot_WaitFailureDestroysNamedSnapshot(t *testing.T) {
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:7"}`)
+	})
+	var n int
+	fake.handle("GET /api2/json/nodes/pve01/tasks/UPID:pve01:7/status", func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if n == 1 {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{"status":"stopped","exitstatus":"OK"}}`)
+	})
+	fake.handle("DELETE /api2/json/nodes/pve01/lxc/100/snapshot/bulwark-x-20260516T100000Z", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:8"}`)
+	})
+	b := fastProxmox(t, fake, time.Second)
+	if _, err := b.Snapshot(context.Background(), "", "x"); err == nil {
+		t.Fatal("must fail closed")
+	}
+	deletes := 0
+	for _, r := range fake.requests {
+		if r.Method == "DELETE" {
+			deletes++
+		}
+	}
+	if deletes != 1 {
+		t.Errorf("destroy attempts = %d, want 1", deletes)
+	}
+}
+
+// A task seen stopped with a failing exitstatus left nothing to clean up.
+func TestProxmox_Snapshot_FailedTaskIsNotDestroyed(t *testing.T) {
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:9"}`)
+	})
+	stubTaskStatus(fake, "UPID:pve01:9", `{"data":{"status":"stopped","exitstatus":"ERROR: storage full"}}`)
+	b := fastProxmox(t, fake, time.Second)
+	_, _ = b.Snapshot(context.Background(), "", "x")
+	for _, r := range fake.requests {
+		if r.Method == "DELETE" {
+			t.Fatalf("destroy called after a cleanly failed task: %+v", r)
+		}
+	}
+}

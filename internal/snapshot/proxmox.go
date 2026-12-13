@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -189,14 +190,71 @@ func (p *ProxmoxBackend) Snapshot(ctx context.Context, target, label string) (st
 	// once that task has stopped with exitstatus OK. Anything else fails
 	// closed so the update never proceeds without a snapshot.
 	if err := p.waitTask(ctx, upid); err != nil {
+		var te *proxmoxTaskError
+		if !errors.As(err, &te) && strings.HasPrefix(upid, "UPID:") {
+			// The wait gave up (timeout, cancelled ctx, status error) and
+			// the task may still have made the snapshot: nothing else
+			// would ever remove it.
+			p.cleanupAbandoned(upid, pvName)
+		}
 		return "", fmt.Errorf("proxmox: snapshot task: %w", err)
 	}
 	return pvName, nil
 }
 
+// proxmoxTaskError is a task that was seen stopped with a failing exitstatus:
+// Proxmox cleans up after a failed snapshot itself, so nothing is left to
+// remove.
+type proxmoxTaskError struct{ upid, exit string }
+
+func (e *proxmoxTaskError) Error() string {
+	return fmt.Sprintf("task %s finished with exitstatus %q", e.upid, e.exit)
+}
+
+// proxmoxWarningsRE matches the exitstatus of a task that succeeded but
+// logged warnings. PVE::UPID::read_status (pve-common, src/PVE/UPID.pm) turns
+// a final log line "TASK WARNINGS: N" into "WARNINGS: N", and status_is_error
+// treats it as not an error (RESTEnvironment's fork_worker exits 0 for it).
+var proxmoxWarningsRE = regexp.MustCompile(`^WARNINGS: \d+$`)
+
+// cleanupAbandoned makes one bounded attempt to remove the snapshot this call
+// asked for after its task wait failed: if the task is seen stopped within a
+// few polls, the named snapshot is destroyed once. Failures are logged with
+// the name so an operator can remove it by hand. Only the snapshot this call
+// named is ever touched; the caller still fails closed.
+func (p *ProxmoxBackend) cleanupAbandoned(upid, pvName string) {
+	interval := p.cfg.TaskPollInterval
+	ctx, cancel := context.WithTimeout(context.Background(), 3*interval+5*time.Second)
+	defer cancel()
+	path := fmt.Sprintf("/nodes/%s/tasks/%s/status", p.cfg.Node, url.PathEscape(upid))
+	stopped := false
+	for i := 0; i < 3 && !stopped; i++ {
+		if st, err := p.taskStatus(ctx, path); err == nil && st.Status == "stopped" {
+			stopped = true
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(interval):
+		}
+	}
+	log := func(msg string, args ...any) {
+		if p.cfg.Logger != nil {
+			p.cfg.Logger.Warn(msg, args...)
+		}
+	}
+	if !stopped {
+		log("proxmox: snapshot task did not finish; the snapshot may exist and must be removed by hand if it does", "snapshot", pvName, "upid", upid)
+		return
+	}
+	if err := p.Destroy(ctx, pvName); err != nil {
+		log("proxmox: could not remove the snapshot left by an abandoned task; remove it by hand if it exists", "snapshot", pvName, "upid", upid, "err", err)
+	}
+}
+
 // waitTask polls GET /nodes/{node}/tasks/{upid}/status until the task has
 // stopped, bounded by cfg.TaskTimeout and ctx. Only status=stopped with
-// exitstatus=OK is success.
+// exitstatus=OK (or "WARNINGS: N") is success.
 func (p *ProxmoxBackend) waitTask(ctx context.Context, upid string) error {
 	if !strings.HasPrefix(upid, "UPID:") {
 		return fmt.Errorf("api returned no task id (got %q)", upid)
@@ -210,8 +268,8 @@ func (p *ProxmoxBackend) waitTask(ctx context.Context, upid string) error {
 			return err
 		}
 		if st.Status == "stopped" {
-			if st.ExitStatus != "OK" {
-				return fmt.Errorf("task %s finished with exitstatus %q", upid, st.ExitStatus)
+			if st.ExitStatus != "OK" && !proxmoxWarningsRE.MatchString(st.ExitStatus) {
+				return &proxmoxTaskError{upid: upid, exit: st.ExitStatus}
 			}
 			return nil
 		}
