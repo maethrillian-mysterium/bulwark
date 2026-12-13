@@ -617,6 +617,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}()
 	}
 	graceOverride, _ := insp.HealthcheckStartPeriod()
+	opts.HealthTimeout = u.coverFirstProbe(originalName, insp, opts.HealthTimeout, logger)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.recreateBudget(insp, deps, graceOverride, opts.HealthTimeout))
 	defer cancel()
 	advance := func(p Phase) error {
@@ -1369,13 +1370,7 @@ func (u *Updater) waitHealthy(ctx context.Context, id string, graceOverride, tim
 	if now == nil {
 		now = time.Now
 	}
-	timeout := u.HealthTimeout
-	if timeoutOverride > 0 {
-		timeout = timeoutOverride
-	}
-	if timeout <= 0 {
-		timeout = defaultHealthTimeout
-	}
+	timeout := u.baseHealthTimeout(timeoutOverride)
 	interval := u.HealthInterval
 	if interval <= 0 {
 		interval = 2 * time.Second

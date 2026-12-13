@@ -278,6 +278,9 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	}
 	_ = json.Unmarshal(insp.Config, &cc)
 	ht := docker.ParseLabels(docker.OperatorLabels(cc.Labels, img.Labels).Labels).HealthTimeout
+	// Stored extended, so the re-point wait, the rollback restart and a
+	// crash-recovery restart (from the journal) all cover its first probe.
+	ht = u.coverFirstProbe(insp.NameWithoutSlash(), insp, ht, nil)
 	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, wasRunning: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht, restartCount: insp.RestartCount, startedAt: insp.StartedAt}, nil
 }
 

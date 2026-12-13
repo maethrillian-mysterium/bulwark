@@ -129,7 +129,7 @@ snapshots:
   allow_apply_without_backend: false
 
 health:
-  timeout: 60s
+  timeout: 60s   # a HEALTHCHECK's first probe is always waited for, even if longer
   interval: 2s
   threshold: 2
   grace_period: 10s

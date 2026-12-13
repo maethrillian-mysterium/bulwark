@@ -154,7 +154,13 @@ snapshots:
 
 # Post-update health verification. When a container declares its own
 # HEALTHCHECK start_period, that value overrides `timeout` upward so
-# services with slow startup probes aren't rolled back prematurely.
+# services with slow startup probes aren't rolled back prematurely. The wait
+# also always covers the container's first HEALTHCHECK probe (start_period +
+# interval + probe timeout, Docker's defaults 30s/30s when unset) plus one
+# poll: a shorter `timeout` is extended for that wait, with a warning naming
+# the container, up to a 10m cap (above it the timeout is left as is). This
+# holds for the updated container, its `network_mode` dependents, and the
+# restarts after a rollback.
 # The values shown are the defaults. An explicit --health-timeout flag beats
 # `timeout`; the bulwark.health.timeout container label beats both for that
 # container.

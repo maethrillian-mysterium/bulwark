@@ -821,6 +821,19 @@ plus two `health.interval`s does not fit the config's own `health.timeout`
 is refused at load. An unset or
 empty `stability_window` means `60s`.
 
+**Health for containers with a HEALTHCHECK.** Docker reports `starting`
+until the first probe finishes, which can take the container's
+`start_period` + `interval` + probe `timeout` (Docker's defaults when unset:
+30s interval, 30s timeout, no start period). Every health wait covers at
+least that, plus one `health.interval` poll: the updated container, each
+`network_mode` dependent that is recreated, and the restarts after a
+rollback. If the effective timeout is shorter (config, `--health-timeout`,
+dashboard override or the `bulwark.health.timeout` label), it is extended for
+that wait and a warning names the container; it is never refused. The
+extension is capped at 10 minutes (the same cap as the stop grace): a
+HEALTHCHECK whose first probe can take longer than that does not extend the
+wait, and a warning says so.
+
 ---
 
 ## Step 13 — Private registry credentials
@@ -1250,8 +1263,9 @@ order (the 60s figures are bulwark's fixed per-step budget):
    grace G plus 15s settle: 10s engine default, `StopTimeout` if set, 10
    minutes when unreadable or "wait forever"), then 4 x 60s for rename,
    create, start and one recovery step, then the health wait
-   `max(health.timeout, start_period + health.interval)` (default
-   `health.timeout` 120s) plus one more poll;
+   `max(health.timeout, start_period + health.interval, first probe)`
+   (default `health.timeout` 120s; first probe = HEALTHCHECK `start_period`
+   + `interval` + `timeout`, at most 10m, see above) plus one more poll;
 2. rollback, each step on a fresh context: the stray-joiner check (60s);
    inspect the new container (60s); stop it (60s plus its grace, or 60s plus
    10 minutes when the inspect fails, as it does with a hung daemon);
@@ -1270,7 +1284,8 @@ As a rule of thumb, with G the largest stop grace of a managed container
 
 ```
 stop_grace_period >= G + max(G, 10m)
-                   + max(health.timeout, start_period + health.interval)
+                   + max(health.timeout, start_period + health.interval,
+                         first probe)
                    + 13m
 ```
 
@@ -1322,7 +1337,9 @@ every command fails at startup.
 
 - `health.timeout`: `120s` (also the `--health-timeout` default). A container
   with no HEALTHCHECK must stay Running, with no restart, for
-  `health.stability_window` (default `60s`) to count as healthy.
+  `health.stability_window` (default `60s`) to count as healthy. A container
+  with a HEALTHCHECK is always waited for at least its first probe (up to
+  10m), even when this is shorter.
 - `snapshots.retention`: `24h`. After a successful update the pre-update
   snapshot is kept until the first successful scan cycle that starts after the
   update **and** the retention has elapsed, whichever is later. `0s` destroys

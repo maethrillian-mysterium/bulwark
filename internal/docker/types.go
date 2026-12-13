@@ -130,6 +130,54 @@ func (c *ContainerInspect) HealthcheckStartPeriod() (time.Duration, bool) {
 	return cfg.Healthcheck.StartPeriod, true
 }
 
+// Docker's HEALTHCHECK defaults, used by the engine when a field is zero.
+const (
+	DefaultHealthcheckInterval = 30 * time.Second
+	DefaultHealthcheckTimeout  = 30 * time.Second
+)
+
+// HealthcheckFirstProbe returns the longest the engine can take to report
+// the FIRST probe result of the container's HEALTHCHECK: start_period +
+// interval + probe timeout, with Docker's defaults (interval 30s, timeout
+// 30s, start_period 0) for zero fields. Until then the status is "starting".
+// Returns (0, false) when there is no active HEALTHCHECK (none, "NONE", or
+// malformed JSON). The sum saturates rather than overflowing.
+func (c *ContainerInspect) HealthcheckFirstProbe() (time.Duration, bool) {
+	if c == nil || len(c.Config) == 0 {
+		return 0, false
+	}
+	var cfg struct {
+		Healthcheck *struct {
+			Test        []string      `json:"Test"`
+			Interval    time.Duration `json:"Interval"`
+			Timeout     time.Duration `json:"Timeout"`
+			StartPeriod time.Duration `json:"StartPeriod"`
+		} `json:"Healthcheck"`
+	}
+	if err := json.Unmarshal(c.Config, &cfg); err != nil {
+		return 0, false
+	}
+	h := cfg.Healthcheck
+	if h == nil || len(h.Test) == 0 || h.Test[0] == "NONE" {
+		return 0, false
+	}
+	interval, timeout, start := h.Interval, h.Timeout, h.StartPeriod
+	if interval <= 0 {
+		interval = DefaultHealthcheckInterval
+	}
+	if timeout <= 0 {
+		timeout = DefaultHealthcheckTimeout
+	}
+	if start < 0 {
+		start = 0
+	}
+	const maxDur = time.Duration(1<<63 - 1)
+	if start > maxDur/4 || interval > maxDur/4 || timeout > maxDur/4 {
+		return maxDur, true
+	}
+	return start + interval + timeout, true
+}
+
 // DigestFor returns the registry-side digest from RepoDigests for the given
 // repository, if present. Docker records each pull as
 // "<repository>@sha256:<hex>" — so when the user pulled
