@@ -113,9 +113,10 @@ func (u *Updater) Recover(ctx context.Context, lister ContainerLister) ([]Recove
 	var out []Recovery
 	handled := make(map[string]bool, len(entries))
 	// settled holds the containers whose journaled update recovery resolved
-	// and whose snapshot (if any) is destroyed or pinned: their image-cleanup
-	// leases are orphaned and are dropped at the end.
-	settled := map[string]bool{}
+	// and whose snapshot (if any) is destroyed or pinned. Per container it
+	// holds the snapshot IDs recovery destroyed or pinned: a lease naming
+	// any other snapshot is not settled and is left for the sweep.
+	settled := map[string]map[string]bool{}
 	for _, e := range entries {
 		handled[e.OldID] = true
 		oldImageID := u.recoveryOldImageID(ctx, e, byID)
@@ -128,14 +129,25 @@ func (u *Updater) Recover(ctx context.Context, lister ContainerLister) ([]Recove
 			pinOK = u.pinSnapshotImage(e.Container, oldImageID, e.SnapshotID, "startup recovery", logger)
 			if !pinOK {
 				note := fmt.Sprintf("the image of kept snapshot %s could not be pinned, so image cleanup is blocked", e.SnapshotID)
-				if r.Note != "" {
-					note = r.Note + "; " + note
+				if u.ImageCleanupSweep {
+					if r.Note != "" {
+						note = r.Note + "; " + note
+					}
+					r.Note = note
+				} else {
+					// Cleanup is off: nothing is swept, so this is no
+					// advice for the operator. The marker still stands.
+					logger.Warn("updater: "+note, "container", e.Container)
 				}
-				r.Note = note
 			}
 		}
 		if pinOK && e.Container != "" {
-			settled[e.Container] = true
+			if settled[e.Container] == nil {
+				settled[e.Container] = map[string]bool{}
+			}
+			if e.SnapshotID != "" {
+				settled[e.Container][e.SnapshotID] = true
+			}
 		}
 		if err := u.Journal.Delete(e.OldID); err != nil {
 			// Reported, not retried: the next start sees the same entry and
@@ -184,9 +196,12 @@ func (u *Updater) recoveryOldImageID(ctx context.Context, e JournalEntry, byID m
 // settleOrphanLeases drops the image-cleanup leases of the containers
 // recovery resolved. Recovery holds the apply lock, so those leases belong
 // to the crashed update: a kept snapshot is already pinned, and a destroyed
-// or absent one needs nothing. A failure only leaves the lease for the
-// sweep, which turns it into a pin.
-func (u *Updater) settleOrphanLeases(settled map[string]bool, logger *slog.Logger) {
+// or absent one needs nothing. A lease is dropped only when it names no
+// snapshot or one recovery destroyed or pinned (settled[container]); a lease
+// naming any other snapshot may still need its image and is left for the
+// sweep, which turns it into a pin. A failure also leaves the lease for the
+// sweep.
+func (u *Updater) settleOrphanLeases(settled map[string]map[string]bool, logger *slog.Logger) {
 	if u.ImageCleanup == nil || len(settled) == 0 {
 		return
 	}
@@ -197,7 +212,8 @@ func (u *Updater) settleOrphanLeases(settled map[string]bool, logger *slog.Logge
 	}
 	var drop []SupersededImage
 	for _, r := range recs {
-		if r.Lease && settled[r.Container] {
+		snaps, ok := settled[r.Container]
+		if r.Lease && ok && (r.SnapshotID == "" || snaps[r.SnapshotID]) {
 			drop = append(drop, r)
 		}
 	}

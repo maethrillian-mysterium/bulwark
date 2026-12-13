@@ -167,3 +167,41 @@ func TestNoteImageCleanupNeedsApply(t *testing.T) {
 		t.Errorf("log = %q", buf.String())
 	}
 }
+
+// sweepFixture is a store with a superseded image and its newer rollback
+// image, and a cycle config that would sweep the older one.
+func sweepFixture(t *testing.T) (*stubUpdaterDocker, scanCycleConfig) {
+	t.Helper()
+	stub := &stubUpdaterDocker{containers: map[string]*docker.ContainerInspect{}}
+	store := updater.NewImageCleanupStore(t.TempDir())
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	for i, id := range []string{imgHex("a"), imgHex("b")} {
+		if err := store.Put(updater.SupersededImage{Container: "app", ImageID: id, SupersededAt: base.Add(time.Duration(i) * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u := &updater.Updater{Docker: stub, ImageCleanup: store, ImageCleanupSweep: true}
+	return stub, scanCycleConfig{Apply: true, Updater: u}
+}
+
+// A cancelled parent (shutdown) means no sweep at all.
+func TestCleanupSupersededImages_CancelledParentNoSweep(t *testing.T) {
+	stub, cfg := sweepFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cleanupSupersededImages(ctx, cfg, scanCycleResult{}, slog.Default())
+	if len(stub.removedImages) != 0 {
+		t.Fatalf("swept after shutdown: %v", stub.removedImages)
+	}
+}
+
+// A parent past its deadline (POST /scans budget used up) still sweeps.
+func TestCleanupSupersededImages_ExpiredDeadlineStillSweeps(t *testing.T) {
+	stub, cfg := sweepFixture(t)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	cleanupSupersededImages(ctx, cfg, scanCycleResult{}, slog.Default())
+	if len(stub.removedImages) != 1 || stub.removedImages[0] != imgHex("a") {
+		t.Fatalf("removed = %v, want the superseded image", stub.removedImages)
+	}
+}

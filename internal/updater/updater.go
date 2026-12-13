@@ -733,8 +733,12 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	recorded := u.Journal == nil || advance(PhaseHealthy) == nil
 	// The update is decided: record the image it supersedes BEFORE the old
 	// container goes, so a sweep in another process never sees it unused
-	// and unrecorded.
-	u.recordSupersededImage(ctx, &res, originalName, insp, newID, logger)
+	// and unrecorded. Only when the healthy phase is journaled: otherwise
+	// recovery would roll the update back, and not recording merely keeps
+	// the image (the safe direction).
+	if recorded {
+		u.recordSupersededImage(ctx, &res, originalName, insp, newID, logger)
+	}
 	removeErr := u.Docker.RemoveContainer(ctx, insp.ID, true)
 	if removeErr != nil {
 		// We don't roll back here — the new container is healthy. Leaving

@@ -72,12 +72,22 @@ func cleanupSupersededImages(ctx context.Context, cfg scanCycleConfig, res scanC
 			skip[name] = true
 		}
 	}
-	// The sweep must not inherit the scan's context: POST /scans carries a
-	// 5-minute one that a long apply cycle can have used up. It gets its own
-	// budget: the sweep's removal budget plus a margin for waiting on the
-	// apply lock.
+	// A shutdown (cancel) means no sweep. A parent deadline alone must not
+	// stop it: POST /scans carries a 5-minute one that a long apply cycle
+	// can have used up. The sweep gets its own budget (its removal budget
+	// plus a margin for waiting on the apply lock), detached from the
+	// parent's deadline but still cancelled when the parent is cancelled.
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sweepTimeout)
 	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			cancel()
+		}
+	})
+	defer stop()
 	if _, err := cfg.Updater.CleanupSupersededImages(sctx, skip); err != nil {
 		logger.Warn("old image cleanup failed; will retry next cycle", "err", err)
 	}

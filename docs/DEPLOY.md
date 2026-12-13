@@ -993,8 +993,15 @@ cleanup:
   not `cleanup.images` is set: each superseded image, each pin (below) and
   each in-flight update is written to `image-cleanup.json`. Only the sweep
   (the removal) is gated by `cleanup.images`, so turning it on later finds
-  complete records. Images superseded by an older Bulwark were never recorded
-  and are never touched.
+  complete records. Images superseded by an older Bulwark were never
+  recorded, but one of them can still be removed: an image that Bulwark
+  recorded as superseded for one container may also be the unrecorded
+  rollback image of another container that no record protects. Bulwark keeps
+  every image a container (running or stopped) uses, but nothing else.
+- Every Bulwark process on one Docker daemon must share one `--data-dir`
+  when `cleanup.images` is on. A process with its own data dir does not see
+  the others' records, pins or in-flight updates and could remove an image
+  they still need.
 - Only images Bulwark itself superseded are removed, never anything else on
   the host (no general prune). Removal passes `noprune=true`, so untagged
   parent images are never removed with it.
