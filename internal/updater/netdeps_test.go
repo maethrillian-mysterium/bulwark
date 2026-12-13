@@ -600,7 +600,10 @@ func TestNetDeps_LaterDependentFailureUndoesEarlierOnes(t *testing.T) {
 	}
 }
 
-func TestNetDeps_CancelledContextDuringRepointStillUndoes(t *testing.T) {
+// U10i: from the stop on, the update runs on a context the caller cannot
+// cancel, so a cancel during the re-point no longer undoes a healthy update:
+// it finishes, and the dependent stays on the new parent.
+func TestNetDeps_CancelledContextDuringRepointStillFinishes(t *testing.T) {
 	u, fd := ndFixture(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	fd.hook = func(op string) {
@@ -609,14 +612,11 @@ func TestNetDeps_CancelledContextDuringRepointStillUndoes(t *testing.T) {
 		}
 	}
 	res := u.ApplyWithOptions(ctx, "p-id", ndTarget, ApplyOptions{})
-	if res.Outcome != OutcomeRolledBack || !res.RolledBack {
+	if res.Outcome != OutcomeApplied {
 		t.Fatalf("outcome %s err %v\nops %v", res.Outcome, res.Err, fd.ops)
 	}
-	if fd.containers["d-id"].Name != "/sidecar" {
-		t.Errorf("old dependent left as %s", fd.containers["d-id"].Name)
-	}
-	if !contains(fd.removed, "new-sidecar") {
-		t.Errorf("new dependent not removed: %v", fd.ops)
+	if contains(fd.removed, "new-sidecar") || !contains(fd.removed, "d-id") {
+		t.Errorf("want the new dependent kept and the old one removed: %v", fd.ops)
 	}
 }
 
