@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ranklancer/bulwark/internal/api"
@@ -273,6 +274,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		allEvents := notifier.EventsFromScan(results, res.FinishedAt.UTC())
 		if len(res.Applies) > 0 {
 			adjustEventActions(allEvents, res.Applies)
+			allEvents = dropNotStarted(allEvents, res.Applies)
 		}
 
 		// Approval decisions take priority — they silence forever, not just
@@ -286,7 +288,11 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 
 		if len(afterDedup) > 0 {
 			toDispatch := afterDedup
-			if cfg.DigestBuffer != nil {
+			// A cycle whose context ended (shutdown drain, trigger timeout)
+			// does not buffer: the digest scheduler may already have stopped
+			// and the buffer is lost at exit, so an update finished during
+			// the drain would never be reported.
+			if cfg.DigestBuffer != nil && ctx.Err() == nil {
 				urgent, buffered := notifier.SplitForDigest(afterDedup)
 				if len(buffered) > 0 {
 					cfg.DigestBuffer.Add(buffered)
@@ -299,8 +305,10 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 			}
 			if len(toDispatch) > 0 {
 				res.Dispatched = toDispatch
-				res.Dispatch = cfg.Dispatcher.Dispatch(ctx, toDispatch)
-				markSentEvents(cfg.Store, toDispatch, res.Dispatch, res.FinishedAt, logger)
+				dctx, cancel := outcomeDispatchContext(ctx, res.Applies)
+				res.Dispatch = cfg.Dispatcher.Dispatch(dctx, toDispatch)
+				cancel()
+				markSentEvents(cfg.Store, withoutInterrupted(toDispatch, res.Applies), res.Dispatch, res.FinishedAt, logger)
 			}
 		}
 	}
@@ -382,4 +390,79 @@ func filterUrgentSafe(results []scanner.Result) []scanner.Result {
 		}
 	}
 	return out
+}
+
+// outcomeDispatchBudget bounds the notification of apply outcomes that is
+// sent after the cycle's own context has ended.
+const outcomeDispatchBudget = 30 * time.Second
+
+// outcomeDispatchContext is the context the cycle's notifications are sent
+// on. An update runs to its end on a detached context even when the cycle's
+// context ends (a shutdown drain, a trigger timeout), and its journal entry
+// is cleared when it does, so startup recovery will not report it either: a
+// cancelled context, before or during the send, would silently drop the
+// "updated" or "rolled back" alarm. So when the cycle attempted an update,
+// or its context has ended, the send is detached from it. While the cycle's
+// context lives the send is bounded only as before (each channel's own
+// timeouts); once it ends the send has outcomeDispatchBudget left.
+func outcomeDispatchContext(ctx context.Context, applies map[string]applyOutcome) (context.Context, context.CancelFunc) {
+	detach := ctx.Err() != nil // a cycle that ended still reports what it found
+	for _, oc := range applies {
+		if oc.Outcome != "" && !oc.NotStarted {
+			detach = true
+			break
+		}
+	}
+	if !detach {
+		return ctx, func() {}
+	}
+	dctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	var (
+		mu    sync.Mutex
+		timer *time.Timer
+	)
+	stopWatch := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		timer = time.AfterFunc(outcomeDispatchBudget, cancel)
+	})
+	return dctx, func() {
+		stopWatch()
+		mu.Lock()
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
+		cancel()
+	}
+}
+
+// dropNotStarted removes the events of updates the cycle was cancelled
+// before starting. Sent now they would read "needs review" for an update
+// that will auto-apply, and being marked sent they would silence the
+// "Auto-updated" notice of the cycle that does apply it.
+func dropNotStarted(events []notifier.Event, applies map[string]applyOutcome) []notifier.Event {
+	kept := events[:0]
+	for _, e := range events {
+		if oc, ok := applies[e.Container]; ok && oc.NotStarted {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept
+}
+
+// withoutInterrupted leaves out the events of interrupted updates (see
+// applyOutcome.Interrupted) from those marked sent: marked, the alarm's
+// dedup key would silence the "Auto-updated" notice of the next cycle,
+// which retries the update.
+func withoutInterrupted(events []notifier.Event, applies map[string]applyOutcome) []notifier.Event {
+	kept := make([]notifier.Event, 0, len(events))
+	for _, e := range events {
+		if oc, ok := applies[e.Container]; ok && oc.Interrupted {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept
 }
