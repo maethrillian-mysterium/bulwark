@@ -1,18 +1,33 @@
 name: release
 
-# Builds and publishes the multi-arch Bulwark image to GHCR. Two
-# triggers:
+# Release pipeline. Jobs by trigger:
 #
-#   * push: tags starting with "v" — produces immutable version tags
-#     (e.g. v0.1.0 → ghcr.io/<owner>/bulwark:0.1.0 and :0.1).
-#   * push to main — updates ghcr.io/<owner>/bulwark:latest.
+#   * push of a v* tag (release or release candidate):
+#       preflight -> build-and-push (multi-arch GHCR image, cosign by digest,
+#                                    BuildKit SBOM + provenance, attestation)
+#                 -> binaries       (GoReleaser: linux amd64/arm64 archives,
+#                                    checksums.txt, CycloneDX SBOMs, cosign
+#                                    bundle, provenance attestation; creates a
+#                                    DRAFT GitHub release)
+#   * push to main: build-and-push only; updates ghcr.io/<owner>/bulwark:main
+#     and :latest.
+#   * pull_request touching the release files, or workflow_dispatch from a
+#     branch: dry-run only. It builds, signs and verifies everything the real
+#     release produces, but pushes nothing to GHCR and creates no release.
 #
 # Operators in production should pin to a versioned tag, not :latest.
+# Process and verification commands: docs/release/README.md.
 on:
   push:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .goreleaser.yaml
+      - Dockerfile
+      - go.mod
 
 # Nothing at the top level; the publishing job asks for exactly what it uses.
 permissions: {}
@@ -29,13 +44,54 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # Tag pushes only. Refuses a malformed tag, a tag whose commit is not on
+  # main, or a tag with no committed release notes, before anything is built.
+  preflight:
+    name: tag preflight
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check tag, ancestry and release notes
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; then
+            echo "::error::tag '$TAG' must look like v1.2.3 or v1.2.3-rc.1" >&2
+            exit 1
+          fi
+          # Fetch main by name so the check does not depend on checkout depth.
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::tagged commit $SHA is not an ancestor of origin/main" >&2
+            exit 1
+          fi
+          if [ ! -f "docs/release/notes/${TAG}.md" ]; then
+            echo "::error::docs/release/notes/${TAG}.md is missing; commit release notes before tagging" >&2
+            exit 1
+          fi
+          echo "preflight ok: $TAG at $SHA"
+
   build-and-push:
     name: build & push image
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # Only main and v* tags may produce a signed, attested image. A manual
     # dispatch from any other branch must not mint project-signed images.
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    # On a tag push the preflight must have passed; on main it is skipped.
+    needs: preflight
+    if: >-
+      !cancelled()
+      && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped')
+      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: read
       packages: write       # push to GHCR
@@ -58,6 +114,12 @@ jobs:
           v="$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2 }' go.mod)"
           [ -n "$v" ] || { echo "::error::no toolchain line in go.mod" >&2; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
+      # The commit time, not the repository's updated_at (which is when the
+      # repo was last touched), so a rebuild of one commit stamps the same date.
+      - name: Commit timestamp
+        id: stamp
+        run: echo "date=$(git log -1 --format=%cI)" >> "$GITHUB_OUTPUT"
+
       - name: Set up Docker buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
@@ -107,7 +169,7 @@ jobs:
             GO_VERSION=${{ steps.gover.outputs.version }}
             VERSION=${{ steps.meta.outputs.version }}
             COMMIT=${{ github.sha }}
-            DATE=${{ github.event.repository.updated_at }}
+            DATE=${{ steps.stamp.outputs.date }}
           # No shared Actions cache on the publishing path: any main-scoped
           # job could write cache entries that a signed tag build would then
           # ship (cache poisoning). Builds are slower; minutes are free on
@@ -145,3 +207,291 @@ jobs:
           TAGS: ${{ steps.meta.outputs.tags }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: printf 'Pushed %s\ndigest %s\n' "$TAGS" "$DIGEST"
+
+  # Tag pushes only. Builds the release archives with GoReleaser and creates
+  # a DRAFT GitHub release; the maintainer reviews and publishes it by hand
+  # (published releases are immutable). The same steps run, minus publishing,
+  # in the dry-run job below.
+  binaries:
+    name: binaries & draft release
+    needs: preflight
+    if: >-
+      !cancelled()
+      && needs.preflight.result == 'success'
+      && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write       # create the draft release and upload assets
+      id-token: write       # keyless cosign signing + provenance attestation
+      attestations: write   # store the build provenance attestation
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0    # GoReleaser derives the version from the tag
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # The binary embeds the React dashboard. Build the real bundle first,
+      # as the Dockerfile does. The build rewrites the committed placeholder
+      # internal/api/ui-react/dist/index.html; skip-worktree hides that from
+      # GoReleaser's clean-tree check without touching the commit.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Build web bundle
+        run: |
+          set -euo pipefail
+          (cd web && npm ci --no-audit --no-fund && npm run build)
+          git update-index --skip-worktree internal/api/ui-react/dist/index.html
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: v1.57.2
+      - name: Put syft on PATH
+        env:
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: dirname "$SYFT_CMD" >> "$GITHUB_PATH"
+
+      # Same cosign as the image job (the installer's default release).
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: GoReleaser (draft release)
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.20.6
+          args: release --clean --release-notes docs/release/notes/${{ github.ref_name }}.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # GitHub build provenance for each archive and the checksums file.
+      # Verify with: gh attestation verify <file> -R <owner>/bulwark
+      - name: Attest build provenance (archives + checksums)
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/checksums.txt
+
+  # Pull requests touching the release files, and manual dispatch from any
+  # branch that is not main or a tag. Proves the release machinery works
+  # before a tag exists: builds, signs and verifies binaries, SBOMs and a
+  # multi-arch image. It cannot publish: no packages or contents write, a
+  # throwaway registry on localhost, no GitHub release. Fork PRs are skipped
+  # because they get no OIDC token to sign with.
+  dry-run:
+    name: dry run (build, sign, verify)
+    if: >-
+      (github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository)
+      || (github.event_name == 'workflow_dispatch'
+        && github.ref != 'refs/heads/main'
+        && !startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write       # keyless cosign signing + provenance attestation
+      attestations: write   # store the (throwaway) build provenance attestation
+    services:
+      registry:
+        # Throwaway local registry; the dry run never touches GHCR.
+        image: registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        ports:
+          - 5000:5000
+    env:
+      # The exact signing identity Fulcio records for this run: the workflow
+      # file at the ref it ran from (refs/pull/N/merge on a pull request).
+      CERT_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+      OIDC_ISSUER: https://token.actions.githubusercontent.com
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # Same web-bundle build as the binaries job (kept in step by hand).
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Build web bundle
+        run: |
+          set -euo pipefail
+          (cd web && npm ci --no-audit --no-fund && npm run build)
+          git update-index --skip-worktree internal/api/ui-react/dist/index.html
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: v1.57.2
+      - name: Put syft on PATH
+        env:
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: dirname "$SYFT_CMD" >> "$GITHUB_PATH"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # --snapshot builds everything, writes SBOMs and still signs (the sign
+      # step is not skipped in snapshot mode); it only skips publishing.
+      - name: GoReleaser snapshot (binaries, archives, SBOMs, signature)
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.20.6
+          args: release --snapshot --clean
+
+      - name: Verify checksums signature (exact identity)
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          cosign verify-blob \
+            --bundle checksums.txt.sigstore.json \
+            --certificate-identity "$CERT_IDENTITY" \
+            --certificate-oidc-issuer "$OIDC_ISSUER" \
+            checksums.txt
+
+      - name: Verify checksums
+        working-directory: dist
+        run: sha256sum -c checksums.txt
+
+      - name: Verify SBOMs are CycloneDX
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sboms=(*.cyclonedx.json)
+          [ "${#sboms[@]}" -eq 2 ] || { echo "::error::expected 2 SBOMs, found ${#sboms[@]}" >&2; exit 1; }
+          for f in "${sboms[@]}"; do
+            jq -e '.bomFormat == "CycloneDX"' "$f" > /dev/null
+            echo "ok: $f"
+          done
+
+      - name: Verify binary stamping (version and full commit)
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version dist/metadata.json)"
+          commit="$(git rev-parse HEAD)"
+          tmp="$(mktemp -d)"
+          tar -xzf "dist/bulwark_${version}_linux_amd64.tar.gz" -C "$tmp" bulwark
+          out="$("$tmp/bulwark" version)"
+          echo "$out"
+          grep -qF "bulwark ${version} " <<<"$out" || { echo "::error::version not stamped" >&2; exit 1; }
+          grep -qF "commit ${commit}," <<<"$out" || { echo "::error::full commit not stamped" >&2; exit 1; }
+
+      - name: Attest build provenance (archives)
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Verify provenance attestation (gh attestation verify)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for f in dist/*.tar.gz; do
+            # The attestation can take a moment to become queryable.
+            ok=0
+            for attempt in 1 2 3 4 5 6; do
+              if gh attestation verify "$f" -R "$REPO" \
+                  --signer-workflow "${REPO}/.github/workflows/release.yml"; then
+                ok=1; break
+              fi
+              sleep 10
+            done
+            [ "$ok" -eq 1 ] || { echo "::error::attestation for $f did not verify" >&2; exit 1; }
+          done
+
+      # --- Image: same build as build-and-push, against localhost:5000. ---
+      # Duplicated on purpose: the real job pushes to GHCR and must not share
+      # steps with a job that runs on untrusted PR refs.
+      - name: Go version from go.mod
+        id: gover
+        run: |
+          v="$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2 }' go.mod)"
+          [ -n "$v" ] || { echo "::error::no toolchain line in go.mod" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Commit timestamp
+        id: stamp
+        run: |
+          echo "date=$(git log -1 --format=%cI)" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # Lets the BuildKit container push to the registry service on the
+          # runner's localhost:5000.
+          driver-opts: network=host
+
+      - name: Build and push (local registry)
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: localhost:5000/bulwark:dryrun
+          build-args: |
+            GO_VERSION=${{ steps.gover.outputs.version }}
+            VERSION=0.0.0-dryrun
+            COMMIT=${{ steps.stamp.outputs.commit }}
+            DATE=${{ steps.stamp.outputs.date }}
+          no-cache: true
+          sbom: true
+          provenance: mode=max
+
+      - name: Sign image (keyless, by digest)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes --allow-http-registry "localhost:5000/bulwark@${DIGEST}"
+
+      - name: Verify image signature (exact identity)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign verify --allow-http-registry \
+            --certificate-identity "$CERT_IDENTITY" \
+            --certificate-oidc-issuer "$OIDC_ISSUER" \
+            "localhost:5000/bulwark@${DIGEST}" > /dev/null
+
+      - name: Verify image SBOM attestation and stamping
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          COMMIT: ${{ steps.stamp.outputs.commit }}
+        run: |
+          set -euo pipefail
+          ref="localhost:5000/bulwark@${DIGEST}"
+          docker buildx imagetools inspect "$ref" --format '{{ json .SBOM }}' > sbom.json
+          jq -e '(."linux/amd64" | length) > 0 and (."linux/arm64" | length) > 0' sbom.json > /dev/null
+          out="$(docker run --rm "$ref" version)"
+          echo "$out"
+          grep -qF "bulwark 0.0.0-dryrun " <<<"$out" || { echo "::error::image version not stamped" >&2; exit 1; }
+          grep -qF "commit ${COMMIT}," <<<"$out" || { echo "::error::image commit not stamped" >&2; exit 1; }
+
+      - name: Upload dry-run artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dry-run
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
