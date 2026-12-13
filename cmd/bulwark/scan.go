@@ -209,6 +209,7 @@ Flags:`)
 
 	var upd *updater.Updater
 	var verifyGate *verify.Gate
+	noteImageCleanupNeedsApply(loaded, *apply, logger)
 	if *apply {
 		// scan.go's one-shot CLI doesn't have a daemon-owned configstore;
 		// pass nil so only yaml is consulted. Enforced before the client
@@ -248,6 +249,12 @@ Flags:`)
 				return fmt.Errorf("scan: verify: %w", err)
 			}
 			verifyGate = g
+		}
+		enableCrashSafety(context.Background(), upd, *dataDir, dockerLister(dockerClient), logger)
+		// Recover only with a data directory: its lock is what keeps this
+		// one-shot run off an update the daemon is running.
+		if *dataDir != "" && !*dryRun {
+			runStartupRecovery(context.Background(), upd, dockerLister(dockerClient), st, nil, dispatcher.Dispatch, logger)
 		}
 	}
 

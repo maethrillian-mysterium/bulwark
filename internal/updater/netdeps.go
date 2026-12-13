@@ -163,11 +163,10 @@ func withNetworkMode(cfg docker.CreateContainerConfig, mode string) (docker.Crea
 // namespace and prepares its re-creation up front, before the parent is
 // touched. It fails closed: any doubt returns ErrDependentsUnverifiable.
 //
-// Crash recovery (not implemented here): a crash between a dependent's rename
-// and its re-creation leaves it as "<name>-bulwark-old" with the old parent
-// gone, so a restart cannot fix it; recovery must recreate it against the
-// current parent. The apply journal (U10i) should record dependents so that
-// recovery knows about them.
+// Crash recovery: the apply journal records the dependents and enters
+// "repointing" before any is recreated. A crash before that is rolled back
+// at the next start and the dependents restarted; a crash during it (a
+// dependent may be left as "<name>-bulwark-old") is reported for a human.
 func (u *Updater) findDependents(ctx context.Context, parent *docker.ContainerInspect) ([]*netDependent, error) {
 	fail := func(format string, args ...any) ([]*netDependent, error) {
 		return nil, fmt.Errorf("%w: "+format, append([]any{ErrDependentsUnverifiable}, args...)...)
@@ -588,7 +587,7 @@ func (u *Updater) restartDependents(deps []*netDependent, logger *slog.Logger) e
 			errs = append(errs, fmt.Errorf("dependent %s: not restarted: its undo failed", d.name))
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+		ctx, cancel := context.WithTimeout(context.Background(), u.dependentRestartBudget(d))
 		err := u.restartDependent(ctx, d)
 		cancel()
 		if err != nil {
@@ -600,6 +599,18 @@ func (u *Updater) restartDependents(deps []*netDependent, logger *slog.Logger) e
 		return nil
 	}
 	return rollbackErrors(errs)
+}
+
+// dependentRestartBudget bounds one restartDependent: the stop with its
+// settle window, the start and its confirmation, and the health wait
+// (which includes the stability window for a container with no
+// HEALTHCHECK).
+func (u *Updater) dependentRestartBudget(d *netDependent) time.Duration {
+	var grace time.Duration
+	if d.insp != nil {
+		grace, _ = d.insp.HealthcheckStartPeriod()
+	}
+	return u.stopSettleWindow(d.insp) + 2*u.recoveryTimeout() + u.healthBudget(grace, d.healthTimeout)
 }
 
 func (u *Updater) restartDependent(ctx context.Context, d *netDependent) error {
@@ -695,12 +706,12 @@ func isCtxErr(err error) bool {
 // rollbackWithStrays is rollbackPreserved preceded, once the new parent exists,
 // by the check for containers that joined it; the rollback always runs, and
 // any such joiner makes the outcome rollback_failed.
-func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*netDependent, originalName, preservedName, newID, snapshotID string, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
+func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*netDependent, originalName, preservedName, newID string, newRan bool, snapshotID string, snapshotDestroyed *bool, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, policy docker.RestartPolicy, logger *slog.Logger) error {
 	var strayErr error
 	if newID != "" {
 		strayErr = u.strayJoinersOfNew(newID, originalName, deps)
 	}
-	return joinRollbackErrs(strayErr, u.rollbackPreserved(parent.ID, originalName, preservedName, newID, snapshotID, restoreGuard, hctx, rollbackHook, hookRunner, logger))
+	return joinRollbackErrs(strayErr, u.rollbackPreserved(parent.ID, originalName, preservedName, newID, newRan, snapshotID, snapshotDestroyed, restoreGuard, hctx, rollbackHook, hookRunner, policy, logger))
 }
 
 // crashLooping reports whether a container is mid restart-policy restart, or

@@ -293,6 +293,7 @@ Flags:`)
 		return fmt.Errorf("run: %w", snapErr)
 	}
 	var upd *updater.Updater
+	noteImageCleanupNeedsApply(loaded, *apply, logger)
 	if *apply {
 		if dc, ok := dockerClient.(*docker.Client); ok {
 			var err error
@@ -305,6 +306,7 @@ Flags:`)
 		} else {
 			return errors.New("run: --apply requires a real Docker client (or an injected updater for tests)")
 		}
+		enableCrashSafety(context.Background(), upd, *dataDir, dockerLister(dockerClient), logger)
 	}
 
 	// CVE/security-urgency source (opt-in via the security block). Built
@@ -670,6 +672,14 @@ Flags:`)
 		"store", st != nil,
 		"schedule", scheduleDescr,
 	)
+
+	// --- Finish or undo updates a crash interrupted (U10i) ---------------
+	// Before the first scan, so no update starts on a half-updated
+	// container. It holds the apply lock, so it cannot touch an update a
+	// `scan --apply` sharing the data directory is running.
+	if upd != nil && !*dryRun {
+		runStartupRecovery(ctx, upd, dockerLister(dockerClient), st, eventBus, notifierRegistry.Dispatcher().Dispatch, logger)
+	}
 
 	// --- Run scheduler + HTTP server in parallel ------------------------
 	var (

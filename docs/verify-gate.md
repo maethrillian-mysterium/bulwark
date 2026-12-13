@@ -117,9 +117,12 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    lock for more than 30 seconds). A held container still holds its compose
    project and its `bulwark.depends-on` dependents in a cycle where its own
    scan errors: its last candidate digest is taken from its newest good scan
-   in history (the last 20 recorded scans) and judged the same way, and its
+   (one that learned both digests) in history (the last 20 recorded scans) and judged the same way, and its
    own failures recorded after that scan, or with no such scan, hold until
-   re-approved. Recreating it releases nothing. Any failure counts, including a pull or
+   re-approved. A container that was held for a failed update when it was
+   last evaluated keeps holding while its scan errors even after a
+   re-approval (the stack-hold memory below): the approval takes effect on
+   the next scan that succeeds. Recreating it releases nothing. Any failure counts, including a pull or
    pre-update hook failure that never touched the container, so a transient
    registry error also needs a re-approval; a shutdown that interrupts an
    update before any rollback is not counted. Until re-approved, a held update
@@ -128,6 +131,52 @@ With `--apply`, an update auto-applies only when **all** of these hold:
 Everything else stays REVIEW and is reported as "needs review". `--apply`
 without a data dir applies nothing, because nothing can be pinned or
 remembered.
+
+A check that cannot run never releases a hold. Every `--apply` cycle (not a
+dry-run) records in `<data-dir>/stack-holds.json` which containers it held
+and why: a trust-gate block, a snapshot hold, unusable labels, a failed
+update, an update the updater refused without touching anything
+(verify-before-pull, shared-network dependents), or an update stack-skipped
+behind one of those or behind a container held from this memory. In a later cycle
+where such a container's scan errors, or succeeds without learning both its
+running and its registry digest, it keeps holding its compose project and its
+`bulwark.depends-on` dependents, whatever changed since (a new approval, a
+fixed label). An incomplete scan that would have been stack-skipped this
+cycle (its compose project held or failed, or a dependency held, failed or
+itself such a scan, to any depth) also holds its own `bulwark.depends-on`
+dependents, as that stack-skip would have. The same holds when its scan succeeds
+but a check on it cannot run (a signature check that errored, a cooldown that
+could not be measured, unreadable failure or approval state). In an
+urgent-only or per-image run, a container outside the selection that has
+such a record rides along as a hold, whatever its scan says.
+
+A record is cleared only by a cycle that reaches a definite verdict on the
+container that is not a hold: no update (both digests known), BREAKING,
+REVIEW awaiting approval, rejected, deferred by a measured cooldown, SAFE
+without a verified signature, applied, or marked `bulwark.monitor-only`
+(which never holds anything) with a scan that learned both digests. A cycle
+whose checks could not run (unreadable failure, approval or first-seen state,
+no blocking vulnerability scan, a signature check that errored, an apply
+cancelled before it ran) and a skipped
+container (excluded, opted out, crash-looping) keep the record as it is. A
+crash-looping container holds its stack live for as long as it crash-loops,
+and neither it nor a skip behind it is recorded (nor is a skip behind a
+failure this cycle, which the failure memory covers, or behind an unselected
+peer of a per-image trigger, which holds live). A record matches the
+container's ID, or its name in the same compose project, so recreating it
+releases nothing. Writers in different processes serialise on
+`stack-holds.lock`, and a clear never drops a hold recorded after the scan
+it judges started. An unreadable or damaged file holds every container whose
+scan errors or misses a digest (an image without a registry digest, too) and
+is never overwritten; restore or delete it after review
+(deleting it releases every remembered hold, except holds a running process could not write yet, which its next write records again). A record that cannot be written
+is held in memory and written by the next write that succeeds; until then it
+lasts until the process exits, which for a one-shot `scan --apply` is the
+end of that run. A container that was
+held and whose registry lookup now always fails (a locally built image)
+therefore keeps its stack and its dependents held until the lookup works
+again, until it is recreated in another compose project, or until the file is
+cleared.
 
 ## 4. Configuration reference
 
@@ -240,6 +289,9 @@ Upgrading:
   `bulwark admit` too.
 - An existing but empty `failed-applies.json` now holds every update (it can
   only be damage); restore or delete it after review.
+- A container whose scan errors now keeps any hold it had at its last
+  evaluation, not only a failed update (`stack-holds.json`, above). The
+  file starts empty, so holds made before the upgrade are not remembered.
 - Break-glass, hook, snapshot and `bulwark.enable` labels must be recorded with
   `bulwark labels trust` before they count; until then their containers are
   held ([label-provenance.md](label-provenance.md)).

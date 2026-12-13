@@ -106,6 +106,16 @@ type fakeDocker struct {
 	imageHook func(ref string)
 	// healthUntil reports HealthStarting for a container ID until the time.
 	healthUntil map[string]time.Time
+	// removedImages lists the image IDs RemoveImage was called with;
+	// imageErrs scripts an error per image ID.
+	removedImages []string
+	imageErrs     map[string]error
+}
+
+func (f *fakeDocker) RemoveImage(_ context.Context, id string) error {
+	f.ops = append(f.ops, "remove-image:"+id)
+	f.removedImages = append(f.removedImages, id)
+	return f.imageErrs[id]
 }
 
 // fail returns the injected error for op, or the per-target "op:target" one.
@@ -339,7 +349,8 @@ func TestApply_HappyPath_NoHealthcheck(t *testing.T) {
 	}
 
 	// Expected operation order:
-	//   inspect old → inspect old image (create config) → pull → stop old →
+	//   inspect old → inspect old image (create config) → check the
+	//   preserved name is free → pull → stop old →
 	//   rename old → create new → start new → inspect new (health) ... →
 	//   remove old.
 	// Inspect runs first so we know OldImage for hook context before pulling.
@@ -347,6 +358,7 @@ func TestApply_HappyPath_NoHealthcheck(t *testing.T) {
 		"inspect:old-id",
 		"inspect-image:sha256:old-old-id",
 		"list",
+		"inspect:sonarr-bulwark-old",
 		"pull:lscr.io/linuxserver/sonarr:4.0.11-ls47",
 		"list", // dependents re-check right before the stop
 		"stop:old-id",

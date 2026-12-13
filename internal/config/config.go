@@ -40,7 +40,16 @@ type Config struct {
 	Verify         VerifyConfig         `yaml:"verify"`
 	Capture        CaptureConfig        `yaml:"capture"`
 	Cooldown       CooldownConfig       `yaml:"cooldown"`
+	Cleanup        CleanupConfig        `yaml:"cleanup"`
 	Sources        []SourceConfig       `yaml:"sources"`
+}
+
+// CleanupConfig is the opt-in housekeeping block.
+type CleanupConfig struct {
+	// Images removes the image an --apply update superseded once it is no
+	// longer the rollback image (see docs/DEPLOY.md). Off by default. Needs
+	// --data-dir, which records the superseded images.
+	Images bool `yaml:"images"`
 }
 
 // SecurityConfig is the opt-in CVE/security-urgency block. When Enabled is

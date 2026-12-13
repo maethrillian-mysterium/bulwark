@@ -84,9 +84,16 @@ var failedLockWait = 30 * time.Second
 // failedLockWait. bulwark ships for Linux only; flock is also available on
 // the BSDs and macOS.
 func (s *Store) lockFailed() (func(), error) {
-	f, err := os.OpenFile(s.failedLockPath(), os.O_RDWR|os.O_CREATE, 0o600) // #nosec G304 -- fixed name under the data dir
+	return lockDataFile(s.failedLockPath(), "failed applies")
+}
+
+// lockDataFile takes an exclusive flock on the lock file at path (a fixed
+// name under the data dir), waiting at most failedLockWait. what names the
+// state in errors.
+func lockDataFile(path, what string) (func(), error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) // #nosec G304 -- fixed name under the data dir
 	if err != nil {
-		return nil, fmt.Errorf("store: open failed-applies lock: %w", err)
+		return nil, fmt.Errorf("store: open %s lock: %w", what, err)
 	}
 	deadline := time.Now().Add(failedLockWait)
 	for {
@@ -96,7 +103,7 @@ func (s *Store) lockFailed() (func(), error) {
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) || time.Now().After(deadline) {
 			_ = f.Close()
-			return nil, fmt.Errorf("store: lock failed applies: %w", err)
+			return nil, fmt.Errorf("store: lock %s: %w", what, err)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
