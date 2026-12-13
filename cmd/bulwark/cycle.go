@@ -273,6 +273,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		allEvents := notifier.EventsFromScan(results, res.FinishedAt.UTC())
 		if len(res.Applies) > 0 {
 			adjustEventActions(allEvents, res.Applies)
+			allEvents = dropNotStarted(allEvents, res.Applies)
 		}
 
 		// Approval decisions take priority — they silence forever, not just
@@ -404,7 +405,7 @@ const outcomeDispatchBudget = 30 * time.Second
 // whether or not the cycle's context has ended yet.
 func outcomeDispatchContext(ctx context.Context, applies map[string]applyOutcome) (context.Context, context.CancelFunc) {
 	for _, oc := range applies {
-		if oc.Outcome != "" {
+		if oc.Outcome != "" && !oc.NotStarted {
 			return context.WithTimeout(context.WithoutCancel(ctx), outcomeDispatchBudget)
 		}
 	}
@@ -414,4 +415,19 @@ func outcomeDispatchContext(ctx context.Context, applies map[string]applyOutcome
 	// No update was attempted, but a cycle that ended still reports what it
 	// found (holds, failures before any change) rather than nothing.
 	return context.WithTimeout(context.WithoutCancel(ctx), outcomeDispatchBudget)
+}
+
+// dropNotStarted removes the events of updates the cycle was cancelled
+// before starting. Sent now they would read "needs review" for an update
+// that will auto-apply, and being marked sent they would silence the
+// "Auto-updated" notice of the cycle that does apply it.
+func dropNotStarted(events []notifier.Event, applies map[string]applyOutcome) []notifier.Event {
+	kept := events[:0]
+	for _, e := range events {
+		if oc, ok := applies[e.Container]; ok && oc.NotStarted {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept
 }

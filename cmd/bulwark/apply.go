@@ -32,6 +32,12 @@ type applyOutcome struct {
 	BreakGlass   bool   // trust gate failed but an audited break-glass override applied
 	HoldReason   string // when Blocked by something other than the trust gate (e.g. a snapshot hold): why, and how to unblock
 	Err          error
+	// NotStarted: the cycle was cancelled (shutdown drain, trigger timeout)
+	// before this update touched any container, so it was never attempted
+	// or stopped before its stop. Not a failure: no alarm, no failure memory,
+	// no stack-skip of its peers, no notification this cycle (the next cycle
+	// picks the update up and reports it then).
+	NotStarted bool
 	// Outcome is the updater's classified outcome (empty when no apply was
 	// attempted). The dead-man ping reads rollback_failed and
 	// stop_failed_restored from it.
@@ -408,6 +414,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			// stack-skip its peers and hold its digest in failure memory).
 			// The next cycle picks them up.
 			logger.Info("apply: not started, the cycle was cancelled", "container", r.Container.Name, "reason", err)
+			out[r.Container.Name] = applyOutcome{NotStarted: true, OldImage: r.Container.Image, NewImage: r.Reference.String()}
 			continue
 		}
 		// bulwark.depends-on: never apply on top of a dependency that did not
@@ -488,6 +495,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			idmap.learn(r.Container.ID, oc)
 		}
 		out[r.Container.Name] = oc
+		if oc.NotStarted {
+			continue
+		}
 		if oc.Blocked && !oc.Success {
 			// Refused without touching anything: record it now, as phase 1
 			// does, so a crash later in this phase cannot lose it. The
@@ -717,6 +727,15 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 		// was touched. Report it as a hold (deduped), not a failure alarm.
 		oc.Blocked = true
 		oc.HoldReason = "verify-before-pull: " + notifier.FailureReason(res.Err)
+	}
+	if res.Outcome == updater.OutcomeFailed && !res.VerifyBlocked && !res.DependentsBlocked &&
+		ctx.Err() != nil && (errors.Is(res.Err, context.Canceled) || errors.Is(res.Err, context.DeadlineExceeded)) {
+		// The cycle was cancelled before this update touched any container
+		// (OutcomeFailed: inspect, verify, hook, pull or snapshot): it did
+		// not fail, it never happened. See applyOutcome.NotStarted.
+		oc.NotStarted = true
+		logger.Info("apply: not started, the cycle was cancelled before the container was touched", "container", r.Container.Name, "reason", res.Err)
+		return oc
 	}
 	ev := store.AuditEvent{
 		Container: r.Container.Name,

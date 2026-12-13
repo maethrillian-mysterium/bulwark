@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -450,5 +451,135 @@ func TestRun_ServerStartFailureExits(t *testing.T) {
 		cancel()
 		<-done
 		t.Fatal("run kept running after its HTTP server failed to start")
+	}
+}
+
+// pullGateDocker blocks the first PullImage until its context ends, the way a
+// real pull is cut off by a shutdown.
+type pullGateDocker struct {
+	*stubUpdaterDocker
+	once    sync.Once
+	pulling chan struct{}
+}
+
+func (d *pullGateDocker) PullImage(ctx context.Context, ref string) error {
+	var err error
+	d.once.Do(func() {
+		close(d.pulling)
+		<-ctx.Done()
+		err = fmt.Errorf("pull %s: %w", ref, ctx.Err())
+	})
+	if err != nil {
+		return err
+	}
+	return d.stubUpdaterDocker.PullImage(ctx, ref)
+}
+
+// Shutdown before an update touches its container (here, mid-pull) is not a
+// failure: no alarm, no failure memory, no stack-skip of its compose peer and
+// no notification at all for either. The next cycle applies both and reports
+// them as auto-updated (nothing was marked sent to silence it).
+func TestSerializedScans_DrainBeforeStopIsNotAFailure(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	project := map[string]string{"com.docker.compose.project": "media"}
+	fd := &fakeDocker{
+		containers: []docker.Container{
+			{ID: "id-s", Name: "sonarr", Image: "registry.example.com/acme/sonarr:4.0.10", ImageID: "sha256:ls", Labels: project},
+			{ID: "id-r", Name: "radarr", Image: "registry.example.com/acme/radarr:5.1.0", ImageID: "sha256:lr", Labels: project},
+		},
+		images: map[string]*docker.ImageInspect{
+			"sha256:ls": {RepoDigests: []string{"registry.example.com/acme/sonarr@sha256:old1"}},
+			"sha256:lr": {RepoDigests: []string{"registry.example.com/acme/radarr@sha256:old2"}},
+		},
+	}
+	fr := &fakeRegistry{digests: map[string]string{
+		"registry.example.com/acme/sonarr:4.0.10": "sha256:new1",
+		"registry.example.com/acme/radarr:5.1.0":  "sha256:new2",
+	}}
+	pinAll(t, st, fd, fr)
+	mk := func(id, name, img string) *docker.ContainerInspect {
+		return &docker.ContainerInspect{
+			ID: id, Name: "/" + name, Image: "sha256:old", ImageRef: img, Running: true,
+			Config:          json.RawMessage(`{"Image":"` + img + `","Labels":{"com.docker.compose.project":"media"}}`),
+			HostConfig:      json.RawMessage(`{}`),
+			NetworkSettings: json.RawMessage(`{"Networks":{"n":{}}}`),
+		}
+	}
+	stub := &stubUpdaterDocker{
+		startupHealth: docker.HealthHealthy,
+		containers: map[string]*docker.ContainerInspect{
+			"id-s": mk("id-s", "sonarr", "registry.example.com/acme/sonarr:4.0.10"),
+			"id-r": mk("id-r", "radarr", "registry.example.com/acme/radarr:5.1.0"),
+		},
+	}
+	gate := &pullGateDocker{stubUpdaterDocker: stub, pulling: make(chan struct{})}
+	upd := &updater.Updater{Docker: gate, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+	cfg := config.Defaults()
+	cfg.Snapshots.Backend = "none"
+	cfg.Snapshots.AllowApplyWithoutBackend = true
+	rec := &liveCtxRecorder{}
+	disp := notifier.NewDispatcher([]notifier.Notifier{rec}, nil, 0)
+	var applies map[string]applyOutcome
+	job := func(ctx context.Context, _ *api.ScanFilter) error {
+		res, err := runScanCycle(ctx, scanCycleConfig{
+			Scanner:    &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig()), Config: cfg},
+			Store:      st,
+			Updater:    upd,
+			Dispatcher: disp,
+			DedupTTL:   24 * time.Hour,
+			Apply:      true,
+			Gate:       scanGate(),
+			Now:        time.Now,
+		})
+		applies = res.Applies
+		return err
+	}
+
+	scans := serializeScans(job)
+	cycleDone := make(chan error, 1)
+	go func() { cycleDone <- scans.TryRun(context.Background()) }()
+	select {
+	case <-gate.pulling:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first update never reached its pull")
+	}
+	scans.Drain()
+	<-cycleDone
+
+	if n := atomic.LoadInt32(&stub.stops); n != 0 {
+		t.Fatalf("stops = %d, want 0", n)
+	}
+	for name, oc := range applies {
+		if !oc.NotStarted {
+			t.Errorf("%s: outcome %+v, want NotStarted", name, oc)
+		}
+	}
+	rec.mu.Lock()
+	if len(rec.events) != 0 {
+		t.Errorf("shutdown before any change notified %+v, want nothing", rec.events)
+	}
+	rec.mu.Unlock()
+	for _, id := range [][2]string{{"id-s", "sonarr"}, {"id-r", "radarr"}} {
+		if recs, err := st.FailedAppliesForContainer(id[0], id[1]); err != nil || len(recs) != 0 {
+			t.Fatalf("failure memory for %s = %+v (%v), want none", id[1], recs, err)
+		}
+	}
+
+	// The next start: both apply, and both are reported.
+	if err := serializeScans(job).TryRun(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	updated := map[string]bool{}
+	for _, e := range rec.events {
+		if e.Action == types.ActionAutoUpdated {
+			updated[e.Container] = true
+		} else {
+			t.Errorf("unexpected event after restart: %s %s", e.Container, e.Action)
+		}
+	}
+	if !updated["sonarr"] || !updated["radarr"] {
+		t.Fatalf("auto-updated notices after restart = %v, want both", updated)
 	}
 }
