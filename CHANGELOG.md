@@ -1,0 +1,144 @@
+# Changelog
+
+All notable changes to Bulwark are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/). Release candidates are tagged
+`vX.Y.Z-rc.N`.
+
+## [1.0.0-rc.1] - Unreleased
+
+First release candidate. It covers everything merged since the public
+baseline (`ea92a3d`). `v1.0.0` follows after the release candidate has run
+unattended on the maintainer's own host for 28 days with an exercised
+rollback (see [docs/soak.md](docs/soak.md) and
+[docs/v1-plan.md](docs/v1-plan.md)).
+
+### Upgrade notes (breaking)
+
+Read these before upgrading an existing deployment.
+
+- **Strict configuration.** An unknown config key, or a documented key that
+  nothing consumes yet, now fails startup instead of being ignored. Run
+  `bulwark validate-config --config bulwark.yaml` before restarting.
+- **`queue approve` and `queue reject` need `--digest`.** Pass the full digest
+  you reviewed, as shown by `bulwark queue list`. An approval binds to that
+  digest, not to the tag, so a new digest pushed under the same tag needs a new
+  approval.
+- **Trust labels count only once recorded.** `bulwark.verify.break-glass` (and
+  its expiry), `bulwark.hook.*`, `bulwark.snapshot.*` and `bulwark.enable` are
+  honoured only while their value matches a record made with
+  `bulwark labels trust`. After the upgrade, every container carrying one of
+  these labels is held from auto-apply until you record it. This includes
+  `bulwark.enable=false` on bulwark's own container in the example compose
+  file. See [docs/label-provenance.md](docs/label-provenance.md).
+- **`--apply` needs a blocking vulnerability scan.** Without
+  `verify.vuln.block_threshold` and `security.cve_source`, nothing
+  auto-applies; updates are only reported. Unpinned and unsigned updates stay
+  in REVIEW, and a digest that failed or rolled back is not retried until
+  you re-approve it.
+- **Floating tags are no longer automatically SAFE.** A digest change on a tag
+  such as `16`, `stable` or `latest` is SAFE only when the image's
+  `org.opencontainers.image.version` shows a patch bump. Images without that
+  label (for example `postgres`) stay REVIEW.
+- **Restarting containers are skipped by default.** `docker.include_restarting`
+  defaults to `false`.
+- **Docker Engine 25 or newer (API 1.44) is required.** Older daemons are
+  refused at startup, and so is Podman or any runtime that does not identify
+  as a Docker Engine. See [docs/platform-support.md](docs/platform-support.md).
+- **`--apply` refuses to start without a working snapshot backend**, unless
+  `snapshots.allow_apply_without_backend` is set. A container that wants a
+  snapshot but has no target is held.
+- **New state files in the data directory:** `apply-journal.json`,
+  `apply.lock`, `failed-applies.json`, `first-seen.json`, `image-cleanup.json`,
+  `snapshot-retention.json` and `stack-holds.json`. Run `scan --apply` by hand
+  only with the daemon's own `--data-dir`, or it will not see these.
+- **Bulwark never updates its own container by default.**
+
+### Added
+
+- Opt-in and monitor-only label modes, and an explicit `depends-on` label
+  (#86).
+- Image cooldown: an update is deferred until bulwark has known its digest for
+  a minimum age, globally or per container (#95).
+- Opt-in cleanup of superseded images, keeping the image a rollback needs
+  (#104).
+- Native shoutrrr-format notification URLs for eight services, with
+  user-supplied templates for titles and bodies (#96).
+- Per-container overrides, with their hooks, from `overrides.containers`
+  (#81).
+- Docker API version negotiation, CLI-style discovery of the daemon
+  (`DOCKER_HOST`, then the current context, then the default socket) and TLS
+  settings (#93).
+- Restart of containers that share another container's network after the
+  parent is recreated, rolling the parent back if they fail health, or holding
+  the update when that cannot be verified (#99).
+- Health stability window for containers with no `HEALTHCHECK`, and retention
+  of the pre-update snapshot until the next successful cycle (#97).
+- Crash recovery: updates in flight when bulwark stopped are reconciled at
+  the next start, and applies are serialised across the scheduler, the API and
+  `scan --apply` (#89).
+- Small Watchtower parity items: per-image API trigger, scan jitter, dead-man
+  ping, include-restarting option, an explicit plain-HTTP registry option, and
+  review-queue entries pre-filled with scan result, changelog and signature
+  status (#98).
+- `bulwark labels trust|list|revoke` to record trust labels (#87).
+- Integration matrix against Docker Engine 25 and current, a CLI rollback
+  drill, and the soak kit (`docs/soak.md`, `scripts/soak-ledger.sh`) (#101).
+- Release pipeline: GHCR image, release archives for linux amd64 and arm64
+  with checksums, CycloneDX SBOMs, keyless cosign signatures and GitHub build
+  provenance attestations, plus a dry run that exercises all of it on a branch
+  (see [docs/release/README.md](docs/release/README.md)).
+- A migration guide for Watchtower and DIUN users
+  ([docs/migrating-from-watchtower-diun.md](docs/migrating-from-watchtower-diun.md))
+  and a platform support page.
+
+### Changed
+
+- Recreate now keeps the new image's own environment, command, entrypoint,
+  labels, healthcheck, working directory and user, and carries anonymous
+  volumes across (#75).
+- Docker calls use per-operation timeouts instead of a blanket 30 seconds
+  (#91).
+- Failed, rolled-back and held updates always notify, whatever `min_level`,
+  deduplication or the approval filter say (#70).
+- Rollback reports a distinct outcome (`rolled_back`, `rollback_failed`,
+  `stop_failed_restored`) and never starts the old container on data whose
+  restore failed (#66).
+- Snapshot backends fail closed: startup fails when the configured backend
+  cannot be built, and ZFS and Proxmox rollbacks are safer (#68, #74).
+- A container whose scan errors keeps any hold it had at its last evaluation;
+  holds are stored in `stack-holds.json` (#102).
+- Release image builds cross-compile instead of emulating build stages (#85).
+- The README, deployment guide and compose example match the code (#106).
+
+### Fixed
+
+- Docker Engine 29 rejected every create call with a 400 because no
+  `Content-Type` was sent; every update failed and rolled back (#65).
+- Container overrides and their hooks were parsed but never applied (#81).
+- Several rollback paths could leave a service down or on the wrong image
+  (#66, #74).
+- A held container no longer stops the rest of its compose stack from being
+  evaluated; dry-run reports held containers; `scan --apply` snapshots
+  auto-inferred datasets instead of holding them (#83, #88).
+- Snapshot command errors no longer include credentials (#79).
+- The binary's build date was the repository's last-update time; it is now the
+  commit time (release and CI image builds).
+
+### Security
+
+- Trust labels (break-glass, hooks, snapshot targets, `bulwark.enable`) are
+  honoured only when the operator recorded them, so a label baked into an
+  image or inherited from an earlier image cannot grant anything (#80, #87).
+  Break-glass needs an expiry of at most 30 days, and hook paths must sit
+  under `hooks_root`.
+- An update auto-applies only if verify ran and passed and the target is
+  pinned or signed; a digest that failed is not retried until re-approved
+  (#78, #94).
+- Approvals bind to the reviewed digest; a scanner error never honours
+  break-glass; an empty Trivy or Grype report is an error, not clean (#94).
+- CI and workflow hardening: pinned actions, least-privilege permissions,
+  gitleaks scoped to the tested ref, gosec and govulncheck on pull requests
+  (#64, #72, #73).
+
+[1.0.0-rc.1]: https://github.com/ranklancer/bulwark/compare/ea92a3d...main
