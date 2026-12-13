@@ -83,6 +83,37 @@ func TestCreateLostAck_StrayRemovedAndNameRestored(t *testing.T) {
 	}
 }
 
+// Docker's lookup by name falls back to an ID prefix. When a create fails
+// without making anything, an unrelated container whose ID starts with the
+// name must not be mistaken for the stray and removed.
+func TestCreateFailed_IDPrefixMatchIsNotRemoved(t *testing.T) {
+	d := newOutcomeDocker()
+	other := sampleInspect("app0123456789", "other", "docker.io/library/redis:7")
+	other.Running = true
+	d.containers["app0123456789"] = other
+	d.failurePoints["create"] = errors.New("boom")
+	fastUpdater(d).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	if containsOp(d.ops, "remove:app0123456789") {
+		t.Errorf("an unrelated container matched by ID prefix was removed: %v", d.ops)
+	}
+	if _, ok := d.containers["app0123456789"]; !ok {
+		t.Error("unrelated container gone")
+	}
+}
+
+// A container that holds the exact name but is not what the create made
+// (running, or another image) is left alone and the rollback fails closed.
+func TestCreateFailed_NameHolderNotOurCreateIsLeftAlone(t *testing.T) {
+	d := newOutcomeDocker()
+	d.failurePoints["create"] = errors.New("boom")
+	squatter := sampleInspect("squat-id", "app", "docker.io/library/redis:7")
+	d.containers["squat-id"] = squatter
+	fastUpdater(d).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	if containsOp(d.ops, "remove:squat-id") {
+		t.Errorf("foreign container holding the name removed: %v", d.ops)
+	}
+}
+
 func countOps(ops []string, op string) int {
 	n := 0
 	for _, o := range ops {

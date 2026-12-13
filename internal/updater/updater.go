@@ -680,7 +680,11 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		if stray, serr := u.Docker.InspectContainer(sctx, originalName); serr != nil {
 			logger.Warn("updater: create failed and the name could not be checked for a container the daemon may have created", "container", originalName, "err", serr)
 		} else if stray != nil && stray.ID != insp.ID {
-			strayID = stray.ID
+			if isOurLostCreate(stray, originalName, createCfg) {
+				strayID = stray.ID
+			} else {
+				logger.Warn("updater: create failed and the container found under the name is not the one it was creating: left alone", "container", originalName, "found", stray.ID, "found_name", stray.Name)
+			}
 		}
 		scancel()
 		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, strayID, false, res.SnapshotID, &res.SnapshotDestroyed, restoreGuard, hctx, opts.RollbackHook, hookRunner, origPolicy, logger)
@@ -829,6 +833,29 @@ func (u *Updater) buildCreateConfig(ctx context.Context, insp *docker.ContainerI
 		return docker.CreateContainerConfig{}, fmt.Errorf("old image %s not found", insp.Image)
 	}
 	return docker.NewCreateConfigFromInspect(insp, oldImage, targetImage)
+}
+
+// isOurLostCreate reports whether stray is the container a create of cfg under
+// name may have left behind when its ack was lost: Docker answers a lookup by
+// name that matches no name with a container whose ID merely starts with it,
+// so the name must match exactly (Docker returns it with a leading slash), the
+// container must never have been started, and it must carry the image the
+// create asked for. Anything else is somebody else's and is never removed.
+func isOurLostCreate(stray *docker.ContainerInspect, name string, cfg docker.CreateContainerConfig) bool {
+	if stray == nil || stray.Name != "/"+name || stray.Running || stray.Restarting {
+		return false
+	}
+	want := configImage(cfg.Config)
+	return want != "" && configImage(stray.Config) == want
+}
+
+// configImage returns the "Image" field of a container Config block.
+func configImage(raw json.RawMessage) string {
+	var c struct{ Image string }
+	if json.Unmarshal(raw, &c) != nil {
+		return ""
+	}
+	return c.Image
 }
 
 // finishRollback records the truthful outcome of a rollback triggered by

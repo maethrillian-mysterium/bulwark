@@ -565,7 +565,14 @@ func (u *Updater) undoDependents(deps []*netDependent) error {
 				continue
 			}
 			if stray != nil && stray.ID != d.oldID {
-				d.newID = stray.ID
+				if isOurLostCreate(stray, d.name, d.cfg) {
+					d.newID = stray.ID
+				} else if stray.Name == "/"+d.name {
+					// Holds the name but is not what the create made: leave it.
+					d.undoBad = true
+					errs = append(errs, fmt.Errorf("dependent %s: the container holding its name (%s) is not the one the create made; left alone", d.name, stray.ID))
+					continue
+				}
 			}
 		}
 		if d.newID != "" {

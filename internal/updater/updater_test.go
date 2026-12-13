@@ -173,6 +173,15 @@ func (f *fakeDocker) InspectContainer(_ context.Context, id string) (*docker.Con
 		}
 	}
 	if !ok {
+		// Docker falls back to an ID-prefix match when no name matches.
+		for cid, cc := range f.containers {
+			if cid == cc.ID && strings.HasPrefix(cc.ID, id) {
+				c, ok = cc, true
+				break
+			}
+		}
+	}
+	if !ok {
 		return nil, nil
 	}
 	if t, ok := f.healthUntil[id]; ok {
@@ -297,7 +306,7 @@ func (f *fakeDocker) CreateContainer(_ context.Context, name string, cfg docker.
 		Name:    "/" + name,
 		Running: false,
 		Health:  docker.HealthNone,
-		Config:  json.RawMessage(`{"Image":"new"}`),
+		Config:  createdConfig(cfg),
 	}
 	f.created = append(f.created, createRecord{Name: name, Image: "new"})
 	if lost {
@@ -1061,4 +1070,13 @@ func TestRollbackLogsCarryContainerName(t *testing.T) {
 			t.Errorf("no %q line in:\n%s", msg, buf.String())
 		}
 	}
+}
+
+// createdConfig is the Config a container made from cfg reports; a create
+// body without one keeps the legacy placeholder image.
+func createdConfig(cfg docker.CreateContainerConfig) json.RawMessage {
+	if len(cfg.Config) > 0 {
+		return cfg.Config
+	}
+	return json.RawMessage(`{"Image":"new"}`)
 }
