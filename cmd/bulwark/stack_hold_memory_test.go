@@ -1113,3 +1113,68 @@ func TestU10o_ChainBehindFailedDependency(t *testing.T) {
 		t.Fatalf("d must stay behind i -> failed f, got %+v", out)
 	}
 }
+
+// Review round 8, minor 1: a failed hold is remembered too. Its digest
+// failed on another container and no scan history is left, so only the
+// record keeps app held when its scan errors; a re-approval waits for the
+// next good scan.
+func TestU10o_FailedHoldIsRemembered(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	pinResults(t, st, results)
+	if err := st.RecordFailedApply(store.FailedApplyRecord{ContainerID: "other-id", ContainerName: "other", RegistryDigest: results[0].RegistryDigest, RolledBack: true, FailedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if out["app"].Success || out["db"].Success {
+		t.Fatalf("cycle 1: the failed digest must hold, got %+v", out)
+	}
+	if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 1 || holds[0].Kind != "failed" {
+		t.Fatalf("cycle 1: app's failed hold must be recorded, got %v %v", holds, err)
+	}
+	unrecordedHolds.reset()
+	approveAt(t, st, "app", results[0].RegistryDigest, time.Now().UTC().Add(time.Second))
+	results2, _ := stackFixture(nil)
+	results2 = erroredApp(results2)
+	if why := erroredScanHold(results2[0], st, scanGate(), nil); why == "" {
+		t.Fatal("a remembered failed hold must hold an errored scan")
+	}
+}
+
+// Review round 8, minor 3: an incomplete scan without an error (a digest
+// unknown) behind a held peer holds its depends-on dependents; a missing
+// registry digest is incomplete too.
+func TestU10o_DigestUnknownChainAndRegistryDigest(t *testing.T) {
+	st := openStore(t)
+	results, stub := chainFixture()
+	results[0] = scanRestarting(t)
+	results[1].LocalDigest = "" // db: inspect failed, no error
+	pinResults(t, st, results)
+	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if oc := out["c"]; !oc.StackSkipped || oc.StackPeer != "db" || len(stub.pullOrder) != 0 {
+		t.Fatalf("c must stay behind db, got %+v pulls %v", out, stub.pullOrder)
+	}
+
+	st2 := openStore(t)
+	holdApp(t, st2)
+	unrecordedHolds.reset()
+	results2, stub2 := stackFixture(nil)
+	results2[0].RegistryDigest = ""
+	out2 := applyEligibleUpdates(context.Background(), results2, &updater.Updater{Docker: stub2, Logger: quietLogger()}, st2, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if oc := out2["db"]; !oc.StackSkipped || oc.StackPeer != "app" {
+		t.Fatalf("db must stay behind app, whose registry digest is unknown, got %+v", out2)
+	}
+}
+
+// Review round 8, minor 2: a skipped monitor-only container keeps its record.
+func TestU10o_SkippedMonitorOnlyKeeps(t *testing.T) {
+	st := openStore(t)
+	seedHold(t, st, "app-id", "app", "media")
+	results, stub := stackFixture(nil)
+	results[0].MonitorOnly = true
+	results[0].Skipped, results[0].SkipReason = true, "excluded"
+	applyEligibleUpdates(context.Background(), results[:1], &updater.Updater{Docker: stub, Logger: quietLogger()}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if holds, err := st.StackHoldsForContainer("app-id", "app", "media"); err != nil || len(holds) != 1 {
+		t.Fatalf("a skipped monitor-only container must keep its record, got %v %v", holds, err)
+	}
+}

@@ -119,7 +119,10 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    scan errors: its last candidate digest is taken from its newest good scan
    (one that learned both digests) in history (the last 20 recorded scans) and judged the same way, and its
    own failures recorded after that scan, or with no such scan, hold until
-   re-approved. Recreating it releases nothing. Any failure counts, including a pull or
+   re-approved. A container that was held for a failed update when it was
+   last evaluated keeps holding while its scan errors even after a
+   re-approval (the stack-hold memory below): the approval takes effect on
+   the next scan that succeeds. Recreating it releases nothing. Any failure counts, including a pull or
    pre-update hook failure that never touched the container, so a transient
    registry error also needs a re-approval; a shutdown that interrupts an
    update before any rollback is not counted. Until re-approved, a held update
@@ -166,7 +169,7 @@ releases nothing. Writers in different processes serialise on
 it judges started. An unreadable or damaged file holds every container whose
 scan errors or misses a digest (an image without a registry digest, too) and
 is never overwritten; restore or delete it after review
-(deleting it releases every remembered hold). A record that cannot be written
+(deleting it releases every remembered hold, except holds a running process could not write yet, which its next write records again). A record that cannot be written
 is held in memory and written by the next write that succeeds; until then it
 lasts until the process exits, which for a one-shot `scan --apply` is the
 end of that run. A container that was

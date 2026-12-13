@@ -224,7 +224,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			continue
 		}
 		if r.MonitorOnly {
-			if !incompleteScan(r) {
+			if !r.Skipped && !incompleteScan(r) {
 				judged[r.Container.Name] = r // never a hold, whatever it carried
 			}
 			continue // bulwark.monitor-only: scanned and notified, never applied, not a hold
