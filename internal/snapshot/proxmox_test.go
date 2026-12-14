@@ -111,6 +111,7 @@ func TestProxmox_Snapshot_PostsExpectedAPI(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, `{"data":"UPID:pve01:..."}`)
 	})
+	stubTaskStatus(fake, "UPID:pve01:...", `{"data":{"status":"stopped","exitstatus":"OK"}}`)
 	b, _ := newProxmoxBackend(t, fake)
 
 	id, err := b.Snapshot(context.Background(), "ignored", "sonarr")
@@ -122,8 +123,8 @@ func TestProxmox_Snapshot_PostsExpectedAPI(t *testing.T) {
 	if !strings.HasPrefix(id, "bulwark-sonarr-2026") {
 		t.Errorf("snapshot id = %q, want bulwark-sonarr-2026...", id)
 	}
-	if len(fake.requests) != 1 {
-		t.Fatalf("got %d requests, want 1", len(fake.requests))
+	if len(fake.requests) != 2 {
+		t.Fatalf("got %d requests, want 2 (POST + task status)", len(fake.requests))
 	}
 	req := fake.requests[0]
 	if req.Token != "PVEAPIToken=bulwark@pve!ci=secret-value" {
@@ -256,8 +257,9 @@ func TestProxmox_Available_NetworkError(t *testing.T) {
 func TestProxmox_SnapshotNameTruncated(t *testing.T) {
 	fake := newProxmoxFake()
 	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:1"}`)
 	})
+	stubTaskStatus(fake, "UPID:pve01:1", `{"data":{"status":"stopped","exitstatus":"OK"}}`)
 	b, _ := newProxmoxBackend(t, fake)
 	id, err := b.Snapshot(context.Background(), "", strings.Repeat("a", 60))
 	if err != nil {
@@ -265,5 +267,193 @@ func TestProxmox_SnapshotNameTruncated(t *testing.T) {
 	}
 	if len(id) > 40 {
 		t.Errorf("id length = %d, want <= 40 (proxmox limit)", len(id))
+	}
+}
+
+// stubTaskStatus serves a fixed task status for upid.
+func stubTaskStatus(f *proxmoxFake, upid, body string) {
+	f.handle("GET /api2/json/nodes/pve01/tasks/"+upid+"/status", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, body)
+	})
+}
+
+func fastProxmox(t *testing.T, fake *proxmoxFake, timeout time.Duration) *ProxmoxBackend {
+	t.Helper()
+	b, _ := newProxmoxBackend(t, fake)
+	b.cfg.TaskPollInterval = 5 * time.Millisecond
+	b.cfg.TaskTimeout = timeout
+	return b
+}
+
+func TestProxmox_Snapshot_FailsClosedWhenTaskFails(t *testing.T) {
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:2"}`)
+	})
+	stubTaskStatus(fake, "UPID:pve01:2", `{"data":{"status":"stopped","exitstatus":"ERROR: storage full"}}`)
+	b := fastProxmox(t, fake, time.Second)
+	if id, err := b.Snapshot(context.Background(), "", "x"); err == nil {
+		t.Fatalf("failed task must be an error, got id %q", id)
+	}
+}
+
+func TestProxmox_Snapshot_PollsUntilStopped(t *testing.T) {
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:3"}`)
+	})
+	var n int
+	fake.handle("GET /api2/json/nodes/pve01/tasks/UPID:pve01:3/status", func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if n < 3 {
+			_, _ = io.WriteString(w, `{"data":{"status":"running"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{"status":"stopped","exitstatus":"OK"}}`)
+	})
+	b := fastProxmox(t, fake, 5*time.Second)
+	if _, err := b.Snapshot(context.Background(), "", "x"); err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Errorf("polled %d times, want 3", n)
+	}
+}
+
+func TestProxmox_Snapshot_TaskTimeoutAndCtx(t *testing.T) {
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:4"}`)
+	})
+	stubTaskStatus(fake, "UPID:pve01:4", `{"data":{"status":"running"}}`)
+	b := fastProxmox(t, fake, 50*time.Millisecond)
+	if _, err := b.Snapshot(context.Background(), "", "x"); err == nil {
+		t.Fatal("a task that never stops must time out")
+	}
+	b = fastProxmox(t, fake, time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := b.Snapshot(ctx, "", "x"); err == nil {
+		t.Fatal("cancelled ctx must abort the wait")
+	}
+}
+
+func TestProxmox_Snapshot_RejectsMissingUPIDAndBadStatus(t *testing.T) {
+	for name, post := range map[string]string{"empty": `{"data":null}`, "garbage": `{"data":"ok"}`, "html": `<html>`} {
+		fake := newProxmoxFake()
+		fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, post)
+		})
+		b := fastProxmox(t, fake, time.Second)
+		if _, err := b.Snapshot(context.Background(), "", "x"); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:5"}`)
+	})
+	fake.handle("GET /api2/json/nodes/pve01/tasks/UPID:pve01:5/status", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+	b := fastProxmox(t, fake, time.Second)
+	if _, err := b.Snapshot(context.Background(), "", "x"); err == nil {
+		t.Error("status endpoint error must fail closed")
+	}
+}
+
+// Proxmox ends a task that logged warnings with exitstatus "WARNINGS: N"
+// (pve-common PVE::UPID::read_status); the snapshot exists.
+func TestProxmox_Snapshot_WarningsExitStatusIsSuccess(t *testing.T) {
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:6"}`)
+	})
+	stubTaskStatus(fake, "UPID:pve01:6", `{"data":{"status":"stopped","exitstatus":"WARNINGS: 2"}}`)
+	b := fastProxmox(t, fake, time.Second)
+	if _, err := b.Snapshot(context.Background(), "", "x"); err != nil {
+		t.Fatalf("WARNINGS: N must be success: %v", err)
+	}
+	stubTaskStatus(fake, "UPID:pve01:6", `{"data":{"status":"stopped","exitstatus":"WARNINGS: x"}}`)
+	if _, err := b.Snapshot(context.Background(), "", "x"); err == nil {
+		t.Fatal("malformed WARNINGS status must fail")
+	}
+}
+
+// A wait that fails after the POST succeeded (here the status endpoint errors
+// then the task is seen stopped) destroys the snapshot it named, once, and
+// still fails closed.
+func TestProxmox_Snapshot_WaitFailureDestroysNamedSnapshot(t *testing.T) {
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:7"}`)
+	})
+	var n int
+	fake.handle("GET /api2/json/nodes/pve01/tasks/UPID:pve01:7/status", func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if n == 1 {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{"status":"stopped","exitstatus":"OK"}}`)
+	})
+	fake.handle("DELETE /api2/json/nodes/pve01/lxc/100/snapshot/bulwark-x-20260516T100000Z", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:8"}`)
+	})
+	b := fastProxmox(t, fake, time.Second)
+	if _, err := b.Snapshot(context.Background(), "", "x"); err == nil {
+		t.Fatal("must fail closed")
+	}
+	deletes := 0
+	for _, r := range fake.requests {
+		if r.Method == "DELETE" {
+			deletes++
+		}
+	}
+	if deletes != 1 {
+		t.Errorf("destroy attempts = %d, want 1", deletes)
+	}
+}
+
+// A task seen stopped with a failing exitstatus left nothing to clean up.
+func TestProxmox_Snapshot_FailedTaskIsNotDestroyed(t *testing.T) {
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:9"}`)
+	})
+	stubTaskStatus(fake, "UPID:pve01:9", `{"data":{"status":"stopped","exitstatus":"ERROR: storage full"}}`)
+	b := fastProxmox(t, fake, time.Second)
+	_, _ = b.Snapshot(context.Background(), "", "x")
+	for _, r := range fake.requests {
+		if r.Method == "DELETE" {
+			t.Fatalf("destroy called after a cleanly failed task: %+v", r)
+		}
+	}
+}
+
+// A name collision fails the task; with a transient poll error before it the
+// cleanup must not destroy the pre-existing snapshot of that name.
+func TestProxmox_Snapshot_WaitFailureCollisionDoesNotDestroy(t *testing.T) {
+	fake := newProxmoxFake()
+	fake.handle("POST /api2/json/nodes/pve01/lxc/100/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":"UPID:pve01:7"}`)
+	})
+	var n int
+	fake.handle("GET /api2/json/nodes/pve01/tasks/UPID:pve01:7/status", func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if n == 1 {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{"status":"stopped","exitstatus":"snapshot name 'x' already used"}}`)
+	})
+	b := fastProxmox(t, fake, time.Second)
+	if _, err := b.Snapshot(context.Background(), "", "x"); err == nil {
+		t.Fatal("must fail closed")
+	}
+	for _, r := range fake.requests {
+		if r.Method == "DELETE" {
+			t.Fatalf("pre-existing snapshot destroyed: %+v", r)
+		}
 	}
 }

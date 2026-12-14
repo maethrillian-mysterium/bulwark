@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -173,5 +174,29 @@ func TestStateAPI_EffectiveWithoutLoadedConfig_AuthAndRedaction(t *testing.T) {
 	}
 	if host.ConfiguredBackend != "proxmox" {
 		t.Fatalf("host configured backend = %q, want proxmox from the dashboard", host.ConfiguredBackend)
+	}
+}
+
+// A PATCH to an unrelated section must not echo the stored proxmox token.
+func TestStateAPI_PatchSettings_ResponseRedactsProxmoxToken(t *testing.T) {
+	cs, _ := configstore.Open(t.TempDir())
+	if _, err := cs.PatchSection("snapshots", []byte(`{"proxmox":{"token":"u@pve!t=do-not-echo"}}`), json.Unmarshal); err != nil {
+		t.Fatal(err)
+	}
+	srv := newStateServer(t, newStateHandlerWithConfigStoreOnly(t, cs))
+	req, _ := http.NewRequest("PATCH", srv.URL+"/api/v1/config/health", strings.NewReader(`{"timeout":"240s","threshold":3}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", srv.URL)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.StatusCode, b)
+	}
+	if strings.Contains(string(b), "do-not-echo") {
+		t.Errorf("PATCH response leaked the proxmox token: %s", b)
 	}
 }

@@ -1149,3 +1149,16 @@ func TestNetDeps_VerifiedDependentSkipsWindowUnlessRestarted(t *testing.T) {
 		})
 	}
 }
+
+// A failed dependent create that made nothing must not take an unrelated
+// container found by Docker's ID-prefix fallback for the stray.
+func TestNetDeps_CreateFailedIDPrefixMatchIsNotRemoved(t *testing.T) {
+	u, fd := ndFixture(true)
+	other := sampleInspect("sidecar0123456789", "other", "docker.io/library/redis:7")
+	fd.containers["sidecar0123456789"] = other
+	fd.failurePoints = map[string]error{"create:sidecar": errors.New("timeout")}
+	ndApply(u)
+	if opIndex(fd.ops, "remove:sidecar0123456789") >= 0 {
+		t.Errorf("unrelated container matched by ID prefix removed: %v", fd.ops)
+	}
+}

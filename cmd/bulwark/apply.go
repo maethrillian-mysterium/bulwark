@@ -517,6 +517,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		if oc.NotStarted {
 			continue
 		}
+		metrics.IncApply(applyMetricOutcome(oc))
 		if oc.Blocked && !oc.Success {
 			// Refused without touching anything: record it now, as phase 1
 			// does, so a crash later in this phase cannot lose it. The
@@ -725,6 +726,20 @@ func notStartedOnCancel(ctx context.Context, rec applyRecorder, r scanner.Result
 	oc := notStartedOutcome(r)
 	*candidates = append(*candidates, applyCandidate{r: r, project: project, held: &oc})
 	return true
+}
+
+// applyMetricOutcome maps an attempted apply to the fixed /metrics outcome
+// vocabulary (bounded label cardinality).
+func applyMetricOutcome(oc applyOutcome) string {
+	switch {
+	case oc.Success:
+		return "success"
+	case oc.RolledBack:
+		return "rolled_back"
+	case oc.Blocked:
+		return "blocked"
+	}
+	return "failed"
 }
 
 // applyOne runs the updater for one prepared update and records the

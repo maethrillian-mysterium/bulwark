@@ -18,15 +18,27 @@ type Metrics struct {
 	scansTotal      atomic.Int64
 	dispatchByCh    counterMap // labels: notifier
 	dispatchErrors  counterMap // labels: notifier
-	applyByOutcome  counterMap // labels: outcome ∈ {success,rolled_back,failed}
+	applyByOutcome  counterMap // labels: outcome ∈ {success,rolled_back,blocked,failed}
 	httpByStatus    counterMap // labels: route, code (Go status code class as 2xx/4xx/5xx)
 	decisionsByOutc counterMap // labels: decision ∈ {approved,rejected,forgot,cleared}
 	verdictsByDec   counterMap // labels: decision ∈ {allow,warn,block,break_glass}
 	rateLimited     atomic.Int64
+	// auditErrors reports audit events lost to failed writes; injected so
+	// this package need not own the counter. nil renders 0.
+	auditErrors func() int64
 }
 
 // NewMetrics returns a fresh Metrics value. Safe for concurrent use.
 func NewMetrics() *Metrics { return &Metrics{} }
+
+// SetAuditErrorSource registers the function that reports the number of
+// audit events lost to failed writes (store.AuditWriteErrors).
+func (m *Metrics) SetAuditErrorSource(f func() int64) {
+	if m == nil {
+		return
+	}
+	m.auditErrors = f
+}
 
 // IncScan records one scan completion.
 func (m *Metrics) IncScan() {
@@ -106,6 +118,13 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	emitCounter(out, "bulwark_rate_limited_total",
 		"Requests rejected by the per-IP rate limiter.",
 		"counter", nil, m.rateLimited.Load())
+	var auditErrs int64
+	if m.auditErrors != nil {
+		auditErrs = m.auditErrors()
+	}
+	emitCounter(out, "bulwark_audit_write_errors_total",
+		"Audit events lost because the audit log could not be written.",
+		"counter", nil, auditErrs)
 	emitMap(out, "bulwark_dispatch_total",
 		"Notifier dispatch outcomes by channel.",
 		"counter", "channel", &m.dispatchByCh)
@@ -113,7 +132,7 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		"Notifier dispatch errors by channel.",
 		"counter", "channel", &m.dispatchErrors)
 	emitMap(out, "bulwark_apply_total",
-		"Apply outcomes by result (success / rolled_back / failed).",
+		"Apply outcomes by result (success / rolled_back / blocked / failed).",
 		"counter", "outcome", &m.applyByOutcome)
 	emitMap(out, "bulwark_verify_verdicts_total",
 		"Deploy-time trust verdicts by decision (allow / warn / block / break_glass).",

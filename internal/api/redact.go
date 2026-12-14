@@ -1,5 +1,11 @@
 package api
 
+import (
+	"strings"
+
+	"github.com/ranklancer/bulwark/internal/docker"
+)
+
 // Sensitive YAML/JSON keys whose values are wholesale redacted before
 // the dashboard sees them. Match is exact + case-sensitive — these
 // are the literal yaml-tag forms used in internal/config.
@@ -9,45 +15,77 @@ var sensitiveKeys = map[string]struct{}{
 	"hmac_secret":    {},
 	"webhook_url":    {},
 	"identity_token": {},
+	// Notifier URL lists (shoutrrr) carry service credentials in the URL.
+	"urls": {},
 }
 
 // redactSecrets walks an unmarshalled JSON tree (map[string]any /
-// []any of strings, numbers, bools) and replaces every sensitive
-// string value with "***". The walk is recursive so credentials
-// nested inside notifications.smtp.password etc. are caught no matter
-// how deep they live.
+// []any of strings, numbers, bools) and masks secrets with "***":
+//   - values of sensitiveKeys (a "urls" list is masked element-wise);
+//   - every value under a "headers" map (generic webhook auth headers);
+//   - notifications.generic[].url and notifications.deadman url/fail_url
+//     (the path or query carries the token);
+//   - the userinfo of any URL-shaped string (docker.host, restic
+//     repository, ...), via docker.RedactHost.
 //
 // Empty strings are left as-is so the dashboard can distinguish
 // "field exists but no secret configured" from "field is a redacted
-// secret". Non-string sensitive values (numbers, bools) are also
-// left alone — Bulwark's schema doesn't put secrets in those
-// positions, but if it ever does the walker can grow.
-func redactSecrets(v any) {
+// secret".
+func redactSecrets(v any) { redactWalk(v, "") }
+
+func mask(s string) string {
+	if s == "" {
+		return s
+	}
+	return "***"
+}
+
+func redactWalk(v any, parent string) {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, vv := range x {
-			// notifications.deadman.{url,fail_url} embed a secret push token.
-			if k == "deadman" {
-				if dm, ok := vv.(map[string]any); ok {
-					for _, f := range []string{"url", "fail_url"} {
-						if s, ok := dm[f].(string); ok && s != "" {
-							dm[f] = "***"
+			switch {
+			case k == "headers":
+				if hm, ok := vv.(map[string]any); ok {
+					for hk, hv := range hm {
+						if s, ok := hv.(string); ok {
+							hm[hk] = mask(s)
 						}
 					}
 				}
 				continue
-			}
-			if _, ok := sensitiveKeys[k]; ok {
-				if s, ok := vv.(string); ok && s != "" {
-					x[k] = "***"
+			case parent == "deadman" && (k == "url" || k == "fail_url"),
+				parent == "generic" && k == "url":
+				if s, ok := vv.(string); ok {
+					x[k] = mask(s)
 					continue
 				}
 			}
-			redactSecrets(vv)
+			if _, ok := sensitiveKeys[k]; ok {
+				switch t := vv.(type) {
+				case string:
+					x[k] = mask(t)
+					continue
+				case []any:
+					for i, e := range t {
+						if s, ok := e.(string); ok {
+							t[i] = mask(s)
+						}
+					}
+					continue
+				}
+			}
+			if s, ok := vv.(string); ok {
+				if strings.Contains(s, "://") {
+					x[k] = docker.RedactHost(s)
+				}
+				continue
+			}
+			redactWalk(vv, k)
 		}
 	case []any:
 		for _, item := range x {
-			redactSecrets(item)
+			redactWalk(item, parent)
 		}
 	}
 }

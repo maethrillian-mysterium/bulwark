@@ -182,15 +182,33 @@ func judgeFloating(tag string, ev *VersionEvidence) (floatingOutcome, string) {
 			}
 		}
 	}
+	// A rebuild verdict ("same release, new digest") needs BOTH labels to be
+	// precise releases (major.minor.patch, after the optional v and -lsN the
+	// grammar allows; see labelPrecise). A label as vague as the tag ("2" on tag "2", "16.4" on
+	// tag "16") stays the same while the release moves 2.1 -> 2.5, and two
+	// vague labels that merely differ in text ("2-ls5" -> "2-ls6", "v2" -> "2",
+	// "16.4" -> "v16.4", "16.4-ls1" -> "16.4-ls2") prove nothing either. Only
+	// the forward patch bump below accepts imprecise labels.
+	// "Precise" for a label that goes through sameCore is at least three
+	// numeric components with at most an -lsN marker (LinuxServer.io's sonarr
+	// labels 4.0.10.2544-ls45); a label equal on both digests that carries a
+	// pre-release or variant suffix must match the strict tag grammar.
+	labelPrecise := func(lv labelVersion) bool { return len(lv.parts) >= 3 && (lv.suffix == "" || lv.lsio) }
+	rebuild := func(ok bool, msg string) (floatingOutcome, string) {
+		if !ok {
+			return floatingUnproven, fmt.Sprintf("Floating tag %q: image version labels (%q → %q) are not both a precise release (major.minor.patch), so a rebuild of the same release cannot be shown.", tag, ev.Current, ev.Available)
+		}
+		return floatingRebuild, msg
+	}
 	suffixOK := func(v labelVersion) bool { return v.suffix == "" || v.lsio }
 	if !suffixOK(cur) || !suffixOK(avl) {
 		if strings.TrimSpace(ev.Current) == strings.TrimSpace(ev.Available) {
-			return floatingRebuild, fmt.Sprintf("Floating tag %q: image version unchanged (%s); rebuild of the same release.", tag, ev.Available)
+			return rebuild(preciseTagRE.MatchString(strings.TrimSpace(ev.Current)), fmt.Sprintf("Floating tag %q: image version unchanged (%s); rebuild of the same release.", tag, ev.Available))
 		}
 		return floatingUnproven, fmt.Sprintf("Floating tag %q moved from version %q to %q; pre-release or variant suffixes cannot be shown to be a patch-only change.", tag, ev.Current, ev.Available)
 	}
 	if sameCore(cur, avl) {
-		return floatingRebuild, fmt.Sprintf("Floating tag %q: image version unchanged (%s → %s); rebuild of the same release.", tag, ev.Current, ev.Available)
+		return rebuild(labelPrecise(cur) && labelPrecise(avl), fmt.Sprintf("Floating tag %q: image version unchanged (%s → %s); rebuild of the same release.", tag, ev.Current, ev.Available))
 	}
 	n := len(cur.parts)
 	if n < 2 || len(avl.parts) != n {

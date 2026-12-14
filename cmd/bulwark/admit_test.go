@@ -269,3 +269,41 @@ func TestCmdAdmit_CandidatePinCountsAsUnpinned(t *testing.T) {
 		t.Fatalf("a promoted pin still counts, got pinned=%v src=%q", pinned, src)
 	}
 }
+
+// A non-sha256 or malformed "@" digest in compose is not a pin bulwark can
+// attest; a store record for the service must not stand in for it.
+func TestAdmitPinState_NonCanonicalAtDigestReadsUnpinned(t *testing.T) {
+	ps := store.OpenPinStore(t.TempDir())
+	if err := ps.Set("stack/web", store.PinRecord{Ref: "redis:7", IndexDigest: "sha256:" + strings.Repeat("a", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		"redis:7@sha512:" + strings.Repeat("a", 128),
+		"redis:7@sha256:abc",
+		"redis:7@",
+	} {
+		pinned, _, src, err := admitPinState(capture.ImageRef{Service: "web", Raw: raw, Ref: raw}, "stack", ps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pinned {
+			t.Errorf("%q must read unpinned, got pinned (src %q)", raw, src)
+		}
+	}
+}
+
+// A legacy record with no Ref cannot be matched to compose, so evil/miner:latest
+// with a stored digest must not read as pinned.
+func TestAdmitPinState_EmptyRecordRefReadsUnpinned(t *testing.T) {
+	ps := store.OpenPinStore(t.TempDir())
+	if err := ps.Set("stack/web", store.PinRecord{IndexDigest: "sha256:" + strings.Repeat("a", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	pinned, _, src, err := admitPinState(capture.ImageRef{Service: "web", Raw: "evil/miner:latest", Ref: "evil/miner:latest"}, "stack", ps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pinned {
+		t.Fatalf("a record without a ref must read unpinned, got pinned (src %q)", src)
+	}
+}

@@ -64,21 +64,23 @@ Flags:`)
 	dataDir := fs.String("data-dir", os.Getenv("BULWARK_DATA_DIR"), "directory for persistent state")
 	dockerHost := fs.String("docker-host", "", dockerHostFlagHelp)
 	noDocker := fs.Bool("no-docker", false, "do not connect to Docker (cross-host DIUN deployments)")
-	diunTokenDefault, err := config.SecretEnv("BULWARK_DIUN_TOKEN")
-	if err != nil {
-		return err
-	}
-	diunToken := fs.String("diun-token", diunTokenDefault, "shared secret required on DIUN webhook requests")
+	diunToken := fs.String("diun-token", "", "shared secret required on DIUN webhook requests")
 	dedupTTL := fs.Duration("dedup-ttl", 24*time.Hour, "minimum interval between repeat notifications for the same (container, digest)")
-	githubTokenDefault, err := config.SecretEnv("BULWARK_GITHUB_TOKEN")
-	if err != nil {
-		return err
-	}
-	githubToken := fs.String("github-token", githubTokenDefault, "GitHub PAT for higher rate limits when fetching release notes")
+	githubToken := fs.String("github-token", "", "GitHub PAT for higher rate limits when fetching release notes")
 	verbose := fs.Bool("v", false, "verbose progress logging on stderr")
 	if err := fs.Parse(args); err != nil {
 		return errUsage
 	}
+	diunTok, secErr := secretFlagFallback(fs, "diun-token", *diunToken, "BULWARK_DIUN_TOKEN")
+	if secErr != nil {
+		return secErr
+	}
+	*diunToken = diunTok
+	githubTok, secErr := secretFlagFallback(fs, "github-token", *githubToken, "BULWARK_GITHUB_TOKEN")
+	if secErr != nil {
+		return secErr
+	}
+	*githubToken = githubTok
 	if fs.NArg() != 0 {
 		fs.Usage()
 		return errors.New("serve: unexpected positional arguments")
@@ -198,6 +200,10 @@ Flags:`)
 	if err := enforceAnonymousBinding(auth, *listen, loaded, logger); err != nil {
 		return fmt.Errorf("serve: %w", err)
 	}
+	// A webhook with no token/HMAC of its own sits behind the API
+	// authenticator (fail closed); an anonymous API stays bound by
+	// enforceAnonymousBinding above.
+	diun.Auth = auth
 	var sessions *api.SessionScheme
 	wrappedAuth := auth
 	if _, anon := auth.(api.AnonymousAuth); !anon {

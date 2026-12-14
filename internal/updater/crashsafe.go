@@ -53,13 +53,7 @@ func (u *Updater) recreateBudget(old *docker.ContainerInspect, deps []*netDepend
 // healthBudget is the longest one health wait can take: the effective
 // timeout (at least the start period plus one interval) and one more poll.
 func (u *Updater) healthBudget(graceOverride, timeoutOverride time.Duration) time.Duration {
-	timeout := u.HealthTimeout
-	if timeoutOverride > 0 {
-		timeout = timeoutOverride
-	}
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
+	timeout := u.baseHealthTimeout(timeoutOverride)
 	interval := u.HealthInterval
 	if interval <= 0 {
 		interval = 2 * time.Second

@@ -31,13 +31,17 @@ type trivyReport struct {
 
 func vulnsFromReport(rep trivyReport) []Vuln {
 	var out []Vuln
-	seen := make(map[string]bool)
+	idx := make(map[string]int) // ID -> index in out (dedup keeping the worst severity)
 	for _, res := range rep.Results {
 		for _, v := range res.Vulnerabilities {
-			if v.VulnerabilityID == "" || seen[v.VulnerabilityID] {
+			if v.VulnerabilityID == "" {
 				continue
 			}
-			seen[v.VulnerabilityID] = true
+			if i, ok := idx[v.VulnerabilityID]; ok {
+				out[i].Severity = mergeSeverity(out[i].Severity, ParseSeverity(v.Severity))
+				continue
+			}
+			idx[v.VulnerabilityID] = len(out)
 			out = append(out, Vuln{
 				ID:       v.VulnerabilityID,
 				Severity: ParseSeverity(v.Severity),

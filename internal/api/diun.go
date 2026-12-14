@@ -68,6 +68,14 @@ type DIUNHandler struct {
 	// relay at this endpoint.
 	HMAC *HMACScheme
 
+	// Auth, when set, gates the webhook behind the API authenticator
+	// whenever the webhook has neither Token nor an HMAC secret of its own
+	// (fail closed: a token-less DIUN endpoint must not be the one open door
+	// on an authenticated API). With Token or HMAC configured those remain
+	// the webhook's credential and Auth is not consulted. nil keeps the
+	// legacy behaviour (library users and tests).
+	Auth Authenticator
+
 	// DedupTTL is the silencing window applied when Store is populated.
 	// Zero disables dedup; negative is treated as zero.
 	DedupTTL time.Duration
@@ -154,6 +162,17 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.Token != "" && !h.authOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
+	}
+	if h.Token == "" && !h.HMAC.Enabled() && h.Auth != nil {
+		if _, err := h.Auth.Authenticate(r); err != nil {
+			status := http.StatusUnauthorized
+			var ae *AuthError
+			if errors.As(err, &ae) && ae.Status != 0 {
+				status = ae.Status
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
 	}
 
 	// Read the body in full BEFORE JSON-decode so HMAC verification (which

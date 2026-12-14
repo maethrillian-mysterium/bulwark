@@ -96,22 +96,24 @@ Flags:`)
 	healthTimeout := fs.Duration("health-timeout", 120*time.Second, "how long to wait for the recreated container to become healthy before rolling back")
 	all := fs.Bool("all", false, "include stopped containers in scans")
 	skipNotes := fs.Bool("no-fetch-notes", false, "skip GitHub release-notes fetch during scans")
-	githubTokenDefault, err := config.SecretEnv("BULWARK_GITHUB_TOKEN")
-	if err != nil {
-		return err
-	}
-	githubToken := fs.String("github-token", githubTokenDefault, "GitHub PAT for higher rate limits")
+	githubToken := fs.String("github-token", "", "GitHub PAT for higher rate limits")
 	concurrency := fs.Int("concurrency", 4, "number of containers to inspect in parallel")
-	diunTokenDefault, err := config.SecretEnv("BULWARK_DIUN_TOKEN")
-	if err != nil {
-		return err
-	}
-	diunToken := fs.String("diun-token", diunTokenDefault, "shared secret required on DIUN webhook requests")
+	diunToken := fs.String("diun-token", "", "shared secret required on DIUN webhook requests")
 	dedupTTL := fs.Duration("dedup-ttl", 24*time.Hour, "minimum interval between repeat notifications for the same (container, digest)")
 	verbose := fs.Bool("v", false, "verbose progress logging on stderr")
 	if err := fs.Parse(args); err != nil {
 		return errUsage
 	}
+	diunTok, secErr := secretFlagFallback(fs, "diun-token", *diunToken, "BULWARK_DIUN_TOKEN")
+	if secErr != nil {
+		return secErr
+	}
+	*diunToken = diunTok
+	githubTok, secErr := secretFlagFallback(fs, "github-token", *githubToken, "BULWARK_GITHUB_TOKEN")
+	if secErr != nil {
+		return secErr
+	}
+	*githubToken = githubTok
 	if fs.NArg() != 0 {
 		fs.Usage()
 		return errors.New("run: unexpected positional arguments")
@@ -321,6 +323,7 @@ Flags:`)
 	// Shared metrics instance so scan/apply/verdict counters and the HTTP
 	// /metrics endpoint observe the same counters.
 	metrics := api.NewMetrics()
+	metrics.SetAuditErrorSource(store.AuditWriteErrors)
 
 	// Deploy-time trust gate. Built once. With --apply it is on unless the
 	// config says verify.enabled: false (decision C: scan every update);
@@ -369,6 +372,7 @@ Flags:`)
 		upd.Verify = verifyGate
 	}
 
+	var recovery *recoveryGate // set once startup recovery is wired; nil means no hold
 	scanCycleJob := func(ctx context.Context, only *api.ScanFilter) error {
 		if dockerClient == nil {
 			return nil
@@ -445,6 +449,7 @@ Flags:`)
 			Logger:             logger,
 			All:                *all,
 			ApplyOnly:          applyOnlyFor(only),
+			RecoveryReady:      recovery.Ready,
 		})
 		for i := range cycle.Results {
 			if r := cycle.Results[i]; !r.Skipped && r.Err != nil {
@@ -504,7 +509,8 @@ Flags:`)
 		if deps.Now != nil {
 			when = deps.Now().UTC()
 		}
-		flushDigest(ctx, digestBuf, dispatcher, st, when, logger)
+		fr := flushDigest(ctx, digestBuf, dispatcher, st, when, logger)
+		countDispatch(metrics, dispatcher, fr.Dispatch)
 		return nil
 	}
 
@@ -550,6 +556,10 @@ Flags:`)
 	if err := enforceAnonymousBinding(auth, *listen, loaded, logger); err != nil {
 		return fmt.Errorf("run: %w", err)
 	}
+	// A webhook with no token/HMAC of its own sits behind the API
+	// authenticator (fail closed); an anonymous API stays bound by
+	// enforceAnonymousBinding above.
+	diun.Auth = auth
 	// Sessions are enabled whenever the inner authenticator is anything
 	// stronger than AnonymousAuth — there's nothing to protect on a
 	// fully-anonymous deployment, and minting cookies in that case would
@@ -679,8 +689,11 @@ Flags:`)
 	// Before the first scan, so no update starts on a half-updated
 	// container. It holds the apply lock, so it cannot touch an update a
 	// `scan --apply` sharing the data directory is running.
+	// Recovery that cannot run holds the apply phase (retried before each
+	// one); scanning and notifying go on.
 	if upd != nil && !*dryRun {
-		runStartupRecovery(ctx, upd, dockerLister(dockerClient), st, eventBus, notifierRegistry.Dispatcher().Dispatch, logger)
+		recovery = newStartupRecoveryGate(upd, dockerLister(dockerClient), st, eventBus, notifierRegistry.Dispatcher().Dispatch, metrics, logger)
+		recovery.Ready(ctx)
 	}
 
 	// --- Run scheduler + HTTP server in parallel ------------------------

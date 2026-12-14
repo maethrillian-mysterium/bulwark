@@ -338,6 +338,7 @@ func rollbackFixture(lister func(*fakeDocker) *opsLister) (*Updater, *fakeDocker
 		"r-id": bindInspect("r-id", "radarr", "/mnt/tank/apps/radarr"),
 	}}
 	fd.healthTimeline = func(int) docker.HealthStatus { return docker.HealthUnhealthy }
+	fd.healthByID = map[string]docker.HealthStatus{"s-id": docker.HealthHealthy} // the restarted old container
 	ol := lister(fd)
 	ol.fakeDocker = fd
 	ol.initial = []string{"s-id"}

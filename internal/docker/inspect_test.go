@@ -67,3 +67,27 @@ func TestContainerInspect_HealthcheckStartPeriod(t *testing.T) {
 		}
 	})
 }
+
+func TestContainerInspect_HealthcheckFirstProbe(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+		want   time.Duration
+		ok     bool
+	}{
+		{"no config", ``, 0, false},
+		{"no healthcheck", `{}`, 0, false},
+		{"disabled", `{"Healthcheck":{"Test":["NONE"]}}`, 0, false},
+		{"malformed", `{`, 0, false},
+		{"docker defaults", `{"Healthcheck":{"Test":["CMD","true"]}}`, 60 * time.Second, true},
+		{"explicit", `{"Healthcheck":{"Test":["CMD","true"],"StartPeriod":10000000000,"Interval":5000000000,"Timeout":2000000000}}`, 17 * time.Second, true},
+		{"huge saturates", `{"Healthcheck":{"Test":["CMD","true"],"Interval":9223372036854775807}}`, time.Duration(1<<63 - 1), true},
+	}
+	for _, tc := range cases {
+		c := &ContainerInspect{Config: []byte(tc.config)}
+		got, ok := c.HealthcheckFirstProbe()
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%s: got %s,%v want %s,%v", tc.name, got, ok, tc.want, tc.ok)
+		}
+	}
+}

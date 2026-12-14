@@ -64,6 +64,13 @@ func (b *BtrfsBackend) Snapshot(ctx context.Context, target, label string) (stri
 	if target == "" {
 		return "", fmt.Errorf("btrfs: target subvolume is required")
 	}
+	// A trailing slash (or "." / ".." element) would make Dir/Base resolve
+	// to the target itself and snapshot it into itself.
+	target = filepath.Clean(target)
+	if target == "/" || target == "." {
+		return "", fmt.Errorf("btrfs: target %q is not a subvolume path", target)
+	}
+	label = collapseDashes(label)
 	now := b.Now
 	if now == nil {
 		now = time.Now
@@ -136,6 +143,7 @@ func (b *BtrfsBackend) List(ctx context.Context, target string) ([]Snapshot, err
 	if target == "" {
 		return nil, fmt.Errorf("btrfs: target subvolume is required")
 	}
+	target = filepath.Clean(target)
 	out, err := b.Runner.Run(ctx, "ls", "-1", snapshotDir(target))
 	if err != nil {
 		// Missing directory is "no snapshots", not an error.
@@ -168,19 +176,46 @@ func (b *BtrfsBackend) List(ctx context.Context, target string) ([]Snapshot, err
 	return snaps, scanner.Err()
 }
 
+// snapMarker separates the target's base name from the snapshot name in a
+// snapshot id: <basename>--bulwark-<label>-<timestamp>.
+const snapMarker = "--" + labelPrefix + "-"
+
+// collapseDashes makes a label unable to contain snapMarker: runs of '-'
+// shrink to one and leading/trailing '-' are dropped, so "--bulwark-" can
+// only occur at the marker itself and the id parses unambiguously.
+func collapseDashes(label string) string {
+	label = sanitizeLabel(label)
+	for strings.Contains(label, "--") {
+		label = strings.ReplaceAll(label, "--", "-")
+	}
+	return strings.Trim(label, "-")
+}
+
 // targetFromSnapshotID derives the live-subvolume path from a snapshot ID
 // produced by Snapshot. The encoding is:
 //
-//	<target-parent>/.bulwark-snapshots/<basename>--<snapname>
+//	<target-parent>/.bulwark-snapshots/<basename>--bulwark-<label>-<ts>
+//
+// The target base name may itself contain "--", so the split is taken at the
+// LAST snapMarker (labels never contain one, see collapseDashes), and the id
+// must be clean and its snapshot-name part must parse; anything that does
+// not round-trip is refused rather than guessed at.
 func targetFromSnapshotID(id string) (string, error) {
+	if filepath.Clean(id) != id {
+		return "", fmt.Errorf("btrfs: snapshot id %q is not a clean path", id)
+	}
 	dir, name := filepath.Split(id)
 	if !strings.HasSuffix(filepath.Clean(dir), "/.bulwark-snapshots") {
 		return "", fmt.Errorf("btrfs: snapshot id %q is not a Bulwark snapshot path", id)
 	}
 	parent := filepath.Dir(filepath.Clean(dir))
-	dashIdx := strings.Index(name, "--")
-	if dashIdx <= 0 {
+	i := strings.LastIndex(name, snapMarker)
+	if i <= 0 {
 		return "", fmt.Errorf("btrfs: snapshot id %q has no recoverable target name", id)
 	}
-	return filepath.Join(parent, name[:dashIdx]), nil
+	base := name[:i]
+	if _, _, ok := parseSnapshotName(name[i+2:]); !ok || base == "." || base == ".." {
+		return "", fmt.Errorf("btrfs: snapshot id %q does not round-trip to a target", id)
+	}
+	return filepath.Join(parent, base), nil
 }

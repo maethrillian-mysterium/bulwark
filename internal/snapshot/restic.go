@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -97,6 +99,7 @@ func (b *ResticBackend) Snapshot(ctx context.Context, target, label string) (str
 	if target == "" {
 		return "", fmt.Errorf("restic: target path is required")
 	}
+	target = filepath.Clean(target)
 	now := b.Now
 	if now == nil {
 		now = time.Now
@@ -119,25 +122,90 @@ func (b *ResticBackend) Snapshot(ctx context.Context, target, label string) (str
 	return id, nil
 }
 
-// Restore reverts via `restic restore <id> --target / --delete`. The
-// --target / flag is correct here: restic snapshots store absolute
-// paths, so extracting to / re-creates files at their original
-// locations. --delete removes files that were added between the snapshot
-// and the current state — required for proper rollback semantics
-// (otherwise stray files written by the new image leak into the old).
+// resticIDPattern bounds a restic snapshot id to the hex form restic prints
+// (short 8-char or full 64-char). Anything else never reaches the CLI, so an
+// id cannot smuggle a "<id>:<path>" suffix or an option.
+var resticIDPattern = regexp.MustCompile(`^[0-9a-f]{8,64}$`)
+
+// Restore reverts the snapshotted path via
+// `restic restore <id>:<path> --target <path> --delete`.
+//
+// restic >= 0.17 refuses `--target / --delete` unless combined with an
+// include/exclude filter, and older versions lack --delete. Restoring the
+// snapshot's own subtree onto its own path needs no filter: `<id>:<path>`
+// selects that subtree (no glob matching, unlike --include) and --delete
+// removes files added since the snapshot, so stray files written by the
+// new image do not leak into the old one, while nothing outside the path
+// is touched.
+//
+// The path is read back from the snapshot Bulwark created (`restic
+// snapshots --json <id>` records the single path that was backed up), not
+// re-derived from caller input. A snapshot that is not Bulwark-tagged, has
+// more or fewer than one path, or whose path is relative, unclean, "/" or
+// contains control characters is refused.
 func (b *ResticBackend) Restore(ctx context.Context, id string) error {
 	if id == "" {
 		return fmt.Errorf("restic: snapshot id is required")
 	}
+	if !resticIDPattern.MatchString(id) {
+		return fmt.Errorf("restic: snapshot id %q is not a hex snapshot id", id)
+	}
+	out, err := b.Runner.Run(ctx, "restic", append(b.repoArgs(), "snapshots", "--json", id)...)
+	if err != nil {
+		return fmt.Errorf("restic: look up snapshot %s: %w", id, err)
+	}
+	path, err := resticRestorePath(out, id)
+	if err != nil {
+		return fmt.Errorf("restic: restore %s: %w", id, err)
+	}
 	args := append(b.repoArgs(),
-		"restore", id,
-		"--target", "/",
+		"restore", id+":"+path,
+		"--target", path,
 		"--delete",
 	)
 	if _, err := b.Runner.Run(ctx, "restic", args...); err != nil {
 		return fmt.Errorf("restic: restore %s: %w", id, err)
 	}
 	return nil
+}
+
+// resticRestorePath extracts the single backed-up path of snapshot id from
+// `restic snapshots --json <id>` output, failing closed on anything odd.
+func resticRestorePath(out []byte, id string) (string, error) {
+	var raws []struct {
+		ID    string   `json:"id"`
+		Paths []string `json:"paths"`
+		Tags  []string `json:"tags"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &raws); err != nil {
+		return "", fmt.Errorf("parse snapshots json: %w", err)
+	}
+	if len(raws) != 1 || !strings.HasPrefix(raws[0].ID, id) {
+		return "", fmt.Errorf("snapshot %s not found uniquely in the repository", id)
+	}
+	s := raws[0]
+	tagged := false
+	for _, t := range s.Tags {
+		if t == labelPrefix {
+			tagged = true
+		}
+	}
+	if !tagged {
+		return "", fmt.Errorf("snapshot is not tagged %q; refusing to restore a snapshot Bulwark did not create", labelPrefix)
+	}
+	if len(s.Paths) != 1 {
+		return "", fmt.Errorf("snapshot has %d paths, want exactly 1", len(s.Paths))
+	}
+	p := s.Paths[0]
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
+		return "", fmt.Errorf("snapshot path %q is not a clean absolute path below /", p)
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("snapshot path %q contains a control character", p)
+		}
+	}
+	return p, nil
 }
 
 // Destroy runs `restic forget <id>` WITHOUT --prune: pruning a large or
@@ -166,6 +234,7 @@ func (b *ResticBackend) List(ctx context.Context, target string) ([]Snapshot, er
 	if target == "" {
 		return nil, fmt.Errorf("restic: target path is required")
 	}
+	target = filepath.Clean(target)
 	args := append(b.repoArgs(),
 		"snapshots",
 		"--tag", labelPrefix,

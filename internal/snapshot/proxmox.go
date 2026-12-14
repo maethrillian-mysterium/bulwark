@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +56,12 @@ type ProxmoxConfig struct {
 
 	// Now lets tests freeze time when composing snapshot names.
 	Now func() time.Time
+
+	// TaskTimeout bounds how long Snapshot waits for the Proxmox task to
+	// finish (default 5m). TaskPollInterval is the status poll period
+	// (default 1s).
+	TaskTimeout      time.Duration
+	TaskPollInterval time.Duration
 }
 
 // ProxmoxBackend implements snapshot.Backend by calling the Proxmox VE
@@ -124,6 +131,12 @@ func NewProxmox(cfg ProxmoxConfig) (*ProxmoxBackend, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.TaskTimeout <= 0 {
+		cfg.TaskTimeout = 5 * time.Minute
+	}
+	if cfg.TaskPollInterval <= 0 {
+		cfg.TaskPollInterval = time.Second
+	}
 	baseAPI := strings.TrimRight(cfg.URL, "/") + "/api2/json"
 	return &ProxmoxBackend{cfg: cfg, baseAPI: baseAPI}, nil
 }
@@ -169,10 +182,141 @@ func (p *ProxmoxBackend) Snapshot(ctx context.Context, target, label string) (st
 	body.Set("description", "bulwark pre-update snapshot")
 
 	path := fmt.Sprintf("/nodes/%s/%s/%d/snapshot", p.cfg.Node, p.cfg.Kind, p.cfg.VMID)
-	if err := p.postForm(ctx, path, body); err != nil {
+	upid, err := p.postForm(ctx, path, body)
+	if err != nil {
 		return "", fmt.Errorf("proxmox: snapshot: %w", err)
 	}
+	// The POST only queues a task (2xx + UPID); the snapshot exists only
+	// once that task has stopped with exitstatus OK. Anything else fails
+	// closed so the update never proceeds without a snapshot.
+	if err := p.waitTask(ctx, upid); err != nil {
+		var te *proxmoxTaskError
+		if !errors.As(err, &te) && strings.HasPrefix(upid, "UPID:") {
+			// The wait gave up (timeout, cancelled ctx, status error) and
+			// the task may still have made the snapshot: nothing else
+			// would ever remove it.
+			p.cleanupAbandoned(upid, pvName)
+		}
+		return "", fmt.Errorf("proxmox: snapshot task: %w", err)
+	}
 	return pvName, nil
+}
+
+// proxmoxTaskError is a task that was seen stopped with a failing exitstatus:
+// Proxmox cleans up after a failed snapshot itself, so nothing is left to
+// remove.
+type proxmoxTaskError struct{ upid, exit string }
+
+func (e *proxmoxTaskError) Error() string {
+	return fmt.Sprintf("task %s finished with exitstatus %q", e.upid, e.exit)
+}
+
+// proxmoxWarningsRE matches the exitstatus of a task that succeeded but
+// logged warnings. PVE::UPID::read_status (pve-common, src/PVE/UPID.pm) turns
+// a final log line "TASK WARNINGS: N" into "WARNINGS: N", and status_is_error
+// treats it as not an error (RESTEnvironment's fork_worker exits 0 for it).
+var proxmoxWarningsRE = regexp.MustCompile(`^WARNINGS: \d+$`)
+
+// cleanupAbandoned makes one bounded attempt to remove the snapshot this call
+// asked for after its task wait failed: if the task is seen stopped within a
+// few polls, the named snapshot is destroyed once. Failures are logged with
+// the name so an operator can remove it by hand. Only the snapshot this call
+// named is ever touched; the caller still fails closed.
+func (p *ProxmoxBackend) cleanupAbandoned(upid, pvName string) {
+	interval := p.cfg.TaskPollInterval
+	ctx, cancel := context.WithTimeout(context.Background(), 3*interval+5*time.Second)
+	defer cancel()
+	path := fmt.Sprintf("/nodes/%s/tasks/%s/status", p.cfg.Node, url.PathEscape(upid))
+	stopped := false
+	exit := ""
+	for i := 0; i < 3 && !stopped; i++ {
+		if st, err := p.taskStatus(ctx, path); err == nil && st.Status == "stopped" {
+			stopped = true
+			exit = st.ExitStatus
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(interval):
+		}
+	}
+	log := func(msg string, args ...any) {
+		if p.cfg.Logger != nil {
+			p.cfg.Logger.Warn(msg, args...)
+		}
+	}
+	if !stopped {
+		log("proxmox: snapshot task did not finish; the snapshot may exist and must be removed by hand if it does", "snapshot", pvName, "upid", upid)
+		return
+	}
+	// Only a task that succeeded created the snapshot. A failed task (for
+	// example a name collision) may refer to a pre-existing snapshot that
+	// belongs to something else, so it must not be destroyed.
+	if exit != "OK" && !proxmoxWarningsRE.MatchString(exit) {
+		log("proxmox: snapshot task failed; not destroying the snapshot", "snapshot", pvName, "upid", upid, "exitstatus", exit)
+		return
+	}
+	if err := p.Destroy(ctx, pvName); err != nil {
+		log("proxmox: could not remove the snapshot left by an abandoned task; remove it by hand if it exists", "snapshot", pvName, "upid", upid, "err", err)
+	}
+}
+
+// waitTask polls GET /nodes/{node}/tasks/{upid}/status until the task has
+// stopped, bounded by cfg.TaskTimeout and ctx. Only status=stopped with
+// exitstatus=OK (or "WARNINGS: N") is success.
+func (p *ProxmoxBackend) waitTask(ctx context.Context, upid string) error {
+	if !strings.HasPrefix(upid, "UPID:") {
+		return fmt.Errorf("api returned no task id (got %q)", upid)
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.cfg.TaskTimeout)
+	defer cancel()
+	path := fmt.Sprintf("/nodes/%s/tasks/%s/status", p.cfg.Node, url.PathEscape(upid))
+	for {
+		st, err := p.taskStatus(ctx, path)
+		if err != nil {
+			return err
+		}
+		if st.Status == "stopped" {
+			if st.ExitStatus != "OK" && !proxmoxWarningsRE.MatchString(st.ExitStatus) {
+				return &proxmoxTaskError{upid: upid, exit: st.ExitStatus}
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("task %s did not finish: %w", upid, ctx.Err())
+		case <-time.After(p.cfg.TaskPollInterval):
+		}
+	}
+}
+
+type proxmoxTaskStatus struct {
+	Status     string `json:"status"`
+	ExitStatus string `json:"exitstatus"`
+}
+
+func (p *ProxmoxBackend) taskStatus(ctx context.Context, path string) (proxmoxTaskStatus, error) {
+	var out proxmoxTaskStatus
+	req, err := http.NewRequestWithContext(ctx, "GET", p.baseAPI+path, nil)
+	if err != nil {
+		return out, fmt.Errorf("build task status request: %w", err)
+	}
+	p.setAuth(req)
+	resp, err := p.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return out, fmt.Errorf("task status: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return out, p.errorFromBody(resp)
+	}
+	var payload struct {
+		Data proxmoxTaskStatus `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return out, fmt.Errorf("decode task status: %w", err)
+	}
+	return payload.Data, nil
 }
 
 // proxmoxMaxSnapName is Proxmox's snapshot name limit (40 characters; the
@@ -287,24 +431,31 @@ func (p *ProxmoxBackend) List(ctx context.Context, target string) ([]Snapshot, e
 	return out, nil
 }
 
-// postForm POSTs a urlencoded body and returns nil on 2xx, an
-// API-error wrapping the body's `errors` field on non-2xx.
-func (p *ProxmoxBackend) postForm(ctx context.Context, path string, body url.Values) error {
+// postForm POSTs a urlencoded body and returns the task id (UPID) from the
+// response's `data` field on 2xx, an API-error wrapping the body's `errors`
+// field on non-2xx.
+func (p *ProxmoxBackend) postForm(ctx context.Context, path string, body url.Values) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, "POST", p.baseAPI+path, strings.NewReader(body.Encode()))
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return "", fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	p.setAuth(req)
 	resp, err := p.cfg.HTTPClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("post: %w", err)
+		return "", fmt.Errorf("post: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return p.errorFromBody(resp)
+		return "", p.errorFromBody(resp)
 	}
-	return nil
+	var payload struct {
+		Data string `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return "", fmt.Errorf("decode response: %w", err)
+	}
+	return payload.Data, nil
 }
 
 func (p *ProxmoxBackend) setAuth(req *http.Request) {

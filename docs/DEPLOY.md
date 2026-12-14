@@ -96,7 +96,7 @@ services:
     container_name: bulwark
     restart: unless-stopped
     # Longer than bulwark's longest update step; see "Deployment notes" below.
-    stop_grace_period: 30m
+    stop_grace_period: 35m
     command:
       - run
       - --config=/config/bulwark.yaml
@@ -411,7 +411,13 @@ path of the record it replaces (its digest was never written to compose), so
 `canary rollback` cannot restore a stale file.
 
 > The DIUN webhook uses its own `api.diun.token` (machine-to-machine
-> bearer), not `api.auth`. Server-to-server callers don't have a human
+> bearer), not `api.auth`. If neither `api.diun.token` nor
+> `api.diun.hmac_secret` is set, the webhook fails closed and requires the
+> `api.auth` credential instead (for `type: bearer`, send
+> `Authorization: Bearer <api.auth.token>` from DIUN's webhook headers; under
+> `forward-proxy` DIUN needs its own token since it carries no identity
+> headers). With `api.auth.type: none` it stays anonymous, subject to the
+> loopback-bind rule. Server-to-server callers don't have a human
 > identity to forward — keep them on a separate shared secret. If you
 > route the DIUN webhook through the same reverse proxy that handles
 > SSO for the dashboard, exempt the `/api/v1/webhooks/diun` path from
@@ -686,6 +692,15 @@ inferred from a container's bind mounts).
   ```
 
   Running the container as root also works, with a wider blast radius.
+- **Keep periodic snapshot tasks off bulwark-managed datasets.** Bulwark's
+  ZFS rollback is deliberately refused when any snapshot or bookmark newer
+  than its own exists on the dataset (it will not destroy someone else's
+  snapshots to roll back). A periodic snapshot task (a TrueNAS or OpenZFS
+  scheduled snapshot, `zfs-auto-snapshot`, sanoid and similar) that fires
+  between bulwark's pre-update snapshot and a rollback therefore makes the
+  rollback fail and leaves the service stopped for manual recovery. Exclude
+  datasets bulwark manages from periodic snapshot tasks, or schedule those
+  tasks well away from bulwark's apply window.
 - To infer snapshot targets from containers' bind mounts, bulwark needs the
   host's mount table, so bind-mount the host path that holds your datasets
   (for example `/mnt` on TrueNAS SCALE) into bulwark at the **same path**
@@ -820,6 +835,19 @@ ERROR says so, with the `health.timeout` to raise it to. Only a
 plus two `health.interval`s does not fit the config's own `health.timeout`
 is refused at load. An unset or
 empty `stability_window` means `60s`.
+
+**Health for containers with a HEALTHCHECK.** Docker reports `starting`
+until the first probe finishes, which can take the container's
+`start_period` + `interval` + probe `timeout` (Docker's defaults when unset:
+30s interval, 30s timeout, no start period). Every health wait covers at
+least that, plus one `health.interval` poll: the updated container, each
+`network_mode` dependent that is recreated, and the restarts after a
+rollback. If the effective timeout is shorter (config, `--health-timeout`,
+dashboard override or the `bulwark.health.timeout` label), it is extended for
+that wait and a warning names the container; it is never refused. The
+extension is capped at 10 minutes (the same cap as the stop grace): a
+HEALTHCHECK whose first probe can take longer than that does not extend the
+wait, and a warning says so.
 
 ---
 
@@ -1215,7 +1243,7 @@ All are off by default; see `configs/bulwark.example.yaml` for the keys.
 ### `stop_grace_period` for bulwark
 
 Set `stop_grace_period` on the bulwark service. The example compose uses
-`30m`, which covers managed containers whose own stop grace is up to about
+`35m`, which covers managed containers whose own stop grace is up to about
 5m, at default health settings and with no `network_mode` dependents (the
 arithmetic is below). Compute a larger value if you have containers with a
 longer grace, a longer health timeout, or network dependents. Docker sends
@@ -1250,8 +1278,9 @@ order (the 60s figures are bulwark's fixed per-step budget):
    grace G plus 15s settle: 10s engine default, `StopTimeout` if set, 10
    minutes when unreadable or "wait forever"), then 4 x 60s for rename,
    create, start and one recovery step, then the health wait
-   `max(health.timeout, start_period + health.interval)` (default
-   `health.timeout` 120s) plus one more poll;
+   `max(health.timeout, start_period + health.interval, first probe)`
+   (default `health.timeout` 120s; first probe = HEALTHCHECK `start_period`
+   + `interval` + `timeout`, at most 10m, see above) plus one more poll;
 2. rollback, each step on a fresh context: the stray-joiner check (60s);
    inspect the new container (60s); stop it (60s plus its grace, or 60s plus
    10 minutes when the inspect fails, as it does with a hung daemon);
@@ -1260,6 +1289,9 @@ order (the 60s figures are bulwark's fixed per-step budget):
    below); rename back, restore the restart policy and start the old
    container (60s); when the data was not restored (a refused or timed-out
    restore or re-check), keeping the old container stopped instead (60s);
+   then the old container's health: an inspect (60s) and a health wait
+   like step 1's (the same `max(...)` term plus one poll), since a restarted
+   old container must pass health before the rollback counts as clean;
    the rollback hook, when one is configured (60s);
 3. per `network_mode` dependent (`service:` or `container:`): its own
    stop, recreate and health wait in step 1 and, after a rollback, its
@@ -1270,17 +1302,18 @@ As a rule of thumb, with G the largest stop grace of a managed container
 
 ```
 stop_grace_period >= G + max(G, 10m)
-                   + max(health.timeout, start_period + health.interval)
-                   + 13m
+                   + 2 * max(health.timeout, start_period + health.interval,
+                             first probe)
+                   + 14m
 ```
 
-The 13m covers the fixed 60s steps above and the extra health poll (about
-12m17s when every optional step runs), which leaves room for the up to 30s
+The 14m covers the fixed 60s steps above and the two extra health polls
+(about 13m19s when every optional step runs), which leaves room for the up to 30s
 bulwark allows for sending the update's notification after shutdown began. `health.interval` is
 bulwark's own setting (default 2s), not the container's `HEALTHCHECK`
 interval. The second term is `max(G, 10m)` because a hung daemon makes the
 rollback's stop use the 10 minute cap whatever the container's grace. The
-example `30m` is G = 5m: 5m + 10m + 2m (default health timeout) + 13m = 30m.
+example `30m` is G = 5m: 5m + 10m + 2m + 2m (default health timeout, twice) + 14m = 33m, rounded up to 35m.
 For each `network_mode` dependent, add its step-1 terms and its restart
 (step 3); the data restore runs only when the new container had started, has
 a deadline of its own set by the snapshot backend (2 hours for every
@@ -1322,7 +1355,9 @@ every command fails at startup.
 
 - `health.timeout`: `120s` (also the `--health-timeout` default). A container
   with no HEALTHCHECK must stay Running, with no restart, for
-  `health.stability_window` (default `60s`) to count as healthy.
+  `health.stability_window` (default `60s`) to count as healthy. A container
+  with a HEALTHCHECK is always waited for at least its first probe (up to
+  10m), even when this is shorter.
 - `snapshots.retention`: `24h`. After a successful update the pre-update
   snapshot is kept until the first successful scan cycle that starts after the
   update **and** the retention has elapsed, whichever is later. `0s` destroys
@@ -1361,7 +1396,7 @@ an update has started stopping a container, a scan timeout no longer cuts
 it short and bulwark's own shutdown no longer cancels it. Docker still kills
 bulwark when its stop grace period runs out (10s by default) and the next
 start recovers the update, so give the bulwark service a longer
-`stop_grace_period` (the example compose uses `30m`; see
+`stop_grace_period` (the example compose uses `35m`; see
 [Deployment notes](#deployment-notes)) if you want a `docker compose down`
 to let a running update finish, scheduled or started from the API or
 dashboard.

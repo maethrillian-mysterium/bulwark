@@ -154,7 +154,13 @@ snapshots:
 
 # Post-update health verification. When a container declares its own
 # HEALTHCHECK start_period, that value overrides `timeout` upward so
-# services with slow startup probes aren't rolled back prematurely.
+# services with slow startup probes aren't rolled back prematurely. The wait
+# also always covers the container's first HEALTHCHECK probe (start_period +
+# interval + probe timeout, Docker's defaults 30s/30s when unset) plus one
+# poll: a shorter `timeout` is extended for that wait, with a warning naming
+# the container, up to a 10m cap (above it the timeout is left as is). This
+# holds for the updated container, its `network_mode` dependents, and the
+# restarts after a rollback.
 # The values shown are the defaults. An explicit --health-timeout flag beats
 # `timeout`; the bulwark.health.timeout container label beats both for that
 # container.
@@ -475,7 +481,12 @@ api:
   # "brain" without changing their notification setup.
   diun:
     # Optional shared secret. When set, DIUN must include it on each call
-    # via Authorization: Bearer <token> or X-Bulwark-Token. Empty = anonymous.
+    # via Authorization: Bearer <token> or X-Bulwark-Token. When neither this
+    # token nor hmac_secret is set, the webhook is NOT open: it requires the
+    # same api.auth credential as the rest of the API (DIUN's webhook
+    # notifier can send an Authorization: Bearer header). It is anonymous
+    # only when api.auth.type is none, which already restricts the bind to
+    # loopback unless api.auth.allow_anonymous is set.
     # Deliver from a mounted secret with BULWARK_DIUN_TOKEN_FILE (docs/secrets.md).
     token: "${BULWARK_DIUN_TOKEN}"
     # Optional HMAC secret. When set, requests must additionally carry
@@ -527,7 +538,7 @@ verify:
   signature:
     mode: block                  # off | warn | block  (default: block; no identity/key = trust no publisher)
     # Signature backend. cosign (default) shells out to a PINNED cosign binary;
-    # sigstore-go is experimental and rejected at startup (see docs/the design notes-signature-verifier.md).
+    # sigstore-go is experimental and rejected at startup (see docs/design/decision-signature-verifier.md).
     verifier: cosign
     # Keyless (Fulcio/OIDC) allowed signers. Any single match trusts the image.
     # Empty = trust no publisher: every update waits for a human pin. Listing

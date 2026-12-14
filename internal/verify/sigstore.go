@@ -9,7 +9,7 @@ import (
 // sigstore-go library's bundle-verification API — sigstore-go's production-
 // stable surface. It is EXPERIMENTAL and NOT ENABLED in this build.
 //
-// Why a stub, not an implementation (the design notes, docs/the design notes-signature-verifier.md):
+// Why a stub, not an implementation (the design notes, docs/design/decision-signature-verifier.md):
 //
 //   - go.mod size. The whole point of the cosign shell-out is a tiny module
 //     (today: two direct requires). Linking sigstore-go pulls in a large
@@ -38,7 +38,7 @@ type SigstoreVerifier struct {
 func (s *SigstoreVerifier) Verify(_ context.Context, _ string, _ SignaturePolicy) SignatureResult {
 	return SignatureResult{
 		Evaluated: true,
-		Err:       fmt.Errorf("sigstore-go verifier is experimental and not enabled in this build; select verifier %q (see docs/the design notes-signature-verifier.md)", "cosign"),
+		Err:       fmt.Errorf("sigstore-go verifier is experimental and not enabled in this build; select verifier %q (see docs/design/decision-signature-verifier.md)", "cosign"),
 		Detail:    "sigstore-go verifier not enabled",
 	}
 }

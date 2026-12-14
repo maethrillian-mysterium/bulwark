@@ -78,3 +78,13 @@ func TestMetrics_HTTPLabelSplit(t *testing.T) {
 		}
 	}
 }
+
+func TestMetrics_AuditWriteErrorsFromSource(t *testing.T) {
+	m := NewMetrics()
+	m.SetAuditErrorSource(func() int64 { return 7 })
+	w := httptest.NewRecorder()
+	m.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	if !strings.Contains(w.Body.String(), "bulwark_audit_write_errors_total 7") {
+		t.Errorf("audit error counter missing:\n%s", w.Body.String())
+	}
+}

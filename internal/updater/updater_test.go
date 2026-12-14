@@ -1,9 +1,11 @@
 package updater
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -171,6 +173,15 @@ func (f *fakeDocker) InspectContainer(_ context.Context, id string) (*docker.Con
 		}
 	}
 	if !ok {
+		// Docker falls back to an ID-prefix match when no name matches.
+		for cid, cc := range f.containers {
+			if cid == cc.ID && strings.HasPrefix(cc.ID, id) {
+				c, ok = cc, true
+				break
+			}
+		}
+	}
+	if !ok {
 		return nil, nil
 	}
 	if t, ok := f.healthUntil[id]; ok {
@@ -189,7 +200,10 @@ func (f *fakeDocker) InspectContainer(_ context.Context, id string) (*docker.Con
 	if f.healthTimeline != nil || f.inspectMutate != nil {
 		// Clone so the timeline doesn't mutate stored state.
 		cp := *c
-		if f.healthTimeline != nil {
+		// The timeline scripts the NEW container's health. The restarted old
+		// container (rollback health confirmation) keeps its stored health
+		// unless a test pins it with healthByID (ids starting "old" are the old container).
+		if f.healthTimeline != nil && !strings.HasPrefix(id, "old") {
 			cp.Health = f.healthTimeline(idx)
 		}
 		if f.inspectMutate != nil {
@@ -292,7 +306,7 @@ func (f *fakeDocker) CreateContainer(_ context.Context, name string, cfg docker.
 		Name:    "/" + name,
 		Running: false,
 		Health:  docker.HealthNone,
-		Config:  json.RawMessage(`{"Image":"new"}`),
+		Config:  createdConfig(cfg),
 	}
 	f.created = append(f.created, createRecord{Name: name, Image: "new"})
 	if lost {
@@ -692,7 +706,7 @@ func TestApply_RenameFailure_TriesToStartOldBackUp(t *testing.T) {
 		},
 		failurePoints: map[string]error{"rename": errors.New("name conflict")},
 	}
-	u := &Updater{Docker: fd}
+	u := fastUpdater(fd) // the restarted old container is health-confirmed
 	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 	if res.Err == nil || !strings.Contains(res.Err.Error(), "rename old") {
 		t.Fatalf("expected rename error, got %v", res.Err)
@@ -1015,4 +1029,54 @@ func TestApply_OldImageUnavailable_AbortsBeforeStop(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Rollback logs name the container, so a line is attributable without
+// cross-referencing old_id.
+func TestRollbackLogsCarryContainerName(t *testing.T) {
+	fd := &fakeDocker{
+		containers: map[string]*docker.ContainerInspect{
+			"old-id": sampleInspect("old-id", "app", "ghcr.io/owner/app:1.0"),
+		},
+	}
+	fd.healthTimeline = func(i int) docker.HealthStatus {
+		if i == 0 {
+			return docker.HealthNone
+		}
+		return docker.HealthUnhealthy
+	}
+	var buf bytes.Buffer
+	u := &Updater{
+		Docker:          fd,
+		Snapshots:       &fakeSnapshotBackend{},
+		Logger:          slog.New(slog.NewTextHandler(&buf, nil)),
+		StartupGrace:    time.Millisecond,
+		StabilityWindow: time.Millisecond,
+		HealthInterval:  time.Millisecond,
+		HealthTimeout:   100 * time.Millisecond,
+	}
+	u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{SnapshotTarget: "tank/data/app"})
+	for _, msg := range []string{"updater: rolling back", "updater: filesystem snapshot restored"} {
+		found := false
+		for _, line := range strings.Split(buf.String(), "\n") {
+			if strings.Contains(line, msg) {
+				found = true
+				if !strings.Contains(line, "container=app") {
+					t.Errorf("log line lacks container=app: %s", line)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("no %q line in:\n%s", msg, buf.String())
+		}
+	}
+}
+
+// createdConfig is the Config a container made from cfg reports; a create
+// body without one keeps the legacy placeholder image.
+func createdConfig(cfg docker.CreateContainerConfig) json.RawMessage {
+	if len(cfg.Config) > 0 {
+		return cfg.Config
+	}
+	return json.RawMessage(`{"Image":"new"}`)
 }

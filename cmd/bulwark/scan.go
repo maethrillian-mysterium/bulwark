@@ -71,11 +71,7 @@ Flags:`)
 	all := fs.Bool("all", false, "include stopped containers")
 	jsonOut := fs.Bool("json", false, "emit JSON instead of human-readable text")
 	skipNotes := fs.Bool("no-fetch-notes", false, "skip GitHub release-notes fetch")
-	githubTokenDefault, err := config.SecretEnv("BULWARK_GITHUB_TOKEN")
-	if err != nil {
-		return err
-	}
-	githubToken := fs.String("github-token", githubTokenDefault, "GitHub PAT for higher rate limits")
+	githubToken := fs.String("github-token", "", "GitHub PAT for higher rate limits")
 	concurrency := fs.Int("concurrency", 4, "number of containers to inspect in parallel")
 	noColor := fs.Bool("no-color", false, "disable ANSI colour codes in text output")
 	notify := fs.Bool("notify", false, "after scanning, dispatch notifications to channels enabled in config")
@@ -88,6 +84,11 @@ Flags:`)
 	if err := fs.Parse(args); err != nil {
 		return errUsage
 	}
+	githubTok, secErr := secretFlagFallback(fs, "github-token", *githubToken, "BULWARK_GITHUB_TOKEN")
+	if secErr != nil {
+		return secErr
+	}
+	*githubToken = githubTok
 	if fs.NArg() != 0 {
 		fs.Usage()
 		return errors.New("scan: unexpected positional arguments")
@@ -209,6 +210,7 @@ Flags:`)
 
 	var upd *updater.Updater
 	var verifyGate *verify.Gate
+	var recovery *recoveryGate // nil without a data dir or with --dry-run: no hold
 	noteImageCleanupNeedsApply(loaded, *apply, logger)
 	if *apply {
 		// scan.go's one-shot CLI doesn't have a daemon-owned configstore;
@@ -254,7 +256,8 @@ Flags:`)
 		// Recover only with a data directory: its lock is what keeps this
 		// one-shot run off an update the daemon is running.
 		if *dataDir != "" && !*dryRun {
-			runStartupRecovery(context.Background(), upd, dockerLister(dockerClient), st, nil, dispatcher.Dispatch, logger)
+			recovery = newStartupRecoveryGate(upd, dockerLister(dockerClient), st, nil, dispatcher.Dispatch, nil, logger)
+			recovery.Ready(context.Background())
 		}
 	}
 
@@ -273,6 +276,7 @@ Flags:`)
 		Now:                now,
 		Logger:             logger,
 		All:                *all,
+		RecoveryReady:      recovery.Ready,
 	})
 	if err != nil {
 		return err

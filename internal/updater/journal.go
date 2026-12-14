@@ -67,6 +67,9 @@ type JournalEntry struct {
 	// container is back (a new namespace), and names them when it leaves
 	// the update to a human.
 	Dependents []JournalDependent `json:"dependents,omitempty"`
+	// HealthTimeout is the update's own bulwark.health.timeout (0 = the
+	// default), for the health waits recovery runs after a rollback.
+	HealthTimeout time.Duration `json:"health_timeout,omitempty"`
 }
 
 // JournalDependent is one shared-network dependent of a journaled update.

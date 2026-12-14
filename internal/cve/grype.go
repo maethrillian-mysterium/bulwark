@@ -35,16 +35,20 @@ type grypeReport struct {
 
 func grypeVulns(rep grypeReport) []Vuln {
 	var out []Vuln
-	seen := make(map[string]bool)
+	idx := make(map[string]int) // ID -> index in out (dedup keeping the worst severity)
 	if rep.Matches == nil {
 		return nil
 	}
 	for _, m := range *rep.Matches {
 		id := m.Vulnerability.ID
-		if id == "" || seen[id] {
+		if id == "" {
 			continue
 		}
-		seen[id] = true
+		if i, ok := idx[id]; ok {
+			out[i].Severity = mergeSeverity(out[i].Severity, ParseSeverity(m.Vulnerability.Severity))
+			continue
+		}
+		idx[id] = len(out)
 		out = append(out, Vuln{
 			ID:       id,
 			Severity: ParseSeverity(m.Vulnerability.Severity),

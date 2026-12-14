@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/ranklancer/bulwark/pkg/types"
@@ -122,6 +124,31 @@ func (s *Store) loadApprovals() ([]ApprovalRecord, error) {
 	return f.Entries, nil
 }
 
+// approvalsMu serialises in-process approval writers; the flock on
+// approvals.lock serialises them across processes (API and CLI). Every
+// writer takes both, then re-reads the file, so a concurrent decision (a
+// human rejection above all) is never overwritten by a stale read.
+var approvalsMu sync.Mutex
+
+func (s *Store) approvalsLockPath() string {
+	return filepath.Join(s.DataDir, "approvals.lock")
+}
+
+// lockApprovals takes the in-process mutex and the cross-process file lock
+// and returns the function that releases both.
+func (s *Store) lockApprovals() (func(), error) {
+	approvalsMu.Lock()
+	unlock, err := lockDataFile(s.approvalsLockPath(), "approvals")
+	if err != nil {
+		approvalsMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		approvalsMu.Unlock()
+	}, nil
+}
+
 func (s *Store) saveApprovals(entries []ApprovalRecord) error {
 	f := approvalsFile{Version: approvalsSchemaVersion, Entries: entries}
 	data, err := json.MarshalIndent(f, "", "  ")
@@ -147,6 +174,11 @@ func (s *Store) RecordDecision(rec ApprovalRecord) error {
 	if rec.DecidedAt.IsZero() {
 		rec.DecidedAt = time.Now().UTC()
 	}
+	unlock, err := s.lockApprovals()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	entries, err := s.loadApprovals()
 	if err != nil {
 		return err
@@ -237,6 +269,11 @@ func (s *Store) ForgetDecision(key ApprovalKey) error {
 	if s == nil {
 		return nil
 	}
+	unlock, err := s.lockApprovals()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	entries, err := s.loadApprovals()
 	if err != nil {
 		return err
@@ -264,6 +301,11 @@ func (s *Store) ClearApprovals() error {
 	if s == nil {
 		return nil
 	}
+	unlock, err := s.lockApprovals()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	before, _ := s.loadApprovals()
 	if err := s.saveApprovals(nil); err != nil {
 		return err

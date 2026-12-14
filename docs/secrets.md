@@ -27,7 +27,8 @@ Bulwark keeps secrets out of the committed YAML in two complementary ways:
    contain a `${VAR}` token, which is replaced at load time with the value of
    the environment variable `VAR` (for example `token: ${BULWARK_DIUN_TOKEN}`).
 2. **Direct environment variables.** A few secrets are read straight from the
-   environment as flag defaults, notably `BULWARK_DIUN_TOKEN` (the DIUN webhook
+   environment (used when the matching flag is not given; they are never flag
+   defaults, so `--help` cannot print them), notably `BULWARK_DIUN_TOKEN` (the DIUN webhook
    shared secret) and `BULWARK_GITHUB_TOKEN` (a GitHub PAT for release-note
    rate limits).
 

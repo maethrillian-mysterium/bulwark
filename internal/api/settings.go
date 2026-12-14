@@ -253,7 +253,7 @@ func (h *StateHandler) patchSettingsSection(w http.ResponseWriter, r *http.Reque
 		})
 	}
 	writeJSON(w, http.StatusOK, settingsResponse{
-		Settings: out,
+		Settings: redactSettings(out),
 		Sections: configstore.SettingsSections,
 		Pinned:   h.pinned(),
 		Warnings: h.patchWarnings(section, raw),

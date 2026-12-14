@@ -352,3 +352,82 @@ func TestBtrfs_AvailableDelegatesToRunner(t *testing.T) {
 		t.Error("expected false")
 	}
 }
+
+func TestBtrfs_DoubleDashTargetRoundTrips(t *testing.T) {
+	now := func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
+	for _, target := range []string{"/mnt/pool/my--app", "/mnt/pool/app--", "/mnt/pool/a---b", "/mnt/pool/app--bulwark-x", "/mnt/pool/app"} {
+		for _, label := range []string{"app", "x--bulwark-y", "-bulwark-z", "", "a--b"} {
+			f := NewFakeRunner()
+			b := &BtrfsBackend{Runner: f, Now: now}
+			id, err := b.Snapshot(context.Background(), target, label)
+			if err != nil {
+				t.Fatalf("%s/%q: %v", target, label, err)
+			}
+			got, err := targetFromSnapshotID(id)
+			if err != nil || got != target {
+				t.Errorf("target %q label %q id %q -> %q, %v", target, label, id, got, err)
+			}
+		}
+	}
+}
+
+func TestBtrfs_RestoreDoubleDashTargetUsesRightSubvolume(t *testing.T) {
+	f := NewFakeRunner()
+	b := &BtrfsBackend{Runner: f, Now: func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }}
+	id, err := b.Snapshot(context.Background(), "/mnt/pool/my--app", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Restore(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	var mv string
+	for _, c := range f.Calls() {
+		if strings.HasPrefix(c, "mv ") {
+			mv = c
+			break
+		}
+	}
+	if !strings.HasPrefix(mv, "mv /mnt/pool/my--app /mnt/pool/my--app-bulwark-failed-") {
+		t.Errorf("wrong subvolume moved: %q", mv)
+	}
+}
+
+func TestBtrfs_TargetFromSnapshotIDRefusesNonRoundTrip(t *testing.T) {
+	for _, id := range []string{
+		"/mnt/pool/.bulwark-snapshots/app--notbulwark-20260101T000000Z",
+		"/mnt/pool/.bulwark-snapshots/app--bulwark-label",
+		"/mnt/pool/.bulwark-snapshots/--bulwark-x-20260101T000000Z",
+		"/mnt/pool/.bulwark-snapshots/../x/app--bulwark-x-20260101T000000Z",
+		"/mnt/pool/other/app--bulwark-x-20260101T000000Z",
+		"/mnt/pool/.bulwark-snapshots/..--bulwark-x-20260101T000000Z",
+	} {
+		if got, err := targetFromSnapshotID(id); err == nil {
+			t.Errorf("%q should be refused, got %q", id, got)
+		}
+	}
+}
+
+func TestBtrfs_TrailingSlashTargetIsCleaned(t *testing.T) {
+	f := NewFakeRunner()
+	b := &BtrfsBackend{Runner: f, Now: func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }}
+	id, err := b.Snapshot(context.Background(), "/mnt/pool/app/", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(id, "/mnt/pool/.bulwark-snapshots/app--bulwark-") {
+		t.Errorf("id = %q: snapshot must live beside the target, not inside it", id)
+	}
+	if got, err := targetFromSnapshotID(id); err != nil || got != "/mnt/pool/app" {
+		t.Errorf("round-trip = %q, %v", got, err)
+	}
+	if _, err := b.Snapshot(context.Background(), "/", "x"); err == nil {
+		t.Error("root must be refused")
+	}
+	if _, err := b.List(context.Background(), "/mnt/pool/app/"); err != nil {
+		t.Errorf("list: %v", err)
+	}
+	if !strings.Contains(strings.Join(f.Calls(), "\n"), "ls -1 /mnt/pool/.bulwark-snapshots") {
+		t.Errorf("list used an unclean dir: %v", f.Calls())
+	}
+}

@@ -121,6 +121,11 @@ func (s *stubUpdaterDocker) StartContainer(_ context.Context, id string) error {
 		c.Running = true
 		c.StartedAt = time.Now() // as an engine reports a fresh start
 		c.Health = s.startupHealth
+		if !strings.HasPrefix(id, "new-") {
+			// startupHealth scripts the new container; a restarted old one
+			// (rollback) is healthy, which the rollback now waits for.
+			c.Health = docker.HealthHealthy
+		}
 	}
 	return nil
 }

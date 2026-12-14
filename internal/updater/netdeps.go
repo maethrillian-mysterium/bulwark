@@ -278,6 +278,9 @@ func (u *Updater) prepareDependent(ctx context.Context, c docker.Container) (*ne
 	}
 	_ = json.Unmarshal(insp.Config, &cc)
 	ht := docker.ParseLabels(docker.OperatorLabels(cc.Labels, img.Labels).Labels).HealthTimeout
+	// Stored extended, so the re-point wait, the rollback restart and a
+	// crash-recovery restart (from the journal) all cover its first probe.
+	ht = u.coverFirstProbe(insp.NameWithoutSlash(), insp, ht, nil)
 	return &netDependent{name: insp.NameWithoutSlash(), oldID: insp.ID, running: insp.Running, wasRunning: insp.Running, insp: insp, cfg: cfg, healthTimeout: ht, restartCount: insp.RestartCount, startedAt: insp.StartedAt}, nil
 }
 
@@ -562,7 +565,14 @@ func (u *Updater) undoDependents(deps []*netDependent) error {
 				continue
 			}
 			if stray != nil && stray.ID != d.oldID {
-				d.newID = stray.ID
+				if isOurLostCreate(stray, d.name, d.cfg) {
+					d.newID = stray.ID
+				} else if stray.Name == "/"+d.name {
+					// Holds the name but is not what the create made: leave it.
+					d.undoBad = true
+					errs = append(errs, fmt.Errorf("dependent %s: the container holding its name (%s) is not the one the create made; left alone", d.name, stray.ID))
+					continue
+				}
 			}
 		}
 		if d.newID != "" {
@@ -723,12 +733,12 @@ func isCtxErr(err error) bool {
 // rollbackWithStrays is rollbackPreserved preceded, once the new parent exists,
 // by the check for containers that joined it; the rollback always runs, and
 // any such joiner makes the outcome rollback_failed.
-func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*netDependent, originalName, preservedName, newID string, newRan bool, snapshotID string, snapshotDestroyed *bool, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, policy docker.RestartPolicy, logger *slog.Logger) error {
+func (u *Updater) rollbackWithStrays(parent *docker.ContainerInspect, deps []*netDependent, originalName, preservedName, newID string, newRan bool, snapshotID string, snapshotDestroyed *bool, restoreGuard func(context.Context) error, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, policy docker.RestartPolicy, healthTimeout time.Duration, logger *slog.Logger) error {
 	var strayErr error
 	if newID != "" {
 		strayErr = u.strayJoinersOfNew(newID, originalName, deps)
 	}
-	return joinRollbackErrs(strayErr, u.rollbackPreserved(parent.ID, originalName, preservedName, newID, newRan, snapshotID, snapshotDestroyed, restoreGuard, hctx, rollbackHook, hookRunner, policy, logger))
+	return joinRollbackErrs(strayErr, u.rollbackPreserved(parent.ID, originalName, preservedName, newID, newRan, snapshotID, snapshotDestroyed, restoreGuard, hctx, rollbackHook, hookRunner, policy, healthTimeout, logger))
 }
 
 // unsettledWayOut ends every not-settled hold: the hold clears on its own

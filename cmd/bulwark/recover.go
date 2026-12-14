@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ranklancer/bulwark/internal/api"
@@ -47,23 +48,22 @@ func enableCrashSafety(ctx context.Context, u *updater.Updater, dataDir string, 
 // runStartupRecovery finishes or undoes updates a crash interrupted
 // (U10i, U04 M1) and reports every one through the audit log, the event
 // bus and the notification channels. It runs before the first scan. A
-// failure to run recovery at all is logged; the daemon still starts, and
-// later updates of an affected container fail on the name clash rather than
-// guess.
-func runStartupRecovery(ctx context.Context, u *updater.Updater, lister updater.ContainerLister, st *store.Store, bus *api.EventBus, dispatch func(context.Context, []notifier.Event) []notifier.DispatchResult, logger *slog.Logger) []updater.Recovery {
+// failure to run recovery at all is returned (and logged): the caller must
+// not apply anything until a later attempt succeeds (see recoveryGate).
+func runStartupRecovery(ctx context.Context, u *updater.Updater, lister updater.ContainerLister, st *store.Store, bus *api.EventBus, dispatch func(context.Context, []notifier.Event) []notifier.DispatchResult, metrics *api.Metrics, logger *slog.Logger) ([]updater.Recovery, error) {
 	if u == nil {
-		return nil
+		return nil, nil
 	}
 	if lister = sameDaemon(u, lister); lister == nil {
-		return nil
+		return nil, nil
 	}
 	recs, err := u.Recover(ctx, lister)
 	if err != nil {
 		logger.Error("startup recovery could not run; check for containers named *"+updater.PreservedSuffix+" by hand", "err", err)
-		return nil
+		return nil, err
 	}
 	if len(recs) == 0 {
-		return nil
+		return nil, nil
 	}
 	events := make([]notifier.Event, 0, len(recs))
 	now := time.Now().UTC()
@@ -82,6 +82,7 @@ func runStartupRecovery(ctx context.Context, u *updater.Updater, lister updater.
 			ev.Action = store.ActionAppliedFailed
 		}
 		st.Audit(ev)
+		metrics.IncApply(recoveryMetricOutcome(r.Action))
 		bus.Publish(api.Event{Type: liveType, Container: r.Container, Image: r.OldImage, Detail: line})
 		events = append(events, notifier.Event{
 			Container:   r.Container,
@@ -100,7 +101,104 @@ func runStartupRecovery(ctx context.Context, u *updater.Updater, lister updater.
 		dispatch(dctx, events)
 		cancel()
 	}
-	return recs
+	return recs, nil
+}
+
+// recoveryReportEvery bounds how often a recovery that keeps failing is
+// audited and notified: once when it first fails, then at most this often.
+const recoveryReportEvery = time.Hour
+
+// recoveryGate holds back every apply phase until startup recovery has
+// succeeded. A recovery that cannot run (the Docker daemon not ready, a
+// corrupt journal) leaves a half-updated container unexamined; applying on
+// top of it, or scanning on as if nothing were wrong, is not safe. Ready
+// retries the recovery each time it is asked (once per apply phase, so no
+// tight loop) and, while it keeps failing, audits and notifies once an hour.
+type recoveryGate struct {
+	attempt func(context.Context) error
+	report  func(error)
+	now     func() time.Time
+
+	mu       sync.Mutex
+	ok       bool
+	reported time.Time
+}
+
+func newRecoveryGate(attempt func(context.Context) error, report func(error)) *recoveryGate {
+	return &recoveryGate{attempt: attempt, report: report, now: time.Now}
+}
+
+// Ready reports whether recovery has succeeded, running it if not yet.
+func (g *recoveryGate) Ready(ctx context.Context) bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ok {
+		return true
+	}
+	err := g.attempt(ctx)
+	if err == nil {
+		g.ok = true
+		return true
+	}
+	if g.reported.IsZero() || g.now().Sub(g.reported) >= recoveryReportEvery {
+		g.reported = g.now()
+		g.report(err)
+	}
+	return false
+}
+
+// newStartupRecoveryGate wires a recoveryGate for u: each attempt is
+// runStartupRecovery, and a failure is audited, published and notified the
+// way a failed recovery of one container is.
+func newStartupRecoveryGate(u *updater.Updater, lister updater.ContainerLister, st *store.Store, bus *api.EventBus, dispatch func(context.Context, []notifier.Event) []notifier.DispatchResult, metrics *api.Metrics, logger *slog.Logger) *recoveryGate {
+	attempt := func(ctx context.Context) error {
+		_, err := runStartupRecovery(ctx, u, lister, st, bus, dispatch, metrics, logger)
+		return err
+	}
+	report := func(err error) {
+		line := "Startup recovery could not run, so bulwark applies no update until it does. Containers named *" + updater.PreservedSuffix + " may be left from an interrupted update: check them by hand."
+		if reason := notifier.FailureReason(err); reason != "" {
+			line += " " + reason
+			if !strings.HasSuffix(reason, ".") {
+				line += "."
+			}
+		}
+		logger.Error("startup recovery has not succeeded; apply is held (scan only)", "err", err)
+		st.Audit(store.AuditEvent{Action: store.ActionAppliedFailed, Container: recoveryFailureName, Detail: line})
+		metrics.IncApply("failed")
+		bus.Publish(api.Event{Type: api.EventApplyFailed, Container: recoveryFailureName, Detail: line})
+		if dispatch != nil {
+			dctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 30*time.Second)
+			dispatch(dctx, []notifier.Event{{
+				Container: recoveryFailureName,
+				Risk:      types.RiskReview,
+				Action:    types.ActionFailed,
+				Rationale: line,
+				Timestamp: time.Now().UTC(),
+			}})
+			cancel()
+		}
+	}
+	return newRecoveryGate(attempt, report)
+}
+
+// recoveryFailureName stands in for the container name on the audit event
+// and notification of a recovery that could not run at all.
+const recoveryFailureName = "startup-recovery"
+
+// recoveryMetricOutcome maps a recovery action to the /metrics apply outcome
+// vocabulary shared with normal applies.
+func recoveryMetricOutcome(a updater.RecoveryAction) string {
+	switch a {
+	case updater.RecoveryCompleted:
+		return "success"
+	case updater.RecoveryRolledBack:
+		return "rolled_back"
+	}
+	return "failed"
 }
 
 // recoveryLine is the one-line, channel-safe description of a recovery.
