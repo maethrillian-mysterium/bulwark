@@ -110,7 +110,7 @@ Only the maintainer pushes release tags. For `v1.0.0-rc.1`:
    `main` is green (CI, integration, workflow-lint, gitleaks) and a dry run on
    the current `main` content has passed (`gh workflow run release.yml --ref
    main`). `CHANGELOG.md` has the version's section and
-   `docs/release/notes/v1.0.0-rc.1.md` exists on `main`. A tag ruleset (below)
+   `docs/release/notes/v1.0.0-rc.1.md` exists on `main`. A tag ruleset and the `release` environment (both below)
    must exist before the first tag.
 2. **Tag the commit on `main`**, signed:
 
@@ -120,7 +120,9 @@ Only the maintainer pushes release tags. For `v1.0.0-rc.1`:
    git push origin v1.0.0-rc.1
    ```
 
-3. **Watch the run** (`gh run watch`). `preflight` must pass first. If it
+3. **Watch the run** (`gh run watch`). `preflight` must pass first. Then
+   approve the two `release` environment prompts (image, binaries) once the
+   preflight result looks right. If it
    fails, delete the tag locally and on the remote, fix the cause and tag
    again; nothing was published.
 4. **Review the draft release** on GitHub: the notes, the assets (two
@@ -155,6 +157,68 @@ gh api -X POST repos/ranklancer/bulwark/rulesets --input - <<'JSON'
 }
 JSON
 ```
+
+### The release environment (maintainer, one-time)
+
+The jobs that publish on a tag push, `build & push image` and `binaries &
+draft release`, reference a GitHub environment named `release`. Environment
+protection rules are enforced by GitHub, outside the workflow file, so a
+tag run cannot publish until the maintainer approves each of those two jobs.
+Tag runs therefore show two approval prompts: one for the image job, one for
+the binaries job.
+
+The environment is used only on real tag runs:
+
+- `binaries` already runs only for pushed `v*` tags, so it names `release`
+  unconditionally.
+- `build & push image` also runs on pushes to `main` (to update `:main` and
+  `:latest`). It uses `environment: ${{ startsWith(github.ref,
+  'refs/tags/v') && 'release' || '' }}`, so a main push gets an empty
+  environment name, which means no environment and no approval. GitHub's
+  documentation allows an expression for `environment.name` but does not
+  state what an empty result means; the empty-string-means-none behaviour is
+  relied on from practice. If a main push ever fails with an environment
+  error, split the tag path into its own job rather than approving every
+  main push.
+- The pull request and `workflow_dispatch` dry run jobs never reference the
+  environment, so they neither wait nor fail.
+
+The keyless cosign certificate identity is the workflow path plus ref
+(`.../release.yml@refs/tags/<tag>`) and the OIDC issuer. An environment does
+not change either, so the verification commands below are unchanged. (The
+OIDC token gains an `environment` claim, which the identity does not pin.)
+
+Agents and workflow tokens get 403 on environment administration, so the
+maintainer creates it by hand **before the change that adds `environment:
+release` merges**. If it does not exist, the next tag run creates an
+environment with no protection automatically and the gate does nothing.
+
+Settings (repository Settings > Environments > New environment):
+
+| Setting | Value |
+| --- | --- |
+| Name | `release` |
+| Required reviewers | `ranklancer` |
+| Prevent self-review | OFF. The maintainer is the only reviewer and the person who pushed the tag; with it ON nobody could ever approve a release. The gate is a deliberate second look, not a second person. |
+| Deployment branches and tags | Selected branches and tags; one rule: tag `v*`. No branch rules. |
+| Environment secrets and variables | None. The jobs use only the workflow token and OIDC. |
+
+Equivalent commands with an authenticated `gh` (admin rights):
+
+```sh
+gh api -X PUT repos/ranklancer/bulwark/environments/release --input - <<'JSON'
+{
+  "prevent_self_review": false,
+  "reviewers": [ { "type": "User", "id": 43620530 } ],
+  "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true }
+}
+JSON
+gh api -X POST repos/ranklancer/bulwark/environments/release/deployment-branch-policies \
+  -f name='v*' -f type=tag
+```
+
+Check with `gh api repos/ranklancer/bulwark/environments/release`: the
+`protection_rules` must list `required_reviewers` and `branch_policy`.
 
 ## Verifying a release
 

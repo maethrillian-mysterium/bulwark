@@ -153,6 +153,13 @@ jobs:
       && github.event_name == 'push'
       && (needs.preflight.result == 'success'
         || (needs.preflight.result == 'skipped' && github.ref == 'refs/heads/main'))
+    # Tag runs wait for approval in the protected `release` environment
+    # (docs/release/README.md, "The release environment"). A push to main
+    # gets an empty name, meaning no environment, so :main/:latest updates
+    # need no approval. The job can only run on push events (see `if`), so
+    # a PR or dispatch dry run never references the environment. The
+    # cosign identity is the workflow path and ref, not the environment.
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
     permissions:
       contents: read
       packages: write       # push to GHCR
@@ -296,6 +303,8 @@ jobs:
       && needs.web.result == 'success'
       && github.event_name == 'push'
       && startsWith(github.ref, 'refs/tags/v')
+    # Tag pushes only (see `if`), so this is never used by a dry run.
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
