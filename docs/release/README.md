@@ -276,6 +276,92 @@ jq -e '.bomFormat == "CycloneDX"' bulwark_1.0.0-rc.1_linux_amd64.tar.gz.cycloned
 `cosign verify` and `verify-blob` need cosign v3 or newer, which reads the
 Sigstore bundle format.
 
+## Verifying the tag signature
+
+Release tags are SSH-signed by the maintainer. The trusted key is committed
+as `.github/allowed_signers` (the directory that already holds repository
+trust configuration such as workflows; git itself does not care where the
+file lives). After cloning:
+
+```sh
+git fetch --tags
+git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=.github/allowed_signers \
+  tag -v v1.0.0-rc.1
+```
+
+Expect a `Good "git" signature for 43620530+ranklancer@users.noreply.github.com`
+line naming the fingerprint in the table below. The principal must equal the
+tagger email. Take the file from a commit you
+already trust, not from the tag being checked.
+
+The `allowed_signers` options are comma-separated with no spaces:
+`namespaces="git"` restricts the key to git signatures, and `valid-after` and
+`valid-before` are `YYYYMMDD` dates; a trailing `Z` means UTC, otherwise the
+verifier's local time is used. ssh-keygen checks the window against the
+current time, or `-Overify-time=` when given, so a tag only verifies while
+its key line is valid; see the lifecycle below for what that means for old
+tags.
+
+## Signing key lifecycle
+
+| Item | Value |
+| --- | --- |
+| Key type and fingerprint | ed25519, `SHA256:L4xw6h8NPTSgS5O63JveesZVb+xtETb+TaBdF5FlBZg` |
+| Valid from | 2026-12-01 (UTC) |
+| Valid before | 2027-12-31 (UTC, start of the day); review yearly, well before then |
+| Source | Extracted from the SSH signature of the published tag `v1.0.0-rc.1`, which GitHub marks Verified |
+
+**Maintainer, please confirm:** this fingerprint must match the key titled
+"0.44 release signing" under GitHub Settings > SSH and GPG keys (type
+"Signing Key"). If it does not, stop and fix `.github/allowed_signers`
+before the next tag.
+
+Expiry is enforced by ssh-keygen at verification time, so once
+`valid-before` passes, `git tag -v` fails even for tags signed in the
+window. Rotating before expiry (below) avoids that; old keys keep their
+lines, and a verifier who needs to check an old tag can pass
+`-c gpg.ssh.allowedSignersFile=...` with a copy of the file whose old line
+has the window they need, or use `ssh-keygen -Y verify -Overify-time=<date>`
+with the tag's own timestamp.
+
+### Rotation
+
+1. Generate the new key on a hardware token or another secure host
+   (`ssh-keygen -t ed25519`). The private key never enters this repository
+   or CI.
+2. Add the public key to GitHub as a **Signing Key**.
+3. In one pull request: add a new line to `.github/allowed_signers` with
+   `valid-after` set to the first day of use, and set `valid-before` on the
+   old line to the changeover date. Never delete old lines, so old tags keep
+   verifying.
+4. Merge before the next tag, then configure `user.signingkey` for the new
+   key and sign the next tag with it.
+5. Remove the old key from GitHub only after the new key has signed a tag
+   that shows Verified. (Removing a key changes how GitHub displays tags it
+   signed.)
+
+### Revocation (suspected compromise)
+
+1. Remove the key from GitHub Settings > SSH and GPG keys at once. GitHub's
+   Verified badge for tags signed by that key changes as a result.
+2. In a pull request, set `valid-before` on the key's line to the date of
+   the compromise (keep the line), and add the key's fingerprint, the date
+   and what is known to a short revocation note under `docs/release/`.
+3. Do not re-tag or move published tags. Publish a notice (GitHub security
+   advisory or release notes) naming the affected tags, and cut a fresh
+   release with the replacement key through the rotation steps above.
+   Releases are also covered by the keyless Sigstore signatures and the
+   `release` environment approval, which do not depend on this key.
+
+### Vigilant mode
+
+Turn on GitHub vigilant mode (Settings > SSH and GPG keys > Flag unsigned
+commits as unverified) so any commit or tag that claims the maintainer's
+identity without a valid signature is visibly marked. Caveat: squash and
+merge commits created by GitHub's web UI are signed by GitHub's own key, so
+they still show Verified; they are not signed by the maintainer's key and do
+not verify against `allowed_signers`.
+
 ## Pinned tool versions
 
 | Tool | Version | Where set |
