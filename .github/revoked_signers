@@ -1,0 +1,5 @@
+# Revoked tag-signing public keys, one per line, in the same
+# "<type> <base64>" form as the key field of allowed_signers.
+# Blank lines and lines starting with # are ignored by ssh-keygen.
+# Used via: git -c gpg.ssh.revocationFile=.github/revoked_signers tag -v <tag>
+# Empty of keys: no key is revoked.

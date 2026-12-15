@@ -209,6 +209,7 @@ Equivalent commands with an authenticated `gh` (admin rights):
 gh api -X PUT repos/ranklancer/bulwark/environments/release --input - <<'JSON'
 {
   "prevent_self_review": false,
+  "can_admins_bypass": false,
   "reviewers": [ { "type": "User", "id": 43620530 } ],
   "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true }
 }
@@ -216,6 +217,9 @@ JSON
 gh api -X POST repos/ranklancer/bulwark/environments/release/deployment-branch-policies \
   -f name='v*' -f type=tag
 ```
+
+`can_admins_bypass` is `false` so that repository admins cannot skip the
+required-reviewer approval or the tag-only deployment rule.
 
 Check with `gh api repos/ranklancer/bulwark/environments/release`: the
 `protection_rules` must list `required_reviewers` and `branch_policy`.
@@ -286,21 +290,29 @@ file lives). After cloning:
 ```sh
 git fetch --tags
 git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=.github/allowed_signers \
+  -c gpg.ssh.revocationFile=.github/revoked_signers \
   tag -v v1.0.0-rc.1
 ```
 
 Expect a `Good "git" signature for 43620530+ranklancer@users.noreply.github.com`
-line naming the fingerprint in the table below. The principal must equal the
-tagger email. Take the file from a commit you
-already trust, not from the tag being checked.
+line naming the fingerprint in the table below. git does not compare the
+principal with the tagger email, so check yourself that the line names
+`43620530+ranklancer@users.noreply.github.com`. Take both files from a commit
+you already trust, not from the tag being checked.
+
+`.github/revoked_signers` lists compromised public keys, one per line;
+ssh-keygen ignores blank lines and lines starting with `#`. It currently
+holds only comments, so no key is revoked.
 
 The `allowed_signers` options are comma-separated with no spaces:
 `namespaces="git"` restricts the key to git signatures, and `valid-after` and
 `valid-before` are `YYYYMMDD` dates; a trailing `Z` means UTC, otherwise the
-verifier's local time is used. ssh-keygen checks the window against the
-current time, or `-Overify-time=` when given, so a tag only verifies while
-its key line is valid; see the lifecycle below for what that means for old
-tags.
+verifier's local time is used. git passes the tagger timestamp from the tag
+object to ssh-keygen as the verification time, and the signer chooses that
+timestamp. The window is therefore a hygiene and rotation aid, not a security
+control: tags signed inside the window keep verifying after `valid-before`
+passes, and an attacker holding the key can backdate a tag into the window.
+Only `.github/revoked_signers` actually stops a key from verifying.
 
 ## Signing key lifecycle
 
@@ -311,18 +323,13 @@ tags.
 | Valid before | 2027-12-31 (UTC, start of the day); review yearly, well before then |
 | Source | Extracted from the SSH signature of the published tag `v1.0.0-rc.1`, which GitHub marks Verified |
 
-**Maintainer, please confirm:** this fingerprint must match the key titled
-"0.44 release signing" under GitHub Settings > SSH and GPG keys (type
-"Signing Key"). If it does not, stop and fix `.github/allowed_signers`
-before the next tag.
+**Maintainer, please confirm:** this fingerprint must match your SSH
+signing key on GitHub (Settings > SSH and GPG keys, type "Signing Key"). If
+it does not, stop and fix `.github/allowed_signers` before the next tag.
 
-Expiry is enforced by ssh-keygen at verification time, so once
-`valid-before` passes, `git tag -v` fails even for tags signed in the
-window. Rotating before expiry (below) avoids that; old keys keep their
-lines, and a verifier who needs to check an old tag can pass
-`-c gpg.ssh.allowedSignersFile=...` with a copy of the file whose old line
-has the window they need, or use `ssh-keygen -Y verify -Overify-time=<date>`
-with the tag's own timestamp.
+Because the window is checked against the signer-chosen tagger date, expiry
+does not break verification of old tags, and no workaround is needed. Rotate
+before `valid-before` anyway so new tags are signed with a fresh key.
 
 ### Rotation
 
@@ -332,8 +339,8 @@ with the tag's own timestamp.
 2. Add the public key to GitHub as a **Signing Key**.
 3. In one pull request: add a new line to `.github/allowed_signers` with
    `valid-after` set to the first day of use, and set `valid-before` on the
-   old line to the changeover date. Never delete old lines, so old tags keep
-   verifying.
+   old line to the changeover date (hygiene only, see above). Never delete
+   old lines, so old tags keep verifying.
 4. Merge before the next tag, then configure `user.signingkey` for the new
    key and sign the next tag with it.
 5. Remove the old key from GitHub only after the new key has signed a tag
@@ -342,16 +349,25 @@ with the tag's own timestamp.
 
 ### Revocation (suspected compromise)
 
-1. Remove the key from GitHub Settings > SSH and GPG keys at once. GitHub's
+Setting `valid-before` is not a revocation: the attacker chooses the tagger
+date, so a backdated tag still falls inside the window.
+
+1. In a pull request, add the compromised public key (`<type> <base64>`, one
+   per line) to `.github/revoked_signers`. Keep its line in
+   `allowed_signers` unchanged, and add the fingerprint, the date and what is
+   known to a short revocation note under `docs/release/`.
+2. Verify the effect: `git -c gpg.format=ssh
+   -c gpg.ssh.allowedSignersFile=.github/allowed_signers
+   -c gpg.ssh.revocationFile=.github/revoked_signers tag -v <tag>` must now
+   fail for any tag signed by that key.
+3. Remove the key from GitHub Settings > SSH and GPG keys at once. GitHub's
    Verified badge for tags signed by that key changes as a result.
-2. In a pull request, set `valid-before` on the key's line to the date of
-   the compromise (keep the line), and add the key's fingerprint, the date
-   and what is known to a short revocation note under `docs/release/`.
-3. Do not re-tag or move published tags. Publish a notice (GitHub security
+4. Do not re-tag or move published tags. Publish a notice (GitHub security
    advisory or release notes) naming the affected tags, and cut a fresh
    release with the replacement key through the rotation steps above.
-   Releases are also covered by the keyless Sigstore signatures and the
-   `release` environment approval, which do not depend on this key.
+5. Releases stay independently verifiable through the keyless Sigstore
+   signatures and the build-provenance attestations. Both are bound to the
+   workflow identity, not to the tag key.
 
 ### Vigilant mode
 
