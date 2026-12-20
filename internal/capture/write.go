@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
 )
 
 // WritePin applies a Proposal to the compose file IN PLACE, safely (the digest-pin capture design §5.6):

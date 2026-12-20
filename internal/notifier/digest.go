@@ -3,7 +3,7 @@ package notifier
 import (
 	"sync"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // DigestBuffer holds events that should be coalesced into a single

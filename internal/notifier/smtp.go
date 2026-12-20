@@ -18,8 +18,8 @@ import (
 
 	htmltemplate "html/template"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 //go:embed templates/subject.tmpl templates/text.tmpl templates/html.tmpl

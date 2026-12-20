@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // Discord forum/media-channel webhooks reject a post without thread_id

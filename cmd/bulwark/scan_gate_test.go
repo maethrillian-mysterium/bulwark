@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/updater"
 )
 
 // scan --apply hands its verify gate to the apply phase: a block-mode axis

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 func TestShoutrrrFragmentRejectedEverywhere(t *testing.T) {

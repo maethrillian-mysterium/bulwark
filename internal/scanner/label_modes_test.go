@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/classifier"
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/classifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
 )
 
 const lmImage = "lscr.io/linuxserver/sonarr:4.0.10-ls45"

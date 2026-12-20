@@ -8,14 +8,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/api"
-	"github.com/ranklancer/bulwark/internal/notifier"
-	"github.com/ranklancer/bulwark/internal/scanner"
-	"github.com/ranklancer/bulwark/internal/scheduler"
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/internal/updater"
-	"github.com/ranklancer/bulwark/internal/verify"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/api"
+	"github.com/maethrillian-mysterium/bulwark/internal/notifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/scanner"
+	"github.com/maethrillian-mysterium/bulwark/internal/scheduler"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/updater"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // scanCycleConfig bundles the shared inputs for one full scan + dispatch +

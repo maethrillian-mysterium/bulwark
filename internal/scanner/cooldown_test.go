@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 var cdNow = time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)

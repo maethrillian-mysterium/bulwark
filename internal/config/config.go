@@ -15,10 +15,10 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/ranklancer/bulwark/internal/classifier"
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/registry"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/classifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // Config is the root of the on-disk configuration.

@@ -6,14 +6,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/api"
-	"github.com/ranklancer/bulwark/internal/cve"
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/scanner"
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/internal/updater"
-	"github.com/ranklancer/bulwark/internal/verify"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/api"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/scanner"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/updater"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // TestApplyEligibleUpdates_TrustGateBlocksUnsigned proves the reconcile-time

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/notifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/notifier"
 )
 
 func shoutrrrCfg(t *testing.T, url, title, body string) string {

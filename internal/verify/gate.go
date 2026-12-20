@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/cve"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // Gate is the deploy-time trust engine. It composes the signature and

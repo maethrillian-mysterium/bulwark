@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/registry"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // versionRegistry is a fakeRegistry that also implements VersionReader.

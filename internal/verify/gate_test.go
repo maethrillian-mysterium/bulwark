@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
 )
 
 type fakeSource struct {
@@ -22,7 +22,7 @@ func (f fakeSource) Vulns(_ context.Context, _ string) ([]cve.Vuln, error) {
 func sigBlockPolicy() SignaturePolicy {
 	return SignaturePolicy{
 		Mode:       ModeBlock,
-		Identities: []Identity{{SANRegexp: "^https://github.com/ranklancer/.+$", Issuer: "https://token.actions.githubusercontent.com"}},
+		Identities: []Identity{{SANRegexp: "^https://github.com/maethrillian-mysterium/.+$", Issuer: "https://token.actions.githubusercontent.com"}},
 	}
 }
 

@@ -17,7 +17,7 @@ set -uo pipefail
 
 PROFILE="${1:-/tmp/bulwark.cov}"
 TOTAL_MIN="${2:-74.0}"
-MODULE="github.com/ranklancer/bulwark/"
+MODULE="github.com/maethrillian-mysterium/bulwark/"
 
 # Packages EXCLUDED from the coverage metric (neither floored nor counted in the
 # total). Genuine boilerplate where line coverage measures nothing useful:

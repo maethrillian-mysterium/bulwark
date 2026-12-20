@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/maethrillian-mysterium/bulwark/internal/updater"
 )
 
 // The U04 sweep's C2/C3 reproducer against a real engine: v1 -> v2 where

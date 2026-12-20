@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // GenericNotifier delivers events to an arbitrary HTTP endpoint as a flat

@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // TeamsNotifier delivers events to a Microsoft Teams Incoming Webhook

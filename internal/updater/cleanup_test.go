@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
 )
 
 func imgID(c string) string { return "sha256:" + strings.Repeat(c, 64) }

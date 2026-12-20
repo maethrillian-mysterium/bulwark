@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // ApprovalDecision records the user's verdict on a pending REVIEW update.

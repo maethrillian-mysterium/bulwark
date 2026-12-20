@@ -22,8 +22,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/api/ui"
-	uireact "github.com/ranklancer/bulwark/internal/api/ui-react"
+	"github.com/maethrillian-mysterium/bulwark/internal/api/ui"
+	uireact "github.com/maethrillian-mysterium/bulwark/internal/api/ui-react"
 )
 
 // Server wraps an http.Server with Bulwark-specific lifecycle helpers.

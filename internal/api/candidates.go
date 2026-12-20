@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"sort"
 
-	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
 )
 
 // candidateView is the dashboard projection of an in-flight the trust engine pin: a captured,

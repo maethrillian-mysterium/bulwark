@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
 )
 
 // useFakeSnapshotRunner swaps the CLI runner for a FakeRunner reporting every

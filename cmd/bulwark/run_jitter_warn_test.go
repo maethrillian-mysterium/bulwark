@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/scheduler"
+	"github.com/maethrillian-mysterium/bulwark/internal/scheduler"
 )
 
 func TestWarnJitterPastWindow(t *testing.T) {

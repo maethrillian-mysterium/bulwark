@@ -10,12 +10,12 @@ import (
 	"os"
 	"strings"
 
-	"github.com/ranklancer/bulwark/internal/admit"
-	"github.com/ranklancer/bulwark/internal/capture"
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/registry"
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/admit"
+	"github.com/maethrillian-mysterium/bulwark/internal/capture"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 // cmdAdmit is the admission-gate design Phase 1 deploy-time admission gate. It resolves the

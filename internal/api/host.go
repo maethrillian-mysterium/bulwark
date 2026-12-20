@@ -3,7 +3,7 @@ package api
 import (
 	"net/http"
 
-	"github.com/ranklancer/bulwark/internal/snapshot/detect"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot/detect"
 )
 
 // hostView is the wire shape of GET /api/v1/host. The dashboard's

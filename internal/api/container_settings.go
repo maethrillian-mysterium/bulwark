@@ -6,8 +6,8 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/ranklancer/bulwark/internal/configstore"
-	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
 )
 
 // containerSettingsView mirrors configstore.ContainerOverride on the

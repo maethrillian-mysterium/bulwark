@@ -14,7 +14,7 @@ package admit
 import (
 	"context"
 
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 // Decision is the terminal outcome of an admission. It mirrors verify.Decision so

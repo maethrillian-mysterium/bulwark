@@ -45,7 +45,7 @@ linters-settings:
   gofmt:
     simplify: true
   goimports:
-    local-prefixes: github.com/ranklancer/bulwark
+    local-prefixes: github.com/maethrillian-mysterium/bulwark
 
 issues:
   max-issues-per-linter: 0

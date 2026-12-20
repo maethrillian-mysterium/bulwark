@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/cve"
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 // validCosignPin is a well-formed, non-secret pin used by the enabled-signature
@@ -21,7 +21,7 @@ func validCosignPin() VerifyCosignConfig {
 func enabledSigConfig() *Config {
 	c := &Config{}
 	c.Verify.Enabled = true
-	c.Verify.Signature.Identities = []VerifyIdentityConfig{{SAN: "^https://github.com/ranklancer/.+$", Issuer: "https://token.actions.githubusercontent.com"}}
+	c.Verify.Signature.Identities = []VerifyIdentityConfig{{SAN: "^https://github.com/maethrillian-mysterium/.+$", Issuer: "https://token.actions.githubusercontent.com"}}
 	c.Verify.Signature.Cosign = validCosignPin()
 	return c
 }
@@ -230,7 +230,7 @@ func TestValidateVerify_WarnPermitsMissingCosignPin(t *testing.T) {
 	c := &Config{}
 	c.Verify.Enabled = true
 	c.Verify.Signature.Mode = "warn"
-	c.Verify.Signature.Identities = []VerifyIdentityConfig{{SAN: "^https://github.com/ranklancer/.+$"}}
+	c.Verify.Signature.Identities = []VerifyIdentityConfig{{SAN: "^https://github.com/maethrillian-mysterium/.+$"}}
 	// No cosign pin configured: warn must not reject on a missing pin.
 	if err := c.validateVerify(); err != nil {
 		t.Fatalf("warn must permit a missing cosign pin, got %v", err)
@@ -241,7 +241,7 @@ func TestValidateVerify_BlockRequiresCosignPin(t *testing.T) {
 	c := &Config{}
 	c.Verify.Enabled = true
 	c.Verify.Signature.Mode = "block"
-	c.Verify.Signature.Identities = []VerifyIdentityConfig{{SAN: "^https://github.com/ranklancer/.+$"}}
+	c.Verify.Signature.Identities = []VerifyIdentityConfig{{SAN: "^https://github.com/maethrillian-mysterium/.+$"}}
 	// No cosign pin: block is fail-closed and must reject.
 	if err := c.validateVerify(); err == nil {
 		t.Fatal("block must require a pinned cosign version+digest")

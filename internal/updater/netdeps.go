@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/hooks"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/hooks"
 )
 
 // ErrDependentsUnverifiable is wrapped into Result.Err (with

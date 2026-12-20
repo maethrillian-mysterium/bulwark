@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 var pushoverKeyRe = regexp.MustCompile(`^[A-Za-z0-9]{1,64}$`)
