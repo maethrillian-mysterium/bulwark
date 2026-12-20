@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // queueFixture seeds a store with one scan that has a pending REVIEW

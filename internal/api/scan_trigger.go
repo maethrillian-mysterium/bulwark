@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
 )
 
 // MaxScanImages caps how many image selectors one POST /api/v1/scans may carry.

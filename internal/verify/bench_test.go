@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
 )
 
 // a hardening tier benchstat baseline: deploy-time trust gate hot path.

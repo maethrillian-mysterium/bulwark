@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 func TestCmdCanary_Lifecycle(t *testing.T) {

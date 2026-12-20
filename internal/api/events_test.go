@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
 )
 
 func TestEventBus_PublishToMultipleSubscribers(t *testing.T) {

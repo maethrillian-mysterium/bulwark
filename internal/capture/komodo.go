@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
 )
 
 // KomodoSource is the API/DB-managed adapter for Komodo. Komodo keeps each Stack

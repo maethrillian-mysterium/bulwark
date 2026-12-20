@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
 )
 
 // A rollback whose restarted old container then goes unhealthy is not a clean

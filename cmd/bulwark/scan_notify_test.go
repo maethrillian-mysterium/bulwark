@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/notifier"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/notifier"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 type recordingNotifier struct {

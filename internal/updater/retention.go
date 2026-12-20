@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
 )
 
 // retentionFile and retentionLock are the names under the data dir.

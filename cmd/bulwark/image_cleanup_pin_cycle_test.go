@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/configstore"
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
 )
 
 // cycleSnap is a snapshot backend that hands out real ids and never loses

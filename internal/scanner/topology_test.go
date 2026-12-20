@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
 )
 
 // stackResult builds a minimal Result whose container belongs to a Compose

@@ -15,13 +15,13 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/configstore"
-	"github.com/ranklancer/bulwark/internal/notifier"
-	"github.com/ranklancer/bulwark/internal/snapshot"
-	"github.com/ranklancer/bulwark/internal/snapshot/detect"
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/notifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot/detect"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // StateHandler exposes Bulwark's persistent state (scan history, approval

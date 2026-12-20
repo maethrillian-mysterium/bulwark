@@ -12,7 +12,7 @@ import (
 	"text/template/parse"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // ShoutrrrView is the only data a user template sees: plain event fields.

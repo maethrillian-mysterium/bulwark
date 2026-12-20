@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
 )
 
 // slowProbeCfg is a Config with a HEALTHCHECK whose first probe lands at

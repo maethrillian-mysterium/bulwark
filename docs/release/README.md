@@ -10,7 +10,7 @@ exists: signatures are keyless (Sigstore, using the workflow's OIDC identity).
 
 | Artefact | Where | Integrity |
 |---|---|---|
-| Container image, `linux/amd64` and `linux/arm64` | `ghcr.io/ranklancer/bulwark:<version>` (also `:v<version>`) | cosign signature by digest, BuildKit SBOM and max-mode provenance attached to the image index, GitHub build provenance attestation |
+| Container image, `linux/amd64` and `linux/arm64` | `ghcr.io/maethrillian-mysterium/bulwark:<version>` (also `:v<version>`) | cosign signature by digest, BuildKit SBOM and max-mode provenance attached to the image index, GitHub build provenance attestation |
 | `bulwark_<version>_linux_amd64.tar.gz`, `..._linux_arm64.tar.gz` | GitHub release | listed in `checksums.txt`, GitHub build provenance attestation |
 | `checksums.txt` | GitHub release | cosign bundle `checksums.txt.sigstore.json`, GitHub build provenance attestation |
 | `<archive>.cyclonedx.json`, one per archive | GitHub release | listed in `checksums.txt` |
@@ -142,7 +142,7 @@ admin role, id 5, bypasses always). This is a one-time step and needs admin
 rights; run it with an authenticated `gh`:
 
 ```sh
-gh api -X POST repos/ranklancer/bulwark/rulesets --input - <<'JSON'
+gh api -X POST repos/maethrillian-mysterium/bulwark/rulesets --input - <<'JSON'
 {
   "name": "release tags",
   "target": "tag",
@@ -166,22 +166,22 @@ exact: the release workflow, at the tag. `gh attestation verify` needs
 ### Container image
 
 ```sh
-IMAGE=ghcr.io/ranklancer/bulwark
+IMAGE=ghcr.io/maethrillian-mysterium/bulwark
 TAG=v1.0.0-rc.1
 DIGEST="$(docker buildx imagetools inspect "$IMAGE:${TAG#v}" --format '{{ .Manifest.Digest }}')"
 
 cosign verify \
-  --certificate-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-identity "https://github.com/maethrillian-mysterium/bulwark/.github/workflows/release.yml@refs/tags/$TAG" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   "$IMAGE@$DIGEST"
 
-gh attestation verify "oci://$IMAGE@$DIGEST" -R ranklancer/bulwark \
-  --cert-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
+gh attestation verify "oci://$IMAGE@$DIGEST" -R maethrillian-mysterium/bulwark \
+  --cert-identity "https://github.com/maethrillian-mysterium/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
 ```
 
 A release is tagged both `1.0.0-rc.1` and `v1.0.0-rc.1` (the image tag set
 includes the plain semver tag and the git tag as is). Tags can be moved, so
-pin the verified digest (`image: ghcr.io/ranklancer/bulwark@sha256:...`) in
+pin the verified digest (`image: ghcr.io/maethrillian-mysterium/bulwark@sha256:...`) in
 your compose file rather than a tag.
 
 ### Release archives
@@ -194,7 +194,7 @@ TAG=v1.0.0-rc.1
 # 1. The checksums file was signed by the release workflow at this tag.
 cosign verify-blob \
   --bundle checksums.txt.sigstore.json \
-  --certificate-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-identity "https://github.com/maethrillian-mysterium/bulwark/.github/workflows/release.yml@refs/tags/$TAG" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   checksums.txt
 
@@ -202,8 +202,8 @@ cosign verify-blob \
 sha256sum -c checksums.txt --ignore-missing
 
 # 3. Build provenance for an archive.
-gh attestation verify bulwark_1.0.0-rc.1_linux_amd64.tar.gz -R ranklancer/bulwark \
-  --cert-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
+gh attestation verify bulwark_1.0.0-rc.1_linux_amd64.tar.gz -R maethrillian-mysterium/bulwark \
+  --cert-identity "https://github.com/maethrillian-mysterium/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
 
 # 4. The SBOM is CycloneDX.
 jq -e '.bomFormat == "CycloneDX"' bulwark_1.0.0-rc.1_linux_amd64.tar.gz.cyclonedx.json

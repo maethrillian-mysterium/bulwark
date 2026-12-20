@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/configstore"
-	"github.com/ranklancer/bulwark/internal/notifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/notifier"
 )
 
 // newRegistryForTests returns a notifier.Registry with the provided yaml

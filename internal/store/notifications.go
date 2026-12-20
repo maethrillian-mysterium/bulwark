@@ -7,7 +7,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // NotificationKey identifies a unique (container, target image) pair.

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // SlackNotifier delivers events to a Slack incoming webhook using Block Kit

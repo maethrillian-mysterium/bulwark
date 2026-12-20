@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 func TestSeverityOrderingAndParse(t *testing.T) {

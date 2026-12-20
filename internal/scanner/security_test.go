@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/classifier"
-	"github.com/ranklancer/bulwark/internal/cve"
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/classifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // fakeCVE resolves vulns by the digest embedded in the requested ref.

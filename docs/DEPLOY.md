@@ -92,7 +92,7 @@ never appear in tracked config.
 # /opt/bulwark/docker-compose.yaml
 services:
   bulwark:
-    image: ghcr.io/ranklancer/bulwark:${BULWARK_VERSION}   # pin in .env (never :latest)
+    image: ghcr.io/maethrillian-mysterium/bulwark:${BULWARK_VERSION}   # pin in .env (never :latest)
     container_name: bulwark
     restart: unless-stopped
     # Longer than bulwark's longest update step; see "Deployment notes" below.
@@ -448,7 +448,7 @@ the relay signs and forwards to Bulwark. Single binary, stdlib only.
 # docker-compose snippet — add alongside Bulwark
 services:
   bulwark-diun-relay:
-    image: ghcr.io/ranklancer/bulwark-diun-relay:latest
+    image: ghcr.io/maethrillian-mysterium/bulwark-diun-relay:latest
     container_name: bulwark-diun-relay
     restart: unless-stopped
     command:
@@ -677,7 +677,7 @@ inferred from a container's bind mounts).
   `zfs allow -u` needs its numeric uid:
 
   ```sh
-  docker run --rm --entrypoint id ghcr.io/ranklancer/bulwark:<tag> bulwark
+  docker run --rm --entrypoint id ghcr.io/maethrillian-mysterium/bulwark:<tag> bulwark
   zfs allow -u <uid> snapshot,rollback,destroy,mount <pool>/<dataset>
   ```
 
@@ -919,7 +919,7 @@ api:
 # docker-compose snippet — alongside Bulwark
 services:
   bulwark-diun-relay:
-    image: ghcr.io/ranklancer/bulwark-diun-relay:latest
+    image: ghcr.io/maethrillian-mysterium/bulwark-diun-relay:latest
     environment:
       - BULWARK_URL=http://bulwark:8080/api/v1/webhooks/diun
       - BULWARK_TOKEN=${BULWARK_DIUN_TOKEN}

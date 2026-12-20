@@ -11,7 +11,7 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // callFunc invokes a shoutrrrFuncs entry and returns (string result, error).

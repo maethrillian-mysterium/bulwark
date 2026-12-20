@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // stateFixture seeds a store with one scan that has two pending updates,

@@ -32,12 +32,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/hooks"
-	"github.com/ranklancer/bulwark/internal/registry"
-	"github.com/ranklancer/bulwark/internal/snapshot"
-	"github.com/ranklancer/bulwark/internal/snapshot/detect"
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/hooks"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot/detect"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 // DockerClient is the subset of *docker.Client the updater drives. The

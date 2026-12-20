@@ -80,7 +80,7 @@ path **and** a rationale note for any policy change.
 ## Repo context
 
 - **Language/layout:** Go (the `toolchain` line in `go.mod` is the single
-  source of truth; CI reads it via `go-version-file`), module `github.com/ranklancer/bulwark`. A single
+  source of truth; CI reads it via `go-version-file`), module `github.com/maethrillian-mysterium/bulwark`. A single
   static binary that embeds a React SPA. Small, deliberate dependency surface;
   it speaks the Docker Engine HTTP API directly (no Docker SDK).
 - **Directories:** `cmd/bulwark` (entrypoint), `internal/` (classifier, api,

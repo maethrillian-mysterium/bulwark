@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 // fakeGate returns a preset verify.Decision per PinnedRef (default allow).

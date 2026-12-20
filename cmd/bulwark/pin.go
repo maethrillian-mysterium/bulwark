@@ -8,8 +8,8 @@ import (
 	"os"
 	"sort"
 
-	"github.com/ranklancer/bulwark/internal/capture"
-	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/capture"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
 )
 
 func cmdPin(args []string, stdout, stderr io.Writer) error {

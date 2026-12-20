@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // ContainerOverride is per-container UI-driven settings the dashboard

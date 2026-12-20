@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
 )
 
 // Tests for U10i (correctness sweep H8 and M1): the apply lock, the

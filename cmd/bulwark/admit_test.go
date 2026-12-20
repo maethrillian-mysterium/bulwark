@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/capture"
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/capture"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 // admitFakeGate implements admit.TrustGate: allow everything (so the test isolates

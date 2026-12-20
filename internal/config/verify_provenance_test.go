@@ -3,7 +3,7 @@ package config
 import (
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 func cfgWithProvenance(pv VerifyProvenanceConfig) *Config {

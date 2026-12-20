@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
 )
 
 func pinsOf(t *testing.T, s ImageCleanupStorer) []SupersededImage {

@@ -5,6 +5,21 @@ All notable changes to Bulwark are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Release candidates are tagged
 `vX.Y.Z-rc.N`.
 
+## [Unreleased]
+
+### Changed
+
+- **Repository, container image and Go module moved to the
+  `maethrillian-mysterium` GitHub organization.** The repository is now
+  `github.com/maethrillian-mysterium/bulwark`, the container image is
+  `ghcr.io/maethrillian-mysterium/bulwark`, and the Go module path is
+  `github.com/maethrillian-mysterium/bulwark`. Images already published at
+  `ghcr.io/ranklancer/bulwark` stay at the old path and are not updated; pull
+  new releases from the new path, update `image:` in your compose files, and
+  re-point any cosign or `gh attestation verify` identity to the new owner
+  (see [docs/release/README.md](docs/release/README.md#verifying-a-release)).
+  GitHub redirects the old repository URL.
+
 ## [1.0.0-rc.1] - Unreleased
 
 First release candidate. It covers everything merged since the public

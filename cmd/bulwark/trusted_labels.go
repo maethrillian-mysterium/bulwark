@@ -3,7 +3,7 @@ package main
 import (
 	"log/slog"
 
-	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
 )
 
 // trustedLabelLookup opens the config store in dataDir and returns its

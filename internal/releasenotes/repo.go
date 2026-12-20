@@ -6,7 +6,7 @@ package releasenotes
 import (
 	"strings"
 
-	"github.com/ranklancer/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
 )
 
 // Provider identifies the kind of upstream that hosts release notes.

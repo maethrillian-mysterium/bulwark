@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 func classifyFloating(t *testing.T, c *Classifier, repo, tag string, ev *VersionEvidence, notes *ReleaseNotes) *types.RiskAssessment {

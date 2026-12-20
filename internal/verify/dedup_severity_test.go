@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
 )
 
 func TestGate_TrivyDuplicateIDKeepsHighestSeverity(t *testing.T) {
