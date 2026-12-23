@@ -4,7 +4,8 @@ name: release
 #
 #   * push of a v* tag (release or release candidate; real pushes only, a
 #     workflow_dispatch can never take the tag path):
-#       preflight -> build-and-push (multi-arch GHCR image, cosign by digest,
+#       preflight, image-scan (known vulnerabilities, image-scan.yml), then
+#                 -> build-and-push (multi-arch GHCR image, cosign by digest,
 #                                    BuildKit SBOM + provenance, attestation)
 #                 -> binaries       (GoReleaser: linux amd64/arm64 archives,
 #                                    checksums.txt, CycloneDX SBOMs, cosign
@@ -151,18 +152,28 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # Tag pushes only. Needs no approval, so the result is there to read before
+  # the publish jobs ask for one.
+  image-scan:
+    name: image scan
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/image-scan.yml # zizmor: ignore[self-repository] same reason as install-release-tools below
+
   build-and-push:
     name: build & push image
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # Only real pushes to main and v* tags may produce a signed, attested
     # image; a manual dispatch (from any ref) never publishes. On a tag push
-    # the preflight must have passed; on main it is skipped.
-    needs: preflight
+    # the preflight and the image scan must have passed; on main both are
+    # skipped.
+    needs: [preflight, image-scan]
     if: >-
       !cancelled()
       && github.event_name == 'push'
-      && (needs.preflight.result == 'success'
+      && ((needs.preflight.result == 'success' && needs.image-scan.result == 'success')
         || (needs.preflight.result == 'skipped' && github.ref == 'refs/heads/main'))
     # Tag runs wait for approval in the protected `release` environment
     # (docs/release/README.md, "The release environment"). A push to main
@@ -307,10 +318,11 @@ jobs:
   # in the dry-run job below.
   binaries:
     name: binaries & draft release
-    needs: [preflight, web]
+    needs: [preflight, image-scan, web]
     if: >-
       !cancelled()
       && needs.preflight.result == 'success'
+      && needs.image-scan.result == 'success'
       && needs.web.result == 'success'
       && github.event_name == 'push'
       && startsWith(github.ref, 'refs/tags/v')

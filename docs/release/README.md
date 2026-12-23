@@ -35,7 +35,7 @@ the patch releases of a stable minor line. Pin production to a versioned tag.
 
 | Trigger | Jobs |
 |---|---|
-| Push of a `v*` tag (a real push only) | `preflight`, then `build-and-push` (image) and, after `web`, `binaries` (archives and a **draft** GitHub release) |
+| Push of a `v*` tag (a real push only) | `preflight` and `image-scan`, then `build-and-push` (image) and, after `web`, `binaries` (archives and a **draft** GitHub release) |
 | Push to `main` | `build-and-push` |
 | Pull request touching `release.yml`, `.goreleaser.yaml`, the `install-release-tools` action, `Dockerfile`, `go.mod`, `web/package.json` or `web/package-lock.json` | `web`, then `dry-run` (same-repository PRs only; forks get no OIDC token) |
 | `workflow_dispatch` from `main` or a branch (not a tag) | `web`, then `dry-run` |
@@ -61,6 +61,13 @@ the `release` environment is missing or unprotected
 (`scripts/check-release-environment.sh`). This guards against maintainer
 mistakes only: whoever can push a tag controls the `release.yml` at that tag, so
 the [tag ruleset](#tag-ruleset-maintainer-one-time) is the real control.
+
+`image-scan` (`.github/workflows/image-scan.yml`) builds the image and scans it
+with Grype. It fails on a HIGH or CRITICAL finding that has a fix and is not
+accepted in [`.grype.yaml`](../../.grype.yaml), and a failed scan stops the
+release before the approval prompts appear. It also runs daily and on pull
+requests that change the image's inputs. It scans a separate build of the same
+commit, not the published digest, and covers `linux/amd64` only.
 
 ## The dry run
 
@@ -112,7 +119,8 @@ Only the maintainer pushes release tags. For `v1.0.0-rc.1`:
    `main` is green (CI, integration, workflow-lint, gitleaks) and a dry run on
    the current `main` content has passed (`gh workflow run release.yml --ref
    main`). `CHANGELOG.md` has the version's section and
-   `docs/release/notes/v1.0.0-rc.1.md` exists on `main`. A tag ruleset and the `release` environment (both below)
+   `docs/release/notes/v1.0.0-rc.1.md` exists on `main`. The latest `image-scan`
+   run passed, and every entry in `.grype.yaml` still has a valid reason. A tag ruleset and the `release` environment (both below)
    must exist before the first tag.
 2. **Tag the commit on `main`**, signed:
 
@@ -394,6 +402,7 @@ not verify against `allowed_signers`.
 | Go | the `toolchain` line in `go.mod` | `go-version-file` / Dockerfile build arg |
 | GoReleaser | v2.20.6 | `.github/actions/install-release-tools` (version and sha256) |
 | syft | v1.57.2 | `.github/actions/install-release-tools` (version and sha256) |
+| Grype | v0.124.0 | `.github/workflows/image-scan.yml` (version and sha256; the database is always current) |
 | cosign | the `cosign-installer` default (v3.x) | `sigstore/cosign-installer` pin in `release.yml` |
 | Node | 22 | `release.yml`, for the web bundle |
 | BuildKit | v0.35.2, by digest | `release.yml` `driver-opts` (bumped by hand; Renovate does not see it) |

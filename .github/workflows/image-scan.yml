@@ -1,0 +1,79 @@
+name: image-scan
+
+# Scans the image bulwark ships for known vulnerabilities (Grype), the way
+# bulwark scans everyone else's. govulncheck covers the Go code; this covers
+# the rest of the image: the Alpine packages and the bundled restic binary.
+#
+# Fails on a HIGH or CRITICAL finding that has a fixed version and is not
+# listed in .grype.yaml. Findings without a fix are printed, not blocking.
+# release.yml calls this on a tag, before the publish jobs ask for approval.
+# The daily run catches CVEs published after the last change.
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "10 5 * * *"
+  pull_request:
+    paths:
+      - .github/workflows/image-scan.yml
+      - .grype.yaml
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - web/package-lock.json
+
+permissions: {}
+
+# No concurrency block: in a called workflow github.workflow is the caller's
+# name, so a group here could collide with release.yml's.
+
+jobs:
+  scan:
+    name: image vulnerability scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Go version from go.mod
+        id: gover
+        run: |
+          v="$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2 }' go.mod)"
+          [ -n "$v" ] || { echo "::error::no toolchain line in go.mod" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      # amd64 only: arm64 installs the same package versions from the same
+      # Alpine branch. No cache, so the scan sees today's packages, as the
+      # release build would.
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          no-cache: true
+          tags: bulwark:scan
+          build-args: |
+            GO_VERSION=${{ steps.gover.outputs.version }}
+            VERSION=scan
+            COMMIT=${{ github.sha }}
+      # sha256 from the project's published checksums file.
+      - name: Install Grype (pinned, checksum-verified)
+        env:
+          GRYPE_VERSION: v0.124.0
+          GRYPE_SHA256: eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 -o "$RUNNER_TEMP/grype.tar.gz" \
+            "https://github.com/anchore/grype/releases/download/${GRYPE_VERSION}/grype_${GRYPE_VERSION#v}_linux_amd64.tar.gz"
+          printf '%s  %s\n' "$GRYPE_SHA256" "$RUNNER_TEMP/grype.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/grype.tar.gz" -C "$RUNNER_TEMP" grype
+      - name: All findings, including ignored ones (information only)
+        run: '"$RUNNER_TEMP/grype" docker:bulwark:scan --config .grype.yaml --show-suppressed'
+      # A failed database download or scan also exits non-zero: fail closed.
+      - name: Gate on fixable HIGH and CRITICAL findings
+        run: '"$RUNNER_TEMP/grype" docker:bulwark:scan --config .grype.yaml --only-fixed --fail-on high'
