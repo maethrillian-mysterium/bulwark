@@ -230,9 +230,14 @@ about. Version 1.0.0 is healthy and writes a marker file. Version 1.0.1 first
 the marker must be the original again, which proves the snapshot restore and
 not just the container swap.
 
+The base is Alpine, not busybox, because the update has to pass the
+vulnerability gate: trivy finds no package list in a busybox image, and
+bulwark refuses a report without one.
+
 ```dockerfile
 # Dockerfile.v1  (tag 1.0.0)
-FROM busybox:1.36
+FROM alpine:3.25
+RUN apk upgrade --no-cache
 LABEL org.opencontainers.image.version=1.0.0
 HEALTHCHECK --interval=2s --timeout=1s --retries=1 CMD true
 CMD ["sh","-c","[ -f /data/marker ] || echo original > /data/marker; exec tail -f /dev/null"]
@@ -240,7 +245,8 @@ CMD ["sh","-c","[ -f /data/marker ] || echo original > /data/marker; exec tail -
 
 ```dockerfile
 # Dockerfile.v2  (tag 1.0.1)
-FROM busybox:1.36
+FROM alpine:3.25
+RUN apk upgrade --no-cache
 LABEL org.opencontainers.image.version=1.0.1
 HEALTHCHECK --interval=2s --timeout=1s --retries=1 CMD false
 CMD ["sh","-c","echo overwritten-by-bad-update > /data/marker; exec tail -f /dev/null"]
@@ -281,11 +287,15 @@ Then:
    `cat /mnt/tank/drill/marker` prints `original`.
 4. Build v2, push it as `1.0.1`, then move the floating tag: `docker tag
    registry.example.com/drill/app:1.0.1 registry.example.com/drill/app:1` and
-   push `:1`.
+   push `:1`. If you built on the soak host itself, now point the local tag
+   back at the running version: `docker tag registry.example.com/drill/app:1.0.0
+   registry.example.com/drill/app:1` (do not push it). Otherwise the engine
+   reports `drill-app` by bare image ID instead of by its tag, and bulwark
+   cannot look up its update.
 5. Run a scan so the update shows up, put a clean trivy report for the new
-   digest in the report dir (an OS-packages Result with no vulnerabilities, as
-   `trivy image --format json` writes it), and approve it as in the routine
-   above.
+   digest in the report dir (`trivy image --format json` as in the routine
+   above; if it lists findings at or above your blocking severity, rebuild v2
+   on a newer Alpine), and approve it as in that routine.
 
 ### Running and checking it
 
