@@ -1,9 +1,7 @@
 # Bulwark: notes for Claude
 
-- **Do not open pull requests yourself.** Push your branch, then dispatch the
-  `agent-pr` workflow so the `abaddon-agent` App opens it:
-  [docs/agent-prs.md](docs/agent-prs.md). If the workflow fails because its
-  environment is not set up yet, open the pull request normally and say so.
+- **Do not open pull requests yourself.** Push your `claude/...` branch, then
+  have the `abaddon-agent` App open it: [docs/agent-prs.md](docs/agent-prs.md).
 - Never approve, merge or enable auto-merge.
 - Project conventions and the required checks:
   [.openhands/microagents/repo.md](.openhands/microagents/repo.md).
