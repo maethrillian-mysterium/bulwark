@@ -5,7 +5,7 @@ All notable changes to Bulwark are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Release candidates are tagged
 `vX.Y.Z-rc.N`.
 
-## [Unreleased]
+## [1.0.0-rc.3] - Unreleased
 
 ### Changed
 
@@ -23,6 +23,13 @@ All notable changes to Bulwark are recorded here. The format follows
 - `:latest` now means the newest stable release. Builds of `main` are tagged
   `:edge` (and `:main`, as before). `:latest` does not move again until
   `v1.0.0`; if you run it to follow `main`, switch to `:edge`.
+- The image is scanned for known vulnerabilities before a release, on image
+  changes and daily (#121).
+
+### Fixed
+
+- The image's Alpine packages are upgraded at build time, which fixes three
+  busybox CVEs (#121).
 
 ## [1.0.0-rc.2] - Unreleased
 
@@ -174,5 +181,6 @@ Read these before upgrading an existing deployment.
   gitleaks scoped to the tested ref, gosec and govulncheck on pull requests
   (#64, #72, #73).
 
+[1.0.0-rc.3]: https://github.com/maethrillian-mysterium/bulwark/compare/v1.0.0-rc.2...v1.0.0-rc.3
 [1.0.0-rc.2]: https://github.com/ranklancer/bulwark/compare/v1.0.0-rc.1...v1.0.0-rc.2
 [1.0.0-rc.1]: https://github.com/ranklancer/bulwark/compare/ea92a3d...v1.0.0-rc.1
