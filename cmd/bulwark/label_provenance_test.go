@@ -310,14 +310,20 @@ func TestLabelProvenance_DaemonPicksUpRecordEachCycle(t *testing.T) {
 	}()
 	waitForReady(t, addr)
 
-	// latest waits for a scan recorded after `after` and reports whether the
-	// container was skipped (opt-out honoured) in it.
+	// latest reports whether the container was skipped (opt-out honoured) in
+	// the second scan started after `after`. The first may still use the old
+	// record: a cycle re-reads the config store just before it stamps StartedAt.
 	latest := func(after time.Time) bool {
 		t.Helper()
+		first := true
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			scans, _ := st.ListScans(1)
 			if len(scans) > 0 && scans[0].StartedAt.After(after) {
+				if first {
+					first, after = false, scans[0].StartedAt
+					continue
+				}
 				full, err := st.GetScan(scans[0].ID)
 				if err == nil && len(full.Results) == 1 {
 					return full.Results[0].Skipped
