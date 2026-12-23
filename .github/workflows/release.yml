@@ -69,6 +69,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read         # read the release environment
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -95,6 +96,16 @@ jobs:
             exit 1
           fi
           echo "preflight ok: $TAG at $SHA"
+      # Checked here because this job names no environment: a publish job that
+      # named a missing one would make GitHub create it unprotected. Any API
+      # error stops the release. actions: read is what this GET needs.
+      - name: Check the release environment is protected
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/environments/release" > "${RUNNER_TEMP}/release-env.json"
+          bash scripts/check-release-environment.sh < "${RUNNER_TEMP}/release-env.json"
 
   # Builds the React dashboard bundle that the image Dockerfile builds itself
   # and the GoReleaser binaries embed. Kept in its own job with read-only
