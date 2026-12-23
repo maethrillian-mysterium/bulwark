@@ -1,5 +1,5 @@
 # Bulwark developer targets.
-.PHONY: build test vet fmt gate smoke tools lint vuln sec cover gate-full fuzz integration check-commit-identity check-release-environment print-golangci-lint-version print-govulncheck-version print-gosec-version
+.PHONY: build test vet fmt gate smoke tools lint vuln sec cover gate-full fuzz integration check-commit-identity check-release-environment check-forge-sign print-golangci-lint-version print-govulncheck-version print-gosec-version
 
 build:
 	go build ./...
@@ -15,7 +15,7 @@ fmt:
 	if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 
 # Full local gate mirroring CI's Go checks.
-gate: fmt vet build test check-commit-identity check-release-environment
+gate: fmt vet build test check-commit-identity check-release-environment check-forge-sign
 
 # Commit-identity gate: negative test proving the check rejects unregistered
 # @users.noreply.github.com addresses (see docs/ci/commit-identity-check.md).
@@ -25,6 +25,10 @@ check-commit-identity:
 # Negative tests for the release-environment check the tag preflight runs.
 check-release-environment:
 	bash scripts/test-check-release-environment.sh
+
+# The script that opens agent PRs as the App, against a local repo and a fake gh.
+check-forge-sign:
+	bash scripts/test-forge-sign.sh
 
 # End-to-end smoke suite: builds the real binary and drives capture / pin /
 # canary against hermetic fixtures (no network, no Docker). See smoke/run.sh.
