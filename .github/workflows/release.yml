@@ -246,8 +246,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
-          result="$(sed 's|.*refs/tags/||' <<<"$tags" | bash scripts/newest-stable-tag.sh "$TAG")"
+          result="$(git ls-remote --tags --refs origin 'refs/tags/v*' \
+            | sed 's|.*refs/tags/||' | bash scripts/newest-stable-tag.sh "$TAG")"
           echo "newest_stable=$result" >> "$GITHUB_OUTPUT"
           echo "newest stable: $result"
 
