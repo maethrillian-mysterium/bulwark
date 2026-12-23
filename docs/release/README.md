@@ -193,7 +193,9 @@ OIDC token gains an `environment` claim, which the identity does not pin.)
 Agents and workflow tokens get 403 on environment administration, so the
 maintainer creates it by hand. GitHub creates a missing environment with no
 protection when a job names it, so `preflight` checks it first, in a job that
-names no environment, and refuses the tag until it is set up as below. The
+names no environment. It refuses the tag unless the environment has a required
+reviewer, no administrator bypass and a selected branches and tags policy. It
+does not check who the reviewer is or that the only rule is the tag `v*`. The
 check runs once per tag run: do not delete or weaken the environment and then
 use "Re-run failed jobs" on an old run, which would not repeat it.
 

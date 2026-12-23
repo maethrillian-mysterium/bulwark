@@ -10,10 +10,10 @@
 # closed. See docs/secrets.md.
 
 # How Bulwark connects to Docker. The recommended (and example-compose)
-# deployment talks to a docker-socket-proxy over TCP rather than bind-mounting
-# the raw /var/run/docker.sock into Bulwark: the proxy exposes only the
-# read-only API sections Bulwark needs (plus POST when you run with --apply),
-# so a compromised Bulwark cannot drive the daemon. See
+# deployment talks to a filtering socket proxy over TCP rather than
+# bind-mounting the raw /var/run/docker.sock into Bulwark: the proxy allows
+# only the read-only calls Bulwark needs to scan. Applying updates needs its
+# apply rules too, and "create container" is root-equivalent on the host. See
 # docker-compose.example.yaml for the matching socket-proxy service.
 docker:
   host: tcp://socket-proxy:2375

@@ -65,7 +65,7 @@ path **and** a rationale note for any policy change.
 ## Security doctrine (design constraint, not a phase)
 
 - **Least privilege.** Bulwark needs only Docker Engine API access (prefer the
-  read-mostly socket-proxy pattern) plus its data dir. Keep it that narrow.
+  deny-by-default socket-proxy pattern) plus its data dir. Keep it that narrow.
 - **Zero-leak.** Never commit or echo a secret — not even rotated ones; refer
   to secrets by shape/fingerprint. Config uses `${VAR}` expansion and the
   `_FILE` convention only; the API token is minted at `init` (mode 0600).

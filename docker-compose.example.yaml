@@ -1,6 +1,6 @@
 # Example deployment of Bulwark, hardened to a 14-point baseline:
 # no-new-privileges, cap_drop ALL, read-only rootfs + tmpfs, pinned image
-# tags, per-service memory/CPU + log limits, health checks, an isolated
+# tags, per-service memory/CPU + log limits, a health check on Bulwark, an isolated
 # bridge network, and — critically — a filtering socket proxy so Bulwark never
 # sees the raw Docker socket.
 #
@@ -27,8 +27,9 @@ services:
   # networks, volumes, info or build.
   #
   # Limit: a path filter cannot see a request body, so whoever may call
-  # "create container" can ask for a privileged one. With the apply rules
-  # Bulwark is still root-equivalent on the host. Remove them for scan-only.
+  # "create container" can ask for a privileged one. Turning on the apply
+  # rules makes Bulwark root-equivalent on the host. They are off by default,
+  # which is enough to scan, classify and notify.
   socket-proxy:
     image: ghcr.io/hectorm/cetusguard:v1.1.3@sha256:b3dc5d2042869dd714c75985d94bb8c259df53b325ec6b1a2b57bcc3eac17689   # pinned
     container_name: bulwark-socket-proxy
@@ -46,12 +47,13 @@ services:
         GET %API_PREFIX_CONTAINERS%/json(\?.*)?
         GET %API_PREFIX_CONTAINERS%/%CONTAINER_ID_OR_NAME%/json
         GET %API_PREFIX_IMAGES%/%IMAGE_ID_OR_REFERENCE%/json
-        ! Apply: needed only for `run --apply`. Delete for a scan-only deployment.
-        POST %API_PREFIX_IMAGES%/create(\?.*)?
-        POST %API_PREFIX_CONTAINERS%/create(\?.*)?
-        POST %API_PREFIX_CONTAINERS%/%CONTAINER_ID_OR_NAME%/(start|stop|rename|update)(\?.*)?
-        DELETE %API_PREFIX_CONTAINERS%/%CONTAINER_ID_OR_NAME%(\?.*)?
-        ! Image cleanup: remove the leading "! " only with cleanup.images: true.
+        ! A line starting with "!" is a comment. To apply updates (`--apply`, or
+        ! from the dashboard or API), remove the "! " from these four rules:
+        ! POST %API_PREFIX_IMAGES%/create(\?.*)?
+        ! POST %API_PREFIX_CONTAINERS%/create(\?.*)?
+        ! POST %API_PREFIX_CONTAINERS%/%CONTAINER_ID_OR_NAME%/(start|stop|rename|update)(\?.*)?
+        ! DELETE %API_PREFIX_CONTAINERS%/%CONTAINER_ID_OR_NAME%(\?.*)?
+        ! Only with cleanup.images: true, this one too:
         ! DELETE %API_PREFIX_IMAGES%/%IMAGE_ID_OR_REFERENCE%(\?.*)?
     volumes:
       # The single, audited place the socket is mounted in the whole stack.
@@ -103,8 +105,8 @@ services:
       - --listen=:8080
       # Auto-apply qualifying updates. Requires a snapshot backend in
       # bulwark.yaml (or snapshots.allow_apply_without_backend: true) AND
-      # the apply rules on the socket-proxy above. Start without it until you trust
-      # the classifier for your stack.
+      # the apply rules on the socket-proxy above. Start without either until
+      # you trust the classifier for your stack.
       # - --apply
     environment:
       - TZ=UTC

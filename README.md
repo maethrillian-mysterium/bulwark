@@ -299,7 +299,8 @@ container mounts `/var/run/docker.sock`; Bulwark never sees the raw socket, and
 the proxy allows only the calls Bulwark makes: no exec, kill, logs, networks,
 volumes or info. One limit remains: a path filter cannot inspect a request
 body, so the "create container" call that `--apply` needs is still
-root-equivalent. Leave the apply rules out for a scan-only deployment.
+root-equivalent. The apply rules are therefore commented out in the example;
+enable them together with `--apply`.
 
 *Advanced — mounting the socket directly.* If you skip the proxy and bind-mount
 `/var/run/docker.sock` into the Bulwark container, the container user must be in
@@ -648,7 +649,7 @@ idempotent so a crash-and-restart never leaves state half-applied.
 - **Digest-pinning throughout.** Updates are reasoned about by registry digest,
   not by mutable tags, so a moved `:latest` can't smuggle in an unverified image.
 - **Least privilege.** Bulwark needs only Docker Engine API access (a
-  read-mostly socket-proxy is recommended) plus its data directory. The
+  deny-by-default socket proxy is recommended) plus its data directory. The
   reference Compose deploy runs unprivileged with `cap_drop: [ALL]`,
   `no-new-privileges`, and host-scoped port binding.
 - **Secrets stay out of the repo and out of YAML.** Values are referenced via
