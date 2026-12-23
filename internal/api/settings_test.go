@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
 )
 
 func newStateHandlerWithConfigStore(t *testing.T) (*StateHandler, *configstore.Store) {

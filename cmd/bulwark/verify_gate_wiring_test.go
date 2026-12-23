@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
 )
 
 // TestBuildVerifyGate_WiresProvenance guards against the provenance verifier

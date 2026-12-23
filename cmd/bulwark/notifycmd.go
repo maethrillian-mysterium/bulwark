@@ -9,9 +9,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/notifier"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/notifier"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // notifyTestDeps lets tests inject prebuilt notifiers without going through

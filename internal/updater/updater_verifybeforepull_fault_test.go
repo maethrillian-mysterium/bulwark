@@ -28,8 +28,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 // countingVerifier records how many times Evaluate was invoked and returns a

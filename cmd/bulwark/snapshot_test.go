@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
 )
 
 // fakeSnapshotBackend records every call. Each method's behaviour is

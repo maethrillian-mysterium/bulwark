@@ -310,9 +310,9 @@ jobs:
 
       # GitHub artifact attestation (Sigstore-backed, SLSA v1 build
       # provenance), verifiable with:
-      #   gh attestation verify oci://ghcr.io/ranklancer/bulwark@<digest> \
-      #     -R ranklancer/bulwark \
-      #     --cert-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
+      #   gh attestation verify oci://ghcr.io/maethrillian-mysterium/bulwark@<digest> \
+      #     -R maethrillian-mysterium/bulwark \
+      #     --cert-identity "https://github.com/maethrillian-mysterium/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
       # (needs `gh auth login`; --cert-identity pins the exact workflow and tag.)
       - name: Attest build provenance
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
@@ -410,8 +410,8 @@ jobs:
 
       # GitHub build provenance for each archive and the checksums file.
       # Verify with (needs `gh auth login`):
-      #   gh attestation verify <file> -R ranklancer/bulwark \
-      #     --cert-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
+      #   gh attestation verify <file> -R maethrillian-mysterium/bulwark \
+      #     --cert-identity "https://github.com/maethrillian-mysterium/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
       - name: Attest build provenance (archives + checksums)
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:

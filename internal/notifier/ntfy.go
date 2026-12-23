@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // NtfyNotifier delivers events to an ntfy server using its JSON publish

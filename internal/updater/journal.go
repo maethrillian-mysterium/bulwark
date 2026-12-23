@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
 )
 
 // Phase is how far an in-flight update got. It is written to the journal

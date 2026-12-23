@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/configstore"
-	"github.com/ranklancer/bulwark/internal/notifier"
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/notifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // notifierCreateRequest is the wire shape POSTed to /api/v1/notifiers.

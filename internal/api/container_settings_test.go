@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
 )
 
 func TestStateAPI_PutContainerSettings_Roundtrip(t *testing.T) {

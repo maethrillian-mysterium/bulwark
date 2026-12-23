@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/maethrillian-mysterium/bulwark/internal/updater"
 )
 
 // scripts/soak-ledger.sh classifies a startup recovery that may have left the

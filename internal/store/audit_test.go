@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 func TestAudit_AppendsAndReadsNewestFirst(t *testing.T) {

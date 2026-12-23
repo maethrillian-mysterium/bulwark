@@ -10,17 +10,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/api"
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/cve"
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/notifier"
-	"github.com/ranklancer/bulwark/internal/registry"
-	"github.com/ranklancer/bulwark/internal/scanner"
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/internal/updater"
-	"github.com/ranklancer/bulwark/internal/verify"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/api"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/notifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/scanner"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/updater"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // U10e (decision C, H9, H1): scan every update, auto-apply only what a human

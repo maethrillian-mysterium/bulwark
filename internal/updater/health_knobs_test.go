@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
 )
 
 // health.threshold: N consecutive healthy polls are required, and a

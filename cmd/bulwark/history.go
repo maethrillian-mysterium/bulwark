@@ -11,7 +11,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
 )
 
 // historyDeps lets tests inject an open store without touching the filesystem

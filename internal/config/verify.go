@@ -6,8 +6,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/ranklancer/bulwark/internal/cve"
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 // Signature verifier backends selectable via verify.signature.verifier.

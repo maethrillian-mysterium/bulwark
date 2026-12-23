@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
 )
 
 // secretLeafPaths are the config leaves that carry (or may carry) a

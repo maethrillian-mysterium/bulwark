@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/api"
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/configstore"
-	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/maethrillian-mysterium/bulwark/internal/api"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/updater"
 )
 
 func loadCfg(t *testing.T, body string) *config.Config {

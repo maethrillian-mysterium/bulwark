@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
 )
 
 // Mount represents one line from /proc/mounts in the form Bulwark cares

@@ -3,8 +3,8 @@ package notifier
 import (
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/scanner"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/scanner"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // EventsFromScan converts scan results into notification events. Skipped

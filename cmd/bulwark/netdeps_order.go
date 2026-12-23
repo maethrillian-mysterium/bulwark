@@ -3,8 +3,8 @@ package main
 import (
 	"strings"
 
-	"github.com/ranklancer/bulwark/internal/scanner"
-	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/maethrillian-mysterium/bulwark/internal/scanner"
+	"github.com/maethrillian-mysterium/bulwark/internal/updater"
 )
 
 // netParentRef returns the ID or name a container's network mode joins

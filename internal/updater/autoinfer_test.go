@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/snapshot"
-	"github.com/ranklancer/bulwark/internal/snapshot/detect"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot/detect"
 )
 
 // listingDocker adds the ListContainers capability auto-inference needs.

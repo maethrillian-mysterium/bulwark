@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 func loadYAML(t *testing.T, y string) *Config {

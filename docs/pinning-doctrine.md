@@ -19,7 +19,7 @@ Bulwark is a **product** that runs in other operators' environments. Two
 completely different "edit" flows exist, and the distinction is load-bearing:
 
 1. **Developing Bulwark's own Go code** is **dev-first / PR-gated**: changes are
-   made in a development environment and land in `ranklancer/bulwark` via a pull
+   made in a development environment and land in `maethrillian-mysterium/bulwark` via a pull
    request that must pass the full gate (`gofmt`, `go vet`, `go build`,
    `go test -race`, secret + PII scans) before merge.
 2. **Editing an operator's stack definitions at runtime** is an **in-place,

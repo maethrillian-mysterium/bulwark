@@ -3,8 +3,8 @@ package main
 import (
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
 )
 
 func TestBuildCVESource(t *testing.T) {

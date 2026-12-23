@@ -9,8 +9,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/ranklancer/bulwark/internal/scheduler"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/scheduler"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // validateSchedule rejects schedule settings that would otherwise be dropped

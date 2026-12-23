@@ -4,7 +4,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // Break-glass is expressed as container labels so a deliberate, one-off deploy

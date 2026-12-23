@@ -1,4 +1,4 @@
-module github.com/ranklancer/bulwark
+module github.com/maethrillian-mysterium/bulwark
 
 go 1.25.0
 

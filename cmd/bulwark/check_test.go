@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/registry"
-	"github.com/ranklancer/bulwark/internal/releasenotes"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/releasenotes"
 )
 
 func TestCmdCheck_EndToEnd_Patch_WithReleaseNotes(t *testing.T) {

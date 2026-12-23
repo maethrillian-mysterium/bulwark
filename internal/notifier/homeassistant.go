@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // HomeAssistantNotifier fires REST calls to a Home Assistant instance's

@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
 )
 
 func TestStore_PatchSection_Schedule(t *testing.T) {

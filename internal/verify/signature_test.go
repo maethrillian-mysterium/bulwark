@@ -14,7 +14,7 @@ func TestCosignVerify_TrustedKeyless(t *testing.T) {
 		gotArgs = args
 		return []byte("{}"), nil // exit 0 == verified
 	}}
-	pol := SignaturePolicy{Mode: ModeBlock, Identities: []Identity{{SANRegexp: "^https://github.com/ranklancer/.+$", Issuer: "https://token.actions.githubusercontent.com"}}}
+	pol := SignaturePolicy{Mode: ModeBlock, Identities: []Identity{{SANRegexp: "^https://github.com/maethrillian-mysterium/.+$", Issuer: "https://token.actions.githubusercontent.com"}}}
 	res := c.Verify(context.Background(), "repo@sha256:abc", pol)
 	if !res.Verified {
 		t.Fatalf("expected verified, detail=%q err=%v", res.Detail, res.Err)
