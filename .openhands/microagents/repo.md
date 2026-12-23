@@ -31,8 +31,8 @@ independent review-loop owns the rest.
 - Branch from the default branch; prefix work branches `openhands/…`.
 - **Never** push to the default branch (`main`). **Never** self-merge — the
   PR-only credential enforces this; do not attempt to work around it.
-- Pull requests are opened by the `arbiter-review` App, not by you: push your
-  branch and run the `forge-sign` workflow (`docs/agent-prs.md`).
+- Pull requests are opened by the `abaddon-agent` App, not by you: push your
+  branch and run the `agent-pr` workflow (`docs/agent-prs.md`).
 - One logical change per PR. Every PR enters the independent review-loop like
   any other change.
 - Conventional Commits (`feat(verify): …`, `fix(config): …`, `chore(ci): …`).

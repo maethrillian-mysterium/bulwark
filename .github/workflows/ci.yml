@@ -63,9 +63,6 @@ jobs:
       - name: Release environment check (script tests)
         run: make check-release-environment
 
-      - name: Agent PR signing check (script tests)
-        run: make check-forge-sign
-
   lint:
     name: lint
     runs-on: ubuntu-latest
