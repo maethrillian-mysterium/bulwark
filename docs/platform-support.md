@@ -21,7 +21,7 @@ only promises what it can show evidence for. Platforms fall into three tiers.
   `DOCKER_CONTEXT` or the current context, then `/var/run/docker.sock`. See
   the README for the accepted forms, TLS options and the socket-proxy pattern.
 - **Socket proxy.** If you put a proxy in front of the daemon, it must allow
-  `VERSION` so this check can run.
+  `GET /version` so this check can run.
 - **Runtime check.** Bulwark accepts a daemon only if it identifies as a Docker
   Engine. A daemon that names Podman, or that does not report an Engine
   component, is refused at startup with an `unsupported container runtime`

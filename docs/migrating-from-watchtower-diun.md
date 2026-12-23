@@ -56,7 +56,7 @@ Where the table says "config", the key is in
 | `--log-format` / `-l`, `WATCHTOWER_LOG_FORMAT` | `logging.format` (`text` or `json`). |
 | `--no-color`, `NO_COLOR` | `bulwark scan --no-color`. The daemon's logs are plain text or JSON. |
 | `--host` / `-H`, `DOCKER_HOST` | `docker.host` or `--docker-host`. With neither set, bulwark finds the daemon like the `docker` CLI: `DOCKER_HOST`, then the current context, then `/var/run/docker.sock`. A socket proxy is the recommended setup. |
-| `--api-version` / `-a`, `DOCKER_API_VERSION` | No setting. Bulwark negotiates the API version at startup and requires 1.44 or newer (Docker Engine 25+). The socket proxy must allow `VERSION`. See [platform-support.md](platform-support.md). |
+| `--api-version` / `-a`, `DOCKER_API_VERSION` | No setting. Bulwark negotiates the API version at startup and requires 1.44 or newer (Docker Engine 25+). The socket proxy must allow `GET /version`. See [platform-support.md](platform-support.md). |
 | `--include-restarting`, `WATCHTOWER_INCLUDE_RESTARTING` | `docker.include_restarting: true`. |
 | `--include-stopped` / `-S`, `WATCHTOWER_INCLUDE_STOPPED` | `--all` on `run` and `scan`. |
 | `--revive-stopped`, `WATCHTOWER_REVIVE_STOPPED` | Out of scope, not planned. Bulwark does not start containers that were stopped. |

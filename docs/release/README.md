@@ -56,7 +56,9 @@ sha256 hard-coded in the action.
 
 `preflight` refuses a tag that is not `vMAJOR.MINOR.PATCH` or
 `vMAJOR.MINOR.PATCH-rc.N`, whose commit is not an ancestor of `origin/main`,
-or that has no `docs/release/notes/<tag>.md`. This guards against maintainer
+or that has no `docs/release/notes/<tag>.md`. It also refuses every tag while
+the `release` environment is missing or unprotected
+(`scripts/check-release-environment.sh`). This guards against maintainer
 mistakes only: whoever can push a tag controls the `release.yml` at that tag, so
 the [tag ruleset](#tag-ruleset-maintainer-one-time) is the real control.
 
@@ -110,7 +112,7 @@ Only the maintainer pushes release tags. For `v1.0.0-rc.1`:
    `main` is green (CI, integration, workflow-lint, gitleaks) and a dry run on
    the current `main` content has passed (`gh workflow run release.yml --ref
    main`). `CHANGELOG.md` has the version's section and
-   `docs/release/notes/v1.0.0-rc.1.md` exists on `main`. A tag ruleset (below)
+   `docs/release/notes/v1.0.0-rc.1.md` exists on `main`. A tag ruleset and the `release` environment (both below)
    must exist before the first tag.
 2. **Tag the commit on `main`**, signed:
 
@@ -120,7 +122,9 @@ Only the maintainer pushes release tags. For `v1.0.0-rc.1`:
    git push origin v1.0.0-rc.1
    ```
 
-3. **Watch the run** (`gh run watch`). `preflight` must pass first. If it
+3. **Watch the run** (`gh run watch`). `preflight` must pass first. Then
+   approve the two `release` environment prompts (image, binaries) once the
+   preflight result looks right. If it
    fails, delete the tag locally and on the remote, fix the cause and tag
    again; nothing was published.
 4. **Review the draft release** on GitHub: the notes, the assets (two
@@ -155,6 +159,79 @@ gh api -X POST repos/ranklancer/bulwark/rulesets --input - <<'JSON'
 }
 JSON
 ```
+
+### The release environment (maintainer, one-time)
+
+The jobs that publish on a tag push, `build & push image` and `binaries &
+draft release`, reference a GitHub environment named `release`. Environment
+protection rules are enforced by GitHub, outside the workflow file, so a
+tag run cannot publish until the maintainer approves each of those two jobs.
+Tag runs therefore show two approval prompts: one for the image job, one for
+the binaries job.
+
+The environment is used only on real tag runs:
+
+- `binaries` already runs only for pushed `v*` tags, so it names `release`
+  unconditionally.
+- `build & push image` also runs on pushes to `main` (to update `:main` and
+  `:latest`). It uses `environment: ${{ startsWith(github.ref,
+  'refs/tags/v') && 'release' || '' }}`, so a main push gets an empty
+  environment name, which means no environment and no approval. GitHub's
+  documentation allows an expression for `environment.name` but does not
+  state what an empty result means; the empty-string-means-none behaviour is
+  relied on from practice. If a main push ever fails with an environment
+  error, split the tag path into its own job rather than approving every
+  main push.
+- The pull request and `workflow_dispatch` dry run jobs never reference the
+  environment, so they neither wait nor fail.
+
+The keyless cosign certificate identity is the workflow path plus ref
+(`.../release.yml@refs/tags/<tag>`) and the OIDC issuer. An environment does
+not change either, so the verification commands below are unchanged. (The
+OIDC token gains an `environment` claim, which the identity does not pin.)
+
+Agents and workflow tokens get 403 on environment administration, so the
+maintainer creates it by hand. GitHub creates a missing environment with no
+protection when a job names it, so `preflight` checks it first, in a job that
+names no environment. It refuses the tag unless the environment has a required
+reviewer, no administrator bypass and a selected branches and tags policy. It
+does not check who the reviewer is or that the only rule is the tag `v*`. The
+check runs once per tag run: do not delete or weaken the environment and then
+use "Re-run failed jobs" on an old run, which would not repeat it.
+
+Settings (repository Settings > Environments > New environment):
+
+| Setting | Value |
+| --- | --- |
+| Name | `release` |
+| Required reviewers | `ranklancer` |
+| Prevent self-review | OFF. The maintainer is the only reviewer and the person who pushed the tag; with it ON nobody could ever approve a release. The gate is a deliberate second look, not a second person. |
+| Deployment branches and tags | Selected branches and tags; one rule: tag `v*`. No branch rules. |
+| Allow administrators to bypass configured protection rules | OFF. `preflight` refuses the tag if it is on. |
+| Environment secrets and variables | None. The jobs use only the workflow token and OIDC. |
+
+Equivalent commands with an authenticated `gh` (admin rights):
+
+```sh
+gh api -X PUT repos/ranklancer/bulwark/environments/release --input - <<'JSON'
+{
+  "prevent_self_review": false,
+  "can_admins_bypass": false,
+  "reviewers": [ { "type": "User", "id": 43620530 } ],
+  "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true }
+}
+JSON
+gh api -X POST repos/ranklancer/bulwark/environments/release/deployment-branch-policies \
+  -f name='v*' -f type=tag
+```
+
+`can_admins_bypass` is `false` so that repository admins cannot skip the
+required-reviewer approval or the tag-only deployment rule.
+
+Check with `gh api repos/ranklancer/bulwark/environments/release`: the
+`protection_rules` must list `required_reviewers` and `branch_policy`. Pipe
+the same output into `bash scripts/check-release-environment.sh` to run the
+check `preflight` runs.
 
 ## Verifying a release
 
@@ -211,6 +288,104 @@ jq -e '.bomFormat == "CycloneDX"' bulwark_1.0.0-rc.1_linux_amd64.tar.gz.cycloned
 
 `cosign verify` and `verify-blob` need cosign v3 or newer, which reads the
 Sigstore bundle format.
+
+## Verifying the tag signature
+
+Release tags are SSH-signed by the maintainer. The trusted key is committed
+as `.github/allowed_signers` (the directory that already holds repository
+trust configuration such as workflows; git itself does not care where the
+file lives). After cloning:
+
+```sh
+git fetch --tags
+git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=.github/allowed_signers \
+  -c gpg.ssh.revocationFile=.github/revoked_signers \
+  tag -v v1.0.0-rc.1
+```
+
+Expect a `Good "git" signature for 43620530+ranklancer@users.noreply.github.com`
+line naming the fingerprint in the table below. git does not compare the
+principal with the tagger email, so check yourself that the line names
+`43620530+ranklancer@users.noreply.github.com`. Take both files from a commit
+you already trust, not from the tag being checked.
+
+`.github/revoked_signers` lists compromised public keys, one per line;
+ssh-keygen ignores blank lines and lines starting with `#`. It currently
+holds only comments, so no key is revoked.
+
+The `allowed_signers` options are comma-separated with no spaces:
+`namespaces="git"` restricts the key to git signatures, and `valid-after` and
+`valid-before` are `YYYYMMDD` dates; a trailing `Z` means UTC, otherwise the
+verifier's local time is used. git passes the tagger timestamp from the tag
+object to ssh-keygen as the verification time, and the signer chooses that
+timestamp. The window is therefore a hygiene and rotation aid, not a security
+control: tags signed inside the window keep verifying after `valid-before`
+passes, and an attacker holding the key can backdate a tag into the window.
+Only `.github/revoked_signers` actually stops a key from verifying.
+
+## Signing key lifecycle
+
+| Item | Value |
+| --- | --- |
+| Key type and fingerprint | ed25519, `SHA256:L4xw6h8NPTSgS5O63JveesZVb+xtETb+TaBdF5FlBZg` |
+| Valid from | 2026-12-01 (UTC) |
+| Valid before | 2027-12-31 (UTC, start of the day); review yearly, well before then |
+| Source | Extracted from the SSH signature of the published tag `v1.0.0-rc.1`, which GitHub marks Verified |
+
+**Maintainer, please confirm:** this fingerprint must match your SSH
+signing key on GitHub (Settings > SSH and GPG keys, type "Signing Key"). If
+it does not, stop and fix `.github/allowed_signers` before the next tag.
+
+Because the window is checked against the signer-chosen tagger date, expiry
+does not break verification of old tags, and no workaround is needed. Rotate
+before `valid-before` anyway so new tags are signed with a fresh key.
+
+### Rotation
+
+1. Generate the new key on a hardware token or another secure host
+   (`ssh-keygen -t ed25519`). The private key never enters this repository
+   or CI.
+2. Add the public key to GitHub as a **Signing Key**.
+3. In one pull request: add a new line to `.github/allowed_signers` with
+   `valid-after` set to the first day of use, and set `valid-before` on the
+   old line to the changeover date (hygiene only, see above). Never delete
+   old lines, so old tags keep verifying.
+4. Merge before the next tag, then configure `user.signingkey` for the new
+   key and sign the next tag with it.
+5. Remove the old key from GitHub only after the new key has signed a tag
+   that shows Verified. (Removing a key changes how GitHub displays tags it
+   signed.)
+
+### Revocation (suspected compromise)
+
+Setting `valid-before` is not a revocation: the attacker chooses the tagger
+date, so a backdated tag still falls inside the window.
+
+1. In a pull request, add the compromised public key (`<type> <base64>`, one
+   per line) to `.github/revoked_signers`. Keep its line in
+   `allowed_signers` unchanged, and add the fingerprint, the date and what is
+   known to a short revocation note under `docs/release/`.
+2. Verify the effect: `git -c gpg.format=ssh
+   -c gpg.ssh.allowedSignersFile=.github/allowed_signers
+   -c gpg.ssh.revocationFile=.github/revoked_signers tag -v <tag>` must now
+   fail for any tag signed by that key.
+3. Remove the key from GitHub Settings > SSH and GPG keys at once. GitHub's
+   Verified badge for tags signed by that key changes as a result.
+4. Do not re-tag or move published tags. Publish a notice (GitHub security
+   advisory or release notes) naming the affected tags, and cut a fresh
+   release with the replacement key through the rotation steps above.
+5. Releases stay independently verifiable through the keyless Sigstore
+   signatures and the build-provenance attestations. Both are bound to the
+   workflow identity, not to the tag key.
+
+### Vigilant mode
+
+Turn on GitHub vigilant mode (Settings > SSH and GPG keys > Flag unsigned
+commits as unverified) so any commit or tag that claims the maintainer's
+identity without a valid signature is visibly marked. Caveat: squash and
+merge commits created by GitHub's web UI are signed by GitHub's own key, so
+they still show Verified; they are not signed by the maintainer's key and do
+not verify against `allowed_signers`.
 
 ## Pinned tool versions
 
