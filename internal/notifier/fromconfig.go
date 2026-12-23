@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // FromConfig builds the set of notifiers indicated by the loaded YAML config.

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
 )
 
 func TestCmdInit_WritesValidConfig(t *testing.T) {

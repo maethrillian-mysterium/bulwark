@@ -10,8 +10,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/ranklancer/bulwark/internal/hooks"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/hooks"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // UISettings carries the UI-mutable subset of a Config. Pointer fields

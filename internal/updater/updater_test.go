@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/hooks"
-	"github.com/ranklancer/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/hooks"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
 )
 
 // fakeSnapshotBackend is a programmable snapshot.Backend for updater tests.

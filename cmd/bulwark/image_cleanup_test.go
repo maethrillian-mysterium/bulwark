@@ -7,12 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/classifier"
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/scanner"
-	"github.com/ranklancer/bulwark/internal/scheduler"
-	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/maethrillian-mysterium/bulwark/internal/classifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/scanner"
+	"github.com/maethrillian-mysterium/bulwark/internal/scheduler"
+	"github.com/maethrillian-mysterium/bulwark/internal/updater"
 )
 
 func TestAttachImageCleanup(t *testing.T) {

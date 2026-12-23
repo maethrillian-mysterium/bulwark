@@ -11,8 +11,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // queueDeps lets tests inject an open store.

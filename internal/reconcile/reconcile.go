@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/registry"
-	"github.com/ranklancer/bulwark/internal/store"
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 // Update is a detected image update to reconcile.

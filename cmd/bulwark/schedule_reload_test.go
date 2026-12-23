@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/configstore"
-	"github.com/ranklancer/bulwark/internal/scheduler"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/scheduler"
 )
 
 func TestReloadSchedule(t *testing.T) {

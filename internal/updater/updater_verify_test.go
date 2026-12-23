@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/verify"
 )
 
 // fakeVerifier returns a preset verdict; satisfies updater.Verifier.

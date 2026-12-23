@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 func TestNewNtfy_Validation(t *testing.T) {

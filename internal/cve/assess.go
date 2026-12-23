@@ -3,7 +3,7 @@ package cve
 import (
 	"sort"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // AssessUpgrade computes the security-urgency of replacing the current image

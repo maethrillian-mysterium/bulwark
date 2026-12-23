@@ -45,7 +45,7 @@ permissions:
           push-to-registry: true
 ```
 
-Verify with: `gh attestation verify oci://<image>@<digest> --owner ranklancer`.
+Verify with: `gh attestation verify oci://<image>@<digest> --owner maethrillian-mysterium`.
 
 ### 2. SHA-pin every Action (a hardening tier / supply-chain doctrine)
 

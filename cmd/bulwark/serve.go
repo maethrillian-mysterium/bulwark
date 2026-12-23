@@ -12,13 +12,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/api"
-	"github.com/ranklancer/bulwark/internal/classifier"
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/notifier"
-	"github.com/ranklancer/bulwark/internal/registry"
-	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/api"
+	"github.com/maethrillian-mysterium/bulwark/internal/classifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/notifier"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
 )
 
 // serveDeps lets tests substitute every networked component. The non-nil

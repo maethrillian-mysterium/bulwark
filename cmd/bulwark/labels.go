@@ -14,8 +14,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/configstore"
-	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
 )
 
 // labelsDeps lets tests pin the clock.

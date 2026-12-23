@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
 )
 
 // imageCleanupFile and imageCleanupLock are the names under the data dir.

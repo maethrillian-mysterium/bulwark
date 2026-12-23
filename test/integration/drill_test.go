@@ -27,7 +27,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
 )
 
 // The CLI-level rollback drill (U20). It drives the real bulwark binary, a

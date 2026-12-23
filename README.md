@@ -4,8 +4,8 @@
 
 # Bulwark
 
-[![CI](https://github.com/ranklancer/bulwark/actions/workflows/ci.yml/badge.svg)](https://github.com/ranklancer/bulwark/actions/workflows/ci.yml)
-[![Secret scan](https://github.com/ranklancer/bulwark/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/ranklancer/bulwark/actions/workflows/gitleaks.yml)
+[![CI](https://github.com/maethrillian-mysterium/bulwark/actions/workflows/ci.yml/badge.svg)](https://github.com/maethrillian-mysterium/bulwark/actions/workflows/ci.yml)
+[![Secret scan](https://github.com/maethrillian-mysterium/bulwark/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/maethrillian-mysterium/bulwark/actions/workflows/gitleaks.yml)
 [![Go 1.25](https://img.shields.io/badge/go-1.25-00ADD8.svg)](go.mod)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 
@@ -223,7 +223,7 @@ a pinned cosign binary over an embedded library is recorded in
 export BULWARK_VERSION=<version>    # for example 1.0.0, without the "v"
 mkdir -p config data
 docker run --rm -v $(pwd)/config:/config \
-    ghcr.io/ranklancer/bulwark:${BULWARK_VERSION} \
+    ghcr.io/maethrillian-mysterium/bulwark:${BULWARK_VERSION} \
     init --output /config/bulwark.yaml
 # This prints the bearer token to stdout — copy it; it appears once.
 
@@ -244,11 +244,11 @@ Both paths produce a working daemon.
 
 ### Build from source
 
-Source builds (module `github.com/ranklancer/bulwark`) need both Go 1.25 or newer and Node 22 or newer so Vite can emit the React
+Source builds (module `github.com/maethrillian-mysterium/bulwark`) need both Go 1.25 or newer and Node 22 or newer so Vite can emit the React
 bundle the binary embeds:
 
 ```sh
-git clone https://github.com/ranklancer/bulwark
+git clone https://github.com/maethrillian-mysterium/bulwark
 cd bulwark
 cd web && npm ci && npm run build && cd ..
 go build ./cmd/bulwark
@@ -335,7 +335,7 @@ straight from the image rather than hardcoding them — they are Alpine
 system-user defaults and can shift with the base image:
 
 ```sh
-docker run --rm --entrypoint id ghcr.io/ranklancer/bulwark:<tag> bulwark
+docker run --rm --entrypoint id ghcr.io/maethrillian-mysterium/bulwark:<tag> bulwark
 # e.g. uid=100(bulwark) gid=101(bulwark)
 chown -R 100:101 ./data             # use the ids printed above
 ```

@@ -10,7 +10,7 @@ exists: signatures are keyless (Sigstore, using the workflow's OIDC identity).
 
 | Artefact | Where | Integrity |
 |---|---|---|
-| Container image, `linux/amd64` and `linux/arm64` | `ghcr.io/ranklancer/bulwark:<version>` (also `:v<version>`) | cosign signature by digest, BuildKit SBOM and max-mode provenance attached to the image index, GitHub build provenance attestation |
+| Container image, `linux/amd64` and `linux/arm64` | `ghcr.io/maethrillian-mysterium/bulwark:<version>` (also `:v<version>`) | cosign signature by digest, BuildKit SBOM and max-mode provenance attached to the image index, GitHub build provenance attestation |
 | `bulwark_<version>_linux_amd64.tar.gz`, `..._linux_arm64.tar.gz` | GitHub release | listed in `checksums.txt`, GitHub build provenance attestation |
 | `checksums.txt` | GitHub release | cosign bundle `checksums.txt.sigstore.json`, GitHub build provenance attestation |
 | `<archive>.cyclonedx.json`, one per archive | GitHub release | listed in `checksums.txt` |
@@ -194,7 +194,7 @@ admin role, id 5, bypasses always). This is a one-time step and needs admin
 rights; run it with an authenticated `gh`:
 
 ```sh
-gh api -X POST repos/ranklancer/bulwark/rulesets --input - <<'JSON'
+gh api -X POST repos/maethrillian-mysterium/bulwark/rulesets --input - <<'JSON'
 {
   "name": "release tags",
   "target": "tag",
@@ -261,7 +261,7 @@ Settings (repository Settings > Environments > New environment):
 Equivalent commands with an authenticated `gh` (admin rights):
 
 ```sh
-gh api -X PUT repos/ranklancer/bulwark/environments/release --input - <<'JSON'
+gh api -X PUT repos/maethrillian-mysterium/bulwark/environments/release --input - <<'JSON'
 {
   "prevent_self_review": false,
   "can_admins_bypass": false,
@@ -269,44 +269,50 @@ gh api -X PUT repos/ranklancer/bulwark/environments/release --input - <<'JSON'
   "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true }
 }
 JSON
-gh api -X POST repos/ranklancer/bulwark/environments/release/deployment-branch-policies \
+gh api -X POST repos/maethrillian-mysterium/bulwark/environments/release/deployment-branch-policies \
   -f name='v*' -f type=tag
 ```
 
 `can_admins_bypass` is `false` so that repository admins cannot skip the
 required-reviewer approval or the tag-only deployment rule.
 
-Check with `gh api repos/ranklancer/bulwark/environments/release`: the
+Check with `gh api repos/maethrillian-mysterium/bulwark/environments/release`: the
 `protection_rules` must list `required_reviewers` and `branch_policy`. Pipe
 the same output into `bash scripts/check-release-environment.sh` to run the
 check `preflight` runs.
 
 ## Verifying a release
 
-Replace `v1.0.0-rc.1` and the image digest with your own. The identity is
+Replace `v1.0.0-rc.3` and the image digest with your own. The identity is
 exact: the release workflow, at the tag. `gh attestation verify` needs
 `gh auth login` first; `--cert-identity` pins the exact workflow and tag
 (it replaces `--signer-workflow`, which cannot be combined with it).
 
+`v1.0.0-rc.1` and `v1.0.0-rc.2` were published before the repository moved.
+Their images stay at `ghcr.io/ranklancer/bulwark` and their signatures carry
+the old identity permanently. To verify one, put `ranklancer` in place of
+`maethrillian-mysterium` in the image path and in every certificate identity
+below.
+
 ### Container image
 
 ```sh
-IMAGE=ghcr.io/ranklancer/bulwark
-TAG=v1.0.0-rc.1
+IMAGE=ghcr.io/maethrillian-mysterium/bulwark
+TAG=v1.0.0-rc.3
 DIGEST="$(docker buildx imagetools inspect "$IMAGE:${TAG#v}" --format '{{ .Manifest.Digest }}')"
 
 cosign verify \
-  --certificate-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-identity "https://github.com/maethrillian-mysterium/bulwark/.github/workflows/release.yml@refs/tags/$TAG" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   "$IMAGE@$DIGEST"
 
-gh attestation verify "oci://$IMAGE@$DIGEST" -R ranklancer/bulwark \
-  --cert-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
+gh attestation verify "oci://$IMAGE@$DIGEST" -R maethrillian-mysterium/bulwark \
+  --cert-identity "https://github.com/maethrillian-mysterium/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
 ```
 
-A release is tagged both `1.0.0-rc.1` and `v1.0.0-rc.1` (the image tag set
+A release is tagged both `1.0.0-rc.3` and `v1.0.0-rc.3` (the image tag set
 includes the plain semver tag and the git tag as is). Tags can be moved, so
-pin the verified digest (`image: ghcr.io/ranklancer/bulwark@sha256:...`) in
+pin the verified digest (`image: ghcr.io/maethrillian-mysterium/bulwark@sha256:...`) in
 your compose file rather than a tag.
 
 ### Release archives
@@ -314,12 +320,12 @@ your compose file rather than a tag.
 Download the assets from the release page into an empty directory, then:
 
 ```sh
-TAG=v1.0.0-rc.1
+TAG=v1.0.0-rc.3
 
 # 1. The checksums file was signed by the release workflow at this tag.
 cosign verify-blob \
   --bundle checksums.txt.sigstore.json \
-  --certificate-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-identity "https://github.com/maethrillian-mysterium/bulwark/.github/workflows/release.yml@refs/tags/$TAG" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   checksums.txt
 
@@ -327,11 +333,11 @@ cosign verify-blob \
 sha256sum -c checksums.txt --ignore-missing
 
 # 3. Build provenance for an archive.
-gh attestation verify bulwark_1.0.0-rc.1_linux_amd64.tar.gz -R ranklancer/bulwark \
-  --cert-identity "https://github.com/ranklancer/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
+gh attestation verify bulwark_1.0.0-rc.3_linux_amd64.tar.gz -R maethrillian-mysterium/bulwark \
+  --cert-identity "https://github.com/maethrillian-mysterium/bulwark/.github/workflows/release.yml@refs/tags/$TAG"
 
 # 4. The SBOM is CycloneDX.
-jq -e '.bomFormat == "CycloneDX"' bulwark_1.0.0-rc.1_linux_amd64.tar.gz.cyclonedx.json
+jq -e '.bomFormat == "CycloneDX"' bulwark_1.0.0-rc.3_linux_amd64.tar.gz.cyclonedx.json
 ```
 
 `cosign verify` and `verify-blob` need cosign v3 or newer, which reads the

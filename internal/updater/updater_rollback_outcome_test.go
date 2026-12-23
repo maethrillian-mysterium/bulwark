@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/hooks"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/hooks"
 )
 
 // Tests for the rollback outcome model (correctness sweep findings C5, C6,

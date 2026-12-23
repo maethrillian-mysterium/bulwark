@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
 )
 
 func TestFetcher_LSIO_FallsBackToUpstreamTag(t *testing.T) {

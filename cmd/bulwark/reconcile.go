@@ -9,10 +9,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/internal/reconcile"
-	"github.com/ranklancer/bulwark/internal/registry"
-	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/internal/reconcile"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
 )
 
 // reconcileResolver adapts the registry client (or a fixed --digest) to

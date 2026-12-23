@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/capture"
-	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/capture"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
 )
 
 // a hardening tier pin-store fault injection -- now fail-closed (an internal audit fix).

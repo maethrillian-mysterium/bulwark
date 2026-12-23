@@ -11,7 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/ranklancer/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
 )
 
 // ComposeSource is the file-based adapter (the digest-pin capture design §5.6): Dockge flat

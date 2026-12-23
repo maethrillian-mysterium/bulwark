@@ -1,6 +1,6 @@
 package reconcile
 
-import "github.com/ranklancer/bulwark/internal/store"
+import "github.com/maethrillian-mysterium/bulwark/internal/store"
 
 // PromotionDecision is the outcome of evaluating whether a canary candidate
 // should be promoted, held, or rolled back (the trust engine Phase 3).

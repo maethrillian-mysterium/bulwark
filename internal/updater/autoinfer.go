@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/snapshot/detect"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot/detect"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // containerLister is the optional read capability auto-inference needs to

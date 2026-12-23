@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // ScanRecord is the persisted form of a complete scan run.

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
 )
 
 func hasReasonContaining(reasons []string, sub string) bool {

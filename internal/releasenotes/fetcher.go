@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ranklancer/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
 )
 
 // Fetcher resolves release notes for an image reference end-to-end:

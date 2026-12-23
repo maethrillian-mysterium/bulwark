@@ -8,8 +8,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // TrustedLabel is one trust label (docker.IsTrustLabel) the operator recorded

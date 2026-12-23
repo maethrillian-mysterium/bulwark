@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/registry"
-	"github.com/ranklancer/bulwark/internal/releasenotes"
+	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/releasenotes"
 )
 
 // fakeDocker / fakeRegistry / fakeNotes here mirror the scanner package's

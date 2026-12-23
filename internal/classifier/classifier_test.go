@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 func TestClassify_NoNotes_PolicyMapping(t *testing.T) {

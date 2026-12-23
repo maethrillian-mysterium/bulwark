@@ -9,7 +9,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/ranklancer/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
 )
 
 const zfsListCmd = "zfs list -H -t filesystem -o name,mountpoint,mounted,canmount"

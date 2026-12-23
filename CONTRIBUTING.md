@@ -7,7 +7,7 @@ project meaningfully forward.
 ## Development setup
 
 ```sh
-git clone https://github.com/ranklancer/bulwark.git
+git clone https://github.com/maethrillian-mysterium/bulwark.git
 cd bulwark
 go build ./...
 go test ./...

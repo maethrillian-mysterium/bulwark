@@ -10,8 +10,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/config"
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // haCall records one observed POST to a fake HA server.

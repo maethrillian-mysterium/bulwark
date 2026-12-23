@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/snapshot"
+	"github.com/maethrillian-mysterium/bulwark/internal/snapshot"
 )
 
 // listingBackend fails every Destroy and reports a fixed List result.

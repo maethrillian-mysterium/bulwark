@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/pkg/types"
+	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // Bulwark labels follow the convention "bulwark.<key>". Only labels that have

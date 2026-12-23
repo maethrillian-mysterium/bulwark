@@ -3,7 +3,7 @@ package reconcile
 import (
 	"testing"
 
-	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/maethrillian-mysterium/bulwark/internal/store"
 )
 
 func TestEvaluatePromotion(t *testing.T) {

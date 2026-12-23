@@ -25,7 +25,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/ranklancer/bulwark/internal/cve"
+	"github.com/maethrillian-mysterium/bulwark/internal/cve"
 )
 
 // Mode is the enforcement strength of a single trust axis.
