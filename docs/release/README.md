@@ -20,16 +20,18 @@ Each archive holds the `bulwark` binary (with the web dashboard embedded),
 full commit SHA and the commit date.
 
 Tag pushes (`v1.2.3` or `v1.2.3-rc.1`) produce all of the above. Pushes to
-`main` update only the `:main` and `:latest` image tags. Image tags per event:
+`main` update only the `:main` and `:edge` image tags. Image tags per event:
 
 | Event | Image tags |
 |---|---|
-| Push to `main` | `main`, `latest` |
+| Push to `main` | `main`, `edge` |
 | Release candidate tag `v1.0.0-rc.1` | `1.0.0-rc.1`, `v1.0.0-rc.1` |
-| Stable tag `v1.0.0` | `1.0.0`, `1.0`, `v1.0.0` |
+| Stable tag `v1.0.0` | `1.0.0`, `1.0`, `v1.0.0`, and `latest` if it is the highest stable version |
 
-`:latest` always means the tip of `main`, never a release; `:1.0` floats over
-the patch releases of a stable minor line. Pin production to a versioned tag.
+`:edge` is the tip of `main`: unreleased and not approved by anyone. `:latest`
+is the newest stable release, never a release candidate. Before this rule
+`:latest` followed `main`; it now stays where it was until `v1.0.0`. `:1.0`
+floats over the patch releases of a stable minor line. Pin production to a versioned tag.
 
 ## The workflow
 
@@ -42,7 +44,7 @@ the patch releases of a stable minor line. Pin production to a versioned tag.
 
 A `workflow_dispatch` never publishes: `preflight`, `build-and-push` and
 `binaries` require a push event, so dispatching with `--ref vX` or from `main`
-cannot republish a tag or move `:main`/`:latest`.
+cannot republish a tag or move `:main`, `:edge` or `:latest`.
 
 The `web` job builds the dashboard bundle with only `contents: read` and no
 OIDC token, and uploads it as an artifact; `binaries` and `dry-run` download it.
@@ -182,7 +184,7 @@ The environment is used only on real tag runs:
 - `binaries` already runs only for pushed `v*` tags, so it names `release`
   unconditionally.
 - `build & push image` also runs on pushes to `main` (to update `:main` and
-  `:latest`). It uses `environment: ${{ startsWith(github.ref,
+  `:edge`). It uses `environment: ${{ startsWith(github.ref,
   'refs/tags/v') && 'release' || '' }}`, so a main push gets an empty
   environment name, which means no environment and no approval. GitHub's
   documentation allows an expression for `environment.name` but does not
