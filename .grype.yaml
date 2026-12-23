@@ -2,27 +2,6 @@
 # Every entry needs a reason. Keep entries narrow: a rule must never hide a
 # finding in the bulwark binary. Review the list before each stable release.
 ignore:
-  # busybox in the Alpine base image. Fixed in busybox 1.38.0-r13, but the
-  # newest alpine:3.25 image still ships r9. Accepted 2026-12-23. Remove when
-  # the Dockerfile upgrades the base packages.
-  - vulnerability: CVE-2026-124747
-    package: { name: busybox, type: apk }
-  - vulnerability: CVE-2026-124747
-    package: { name: busybox-binsh, type: apk }
-  - vulnerability: CVE-2026-124747
-    package: { name: ssl_client, type: apk }
-  - vulnerability: CVE-2026-38753
-    package: { name: busybox, type: apk }
-  - vulnerability: CVE-2026-38753
-    package: { name: busybox-binsh, type: apk }
-  - vulnerability: CVE-2026-38753
-    package: { name: ssl_client, type: apk }
-  - vulnerability: CVE-2026-38755
-    package: { name: busybox, type: apk }
-  - vulnerability: CVE-2026-38755
-    package: { name: busybox-binsh, type: apk }
-  - vulnerability: CVE-2026-38755
-    package: { name: ssl_client, type: apk }
   # Go code inside Alpine's restic package. Fixed upstream (Go 1.27.5,
   # x/net 0.64.0), but Alpine 3.25 has no rebuilt restic yet. Accepted
   # 2026-12-23. Remove when Alpine ships one.
