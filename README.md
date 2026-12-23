@@ -273,7 +273,7 @@ not a workaround:
   the CLI's current context, then `/var/run/docker.sock`.
 - an absolute path (`/var/run/docker.sock`) or `unix:///path` — a Unix socket.
 - `tcp://host:port` — a TCP endpoint, e.g. a
-  [`docker-socket-proxy`](https://github.com/Tecnativa/docker-socket-proxy).
+  filtering socket proxy such as [`cetusguard`](https://github.com/hectorm/cetusguard).
   With `docker.tls.enabled` it becomes TLS; the daemon's certificate is always
   verified (`docker.tls.ca`, else the system roots), and `docker.tls.cert` /
   `docker.tls.key` are the client pair for a `--tlsverify` daemon.
@@ -282,8 +282,8 @@ not a workaround:
 At startup Bulwark asks the daemon for its API version and pins every call to
 it (at least 1.44, Docker Engine 25+; at most the newest version Bulwark is
 tested against). It refuses Podman and any daemon that does not identify as a
-Docker Engine. Behind a socket proxy, allow `VERSION` (on by default) so this
-check can run. `ssh://` endpoints are not supported, and neither are
+Docker Engine. Behind a socket proxy, allow `GET /version` so this check can
+run. `ssh://` endpoints are not supported, and neither are
 credentials in a `tcp://` or `http://` host without TLS. Stricter than the CLI:
 a `DOCKER_TLS_VERIFY` left in the environment while the host is a Unix socket
 is an error, not ignored. A wrong endpoint or TLS setting stops every command
@@ -293,11 +293,13 @@ down, so `serve` only warns about it: check the startup log line.
 
 The **recommended** pattern, shown in
 [`docker-compose.example.yaml`](docker-compose.example.yaml), places a
-read-mostly socket-proxy in front of the daemon and points Bulwark at it with
-`docker.host: tcp://socket-proxy:2375`. Only the proxy container mounts
-`/var/run/docker.sock` (read-only); Bulwark never sees the raw socket, so a
-compromised Bulwark cannot drive the daemon directly, and the proxy scopes the
-API surface (`CONTAINERS`, `IMAGES`, `POST`, …) to exactly what Bulwark needs.
+deny-by-default socket proxy (cetusguard) in front of the daemon and points
+Bulwark at it with `docker.host: tcp://socket-proxy:2375`. Only the proxy
+container mounts `/var/run/docker.sock`; Bulwark never sees the raw socket, and
+the proxy allows only the calls Bulwark makes: no exec, kill, logs, networks,
+volumes or info. One limit remains: a path filter cannot inspect a request
+body, so the "create container" call that `--apply` needs is still
+root-equivalent. Leave the apply rules out for a scan-only deployment.
 
 *Advanced — mounting the socket directly.* If you skip the proxy and bind-mount
 `/var/run/docker.sock` into the Bulwark container, the container user must be in
@@ -562,7 +564,9 @@ notifications:
 | `generic` | `generic://host/path`, `generic+https://...`, `generic+http://...` | `method`, `contenttype`, `template=json`, `titlekey`, `messagekey`, `disabletls` (generic:// only), `@Header=value`, `$extra=value` (JSON only) |
 
 Everything uses HTTPS unless the service has an explicit opt-out (`disabletls`,
-`scheme=http`, `generic+http`). SMTP credentials are only sent over TLS
+`scheme=http`, `generic+http`). An ntfy access token goes in
+`?token=`; the form `ntfy://:TOKEN@host/topic` (a password with no user name)
+sends no login. SMTP credentials are only sent over TLS
 (`encryption=None` with `auth` is accepted for localhost only; Plain, Login and
 CRAMMD5 all refuse a clear channel). Redirects are never followed. Titles come from templates, so shoutrrr's
 `title` parameter is not accepted; `skiptlsverify` is not supported.

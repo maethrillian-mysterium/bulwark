@@ -56,7 +56,9 @@ sha256 hard-coded in the action.
 
 `preflight` refuses a tag that is not `vMAJOR.MINOR.PATCH` or
 `vMAJOR.MINOR.PATCH-rc.N`, whose commit is not an ancestor of `origin/main`,
-or that has no `docs/release/notes/<tag>.md`. This guards against maintainer
+or that has no `docs/release/notes/<tag>.md`. It also refuses every tag while
+the `release` environment is missing or unprotected
+(`scripts/check-release-environment.sh`). This guards against maintainer
 mistakes only: whoever can push a tag controls the `release.yml` at that tag, so
 the [tag ruleset](#tag-ruleset-maintainer-one-time) is the real control.
 
@@ -189,9 +191,11 @@ not change either, so the verification commands below are unchanged. (The
 OIDC token gains an `environment` claim, which the identity does not pin.)
 
 Agents and workflow tokens get 403 on environment administration, so the
-maintainer creates it by hand **before the change that adds `environment:
-release` merges**. If it does not exist, the next tag run creates an
-environment with no protection automatically and the gate does nothing.
+maintainer creates it by hand. GitHub creates a missing environment with no
+protection when a job names it, so `preflight` checks it first, in a job that
+names no environment, and refuses the tag until it is set up as below. The
+check runs once per tag run: do not delete or weaken the environment and then
+use "Re-run failed jobs" on an old run, which would not repeat it.
 
 Settings (repository Settings > Environments > New environment):
 
@@ -201,6 +205,7 @@ Settings (repository Settings > Environments > New environment):
 | Required reviewers | `ranklancer` |
 | Prevent self-review | OFF. The maintainer is the only reviewer and the person who pushed the tag; with it ON nobody could ever approve a release. The gate is a deliberate second look, not a second person. |
 | Deployment branches and tags | Selected branches and tags; one rule: tag `v*`. No branch rules. |
+| Allow administrators to bypass configured protection rules | OFF. `preflight` refuses the tag if it is on. |
 | Environment secrets and variables | None. The jobs use only the workflow token and OIDC. |
 
 Equivalent commands with an authenticated `gh` (admin rights):
@@ -222,7 +227,9 @@ gh api -X POST repos/ranklancer/bulwark/environments/release/deployment-branch-p
 required-reviewer approval or the tag-only deployment rule.
 
 Check with `gh api repos/ranklancer/bulwark/environments/release`: the
-`protection_rules` must list `required_reviewers` and `branch_policy`.
+`protection_rules` must list `required_reviewers` and `branch_policy`. Pipe
+the same output into `bash scripts/check-release-environment.sh` to run the
+check `preflight` runs.
 
 ## Verifying a release
 

@@ -585,7 +585,8 @@ cleanup:
   # stopped or held) are never removed, and removal never uses force (Docker
   # refuses an image referenced in more than one repository; several tags in
   # one repository are untagged and the image is deleted). Only
-  # images bulwark itself superseded are touched. Behind a docker-socket-proxy
-  # image DELETE must be allowed (IMAGES=1 and POST=1 for tecnativa-style
+  # images bulwark itself superseded are touched. Behind a socket proxy,
+  # image DELETE must be allowed (the commented rule in
+  # docker-compose.example.yaml; IMAGES=1 and POST=1 on tecnativa-style
   # proxies).
   images: false

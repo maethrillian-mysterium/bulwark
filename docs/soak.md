@@ -37,11 +37,8 @@ every item holds; that moment starts the clock.
    - The release candidate you deploy includes the Engine 29 create fix
      (U10a). On a 29.x engine without it, every update fails and rolls back.
 2. **Socket proxy in place.** bulwark reaches the engine only through the
-   `socket-proxy` service from `docker-compose.example.yaml`
-   (`tecnativa/docker-socket-proxy`, pinned). It must allow, at least:
-   `VERSION=1`, `PING=1`, `INFO=1`, `CONTAINERS=1`, `IMAGES=1`,
-   `NETWORKS=1`, `VOLUMES=1` and `POST=1` (apply needs POST). Keep
-   `EXEC=0`, `SYSTEM=0`, `BUILD=0` and the rest denied. Then:
+   `socket-proxy` service from `docker-compose.example.yaml` (cetusguard,
+   pinned), with the scan and apply rules it lists and nothing more. Then:
    - `docker.host: tcp://socket-proxy:2375` in the soak config.
    - The raw `/var/run/docker.sock` mount is gone from the bulwark service
      (only the proxy mounts it, read-only).

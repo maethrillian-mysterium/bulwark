@@ -1184,9 +1184,9 @@ cleanup:
 - The sweep runs after any `--apply` scan cycle that returned no error, under
   the same gate as snapshot pruning: not in a dry run, not outside the
   maintenance window, and not for a per-image API trigger.
-- Behind a docker-socket-proxy, image DELETE must be allowed: `IMAGES=1` and
-  `POST=1` for tecnativa-style proxies (for example
-  `tcp://203.0.113.10:2375`).
+- Behind a socket proxy, image DELETE must be allowed: enable the commented
+  image-cleanup rule in `docker-compose.example.yaml`, or set `IMAGES=1` and
+  `POST=1` on a tecnativa-style proxy.
 
 ---
 
@@ -1342,14 +1342,14 @@ passed explicitly). With another directory, or none:
 - image-cleanup and snapshot-retention records are not shared, so a snapshot
   or image the daemon is keeping can be missed.
 
-### The socket proxy must allow `VERSION`
+### The socket proxy must allow `GET /version`
 
 At startup bulwark asks the daemon for its API version (`/version`) and pins
 every call to it, like the `docker` CLI. It needs 1.44 or newer (Docker
 Engine 25+) and refuses a daemon that does not identify as Docker Engine,
-Podman included. Behind a `tecnativa/docker-socket-proxy`, the `VERSION`
-section must therefore be on. The example compose has `VERSION=1`; without it
-every command fails at startup.
+Podman included. A socket proxy must therefore allow `GET /version`, or every
+command fails at startup. The example compose has the rule; on a
+`tecnativa/docker-socket-proxy` it is `VERSION=1`.
 
 ### Defaults to know
 

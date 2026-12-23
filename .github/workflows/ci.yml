@@ -60,6 +60,9 @@ jobs:
       - name: Test
         run: go test -race -count=1 ./...
 
+      - name: Release environment check (script tests)
+        run: make check-release-environment
+
   lint:
     name: lint
     runs-on: ubuntu-latest
