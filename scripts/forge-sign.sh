@@ -55,6 +55,13 @@ check_bot_branch() { # <head>
   done
 }
 
+# Checked before anything is written, so the App never pushes into a pull
+# request someone else opened.
+found="$(gh api -X GET "repos/${REPO}/pulls" -f state=open -f "base=${BASE_BRANCH}" \
+  -f "head=${REPO%%/*}:${target}" --jq '.[0] | select(.) | "\(.user.login) \(.html_url)"')"
+[ -z "$found" ] || [ "${found%% *}" = "$APP_LOGIN" ] || die "an open pull request for ${target} was not opened by the App: ${found#* }"
+url="${found#* }"
+
 # ls-remote matches ref name tails, so compare the full name.
 prev="$(git ls-remote origin "refs/heads/${target}" | awk -v r="refs/heads/${target}" '$2 == r { print $1 }')"
 if [ -z "$prev" ]; then
@@ -64,7 +71,9 @@ else
   # Second and later runs append, so review history on the PR survives.
   git fetch --quiet --no-tags origin "$prev"
   check_bot_branch "$prev"
-  if [ "$tree" = "$(git rev-parse "${prev}^{tree}")" ]; then
+  # Same content is not enough: a conflict resolved in the source's favour has
+  # to carry the new base commit over, or the pull request stays conflicted.
+  if [ "$tree" = "$(git rev-parse "${prev}^{tree}")" ] && git merge-base --is-ancestor "$fork" "$prev"; then
     echo "::notice::${target} already matches ${SOURCE_REF}; no new commit"
     parents=()
   else
@@ -97,10 +106,6 @@ if [ "${#parents[@]}" -gt 0 ]; then
   echo "::notice::signed commit ${commit} on ${target}"
 fi
 
-found="$(gh api -X GET "repos/${REPO}/pulls" -f state=open -f "base=${BASE_BRANCH}" \
-  -f "head=${REPO%%/*}:${target}" --jq '.[0] | select(.) | "\(.user.login) \(.html_url)"')"
-[ -z "$found" ] || [ "${found%% *}" = "$APP_LOGIN" ] || die "an open pull request for ${target} was not opened by the App: ${found#* }"
-url="${found#* }"
 if [ -z "$url" ]; then
   # GitHub's limits are 256 and 65536 characters.
   title="${TITLE:-$(git log --reverse --format=%s "${fork}..${src}" | sed -n 1p)}"

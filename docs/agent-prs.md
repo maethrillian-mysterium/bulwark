@@ -24,6 +24,8 @@ GitHub App opens them instead.
 4. To change it, push to **your** branch and run the workflow again; it appends
    a commit to the same pull request. Never push to `bot/**`.
 5. If `main` moved, merge `main` into your branch and run it again.
+6. After a merge, start the next change on a new branch from `main`. A reused
+   branch brings the old commit messages into the new pull request.
 
 Agents never approve or merge, and never turn on auto-merge.
 

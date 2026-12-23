@@ -34,7 +34,7 @@ case "$args" in
     if grep -q "$sha" "$APPS"; then echo "true app[bot] web-flow"
     elif git --git-dir="$REMOTE" log -1 --format=%s "$sha" | grep -q signed; then echo "true human web-flow"
     else echo "false app[bot] app[bot]"; fi ;;
-  *"GET repos/o/r/pulls"*) tail -1 "$PRS" ;;
+  *"GET repos/o/r/pulls"*) [[ "$args" == *"state=open"* ]] || exit 7; tail -1 "$PRS" ;;
   *"POST repos/o/r/pulls"*) cat >"$PRS.json"; echo "app[bot] https://example.com/pull/1" >>"$PRS"; echo https://example.com/pull/1 ;;
   *) echo "fake gh: unexpected: $args" >&2; exit 9 ;;
 esac
@@ -108,8 +108,20 @@ for msg in 'signed: reviewer suggestion' 'raw push'; do   # signed by someone el
 done
 r update-ref refs/heads/bot/work/x "$good"
 cp "$PRS" "$PRS.bak"; echo 'human https://example.com/pull/2' >>"$PRS"
+git commit -q --allow-empty -m x; echo five >b; git commit -qam five; git push -q origin work/x
 refuses 'not opened by the App' work/x
+ok test "$(r rev-parse bot/work/x)" = "$good"            # nothing pushed into that PR
 mv "$PRS.bak" "$PRS"
+ok run work/x
+
+r update-ref refs/heads/bot/work/x "$(r commit-tree "$(r rev-parse 'work/x^{tree}')" -p bot/work/x -p main -m 'unverified clean merge')"
+refuses 'the App did not make' work/x
+r update-ref refs/heads/bot/work/x "$(tail -1 "$APPS")"
+
+git checkout -q main; echo theirs >b; git add b; git commit -qm conflict; git push -q origin main
+git checkout -q work/x; git merge -q -s ours -m 'keep ours' main; git push -q origin work/x
+ok run work/x                                            # same tree, but main must come along
+ok test "$(r merge-base main bot/work/x)" = "$(r rev-parse main)"
 
 git checkout -q -b empty main; git push -q origin empty
 refuses 'changes nothing' empty
