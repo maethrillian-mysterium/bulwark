@@ -20,6 +20,9 @@ All notable changes to Bulwark are recorded here. The format follows
   Releases up to `v1.0.0-rc.2` were signed at the old path and keep the old
   identity (see [docs/release/README.md](docs/release/README.md#verifying-a-release)).
   GitHub redirects the old repository URL.
+- `:latest` now means the newest stable release. Builds of `main` are tagged
+  `:edge` (and `:main`, as before). `:latest` does not move again until
+  `v1.0.0`; if you run it to follow `main`, switch to `:edge`.
 
 ## [1.0.0-rc.2] - Unreleased
 

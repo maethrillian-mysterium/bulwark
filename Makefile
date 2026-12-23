@@ -25,6 +25,7 @@ check-commit-identity:
 # Negative tests for the release-environment check the tag preflight runs.
 check-release-environment:
 	bash scripts/test-check-release-environment.sh
+	bash scripts/test-newest-stable-tag.sh
 
 # End-to-end smoke suite: builds the real binary and drives capture / pin /
 # canary against hermetic fixtures (no network, no Docker). See smoke/run.sh.

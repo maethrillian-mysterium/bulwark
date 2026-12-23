@@ -1,0 +1,15 @@
+# Accepted findings for the image scan (.github/workflows/image-scan.yml).
+# Every entry needs a reason. Keep entries narrow: a rule must never hide a
+# finding in the bulwark binary. Review the list before each stable release.
+ignore:
+  # Go code inside Alpine's restic package. Fixed upstream (Go 1.27.5,
+  # x/net 0.64.0), but Alpine 3.25 has no rebuilt restic yet. Accepted
+  # 2026-12-23. Remove when Alpine ships one.
+  - vulnerability: GO-2026-7037
+    package: { location: /usr/bin/restic }
+  - vulnerability: GO-2026-7038
+    package: { location: /usr/bin/restic }
+  - vulnerability: GO-2026-7051
+    package: { location: /usr/bin/restic }
+  - vulnerability: GO-2026-7052
+    package: { location: /usr/bin/restic }

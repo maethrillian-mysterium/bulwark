@@ -4,7 +4,8 @@ name: release
 #
 #   * push of a v* tag (release or release candidate; real pushes only, a
 #     workflow_dispatch can never take the tag path):
-#       preflight -> build-and-push (multi-arch GHCR image, cosign by digest,
+#       preflight, image-scan (known vulnerabilities, image-scan.yml), then
+#                 -> build-and-push (multi-arch GHCR image, cosign by digest,
 #                                    BuildKit SBOM + provenance, attestation)
 #                 -> binaries       (GoReleaser: linux amd64/arm64 archives,
 #                                    checksums.txt, CycloneDX SBOMs, cosign
@@ -13,7 +14,7 @@ name: release
 #       web builds the dashboard bundle first, in a job with no id-token, and
 #       binaries downloads it.
 #   * push to main: build-and-push only; updates ghcr.io/<owner>/bulwark:main
-#     and :latest. Push events only: a manual dispatch never publishes.
+#     and :edge. Push events only: a manual dispatch never publishes.
 #   * pull_request touching the release files, or workflow_dispatch from main
 #     or a branch: web + dry-run only. It builds, signs and verifies
 #     everything the real release produces, but pushes nothing to GHCR,
@@ -47,7 +48,7 @@ on:
 permissions: {}
 
 # A newer main push supersedes an older one: cancel it, since the newer run
-# re-pushes and re-signs :main/:latest. Only a push to main cancels, and the
+# re-pushes and re-signs :main/:edge. Only a push to main cancels, and the
 # event is part of the group, so a manual dry-run dispatch on main can neither
 # cancel nor be cancelled by a main publish. Tag runs are never cancelled
 # (each tag is its own group, and a release build must finish).
@@ -60,8 +61,8 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # Tag pushes only. Refuses a malformed tag, a tag whose commit is not on
-  # main, or a tag with no committed release notes, before anything is built.
+  # Tag pushes only. Refuses a malformed tag, a tag whose commit is on neither
+  # main nor its own release/X.Y branch, or a tag with no committed release notes, before anything is built.
   preflight:
     name: tag preflight
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -85,17 +86,28 @@ jobs:
             echo "::error::tag '$TAG' must look like v1.2.3 or v1.2.3-rc.1" >&2
             exit 1
           fi
-          # Fetch main by name so the check does not depend on checkout depth.
+          # v1.2.3 may come from main or from release/1.2, nothing else. Fetch
+          # by name so the check does not depend on checkout depth.
+          minor="${TAG#v}"; minor="${minor%%-*}"; minor="${minor%.*}"
+          release_branch="release/${minor}"
           git fetch --no-tags origin main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "$SHA" origin/main; then
-            echo "::error::tagged commit $SHA is not an ancestor of origin/main" >&2
+          if git ls-remote --exit-code --heads origin "refs/heads/${release_branch}" > /dev/null; then
+            git fetch --no-tags origin "${release_branch}:refs/remotes/origin/${release_branch}"
+          fi
+          if git merge-base --is-ancestor "$SHA" origin/main; then
+            from=main
+          elif git show-ref --verify --quiet "refs/remotes/origin/${release_branch}" \
+            && git merge-base --is-ancestor "$SHA" "origin/${release_branch}"; then
+            from="$release_branch"
+          else
+            echo "::error::tagged commit $SHA is on neither origin/main nor origin/${release_branch}" >&2
             exit 1
           fi
           if [ ! -f "docs/release/notes/${TAG}.md" ]; then
             echo "::error::docs/release/notes/${TAG}.md is missing; commit release notes before tagging" >&2
             exit 1
           fi
-          echo "preflight ok: $TAG at $SHA"
+          echo "preflight ok: $TAG at $SHA (from $from)"
       # Checked here because this job names no environment: a publish job that
       # named a missing one would make GitHub create it unprotected. Any API
       # error stops the release. actions: read is what this GET needs.
@@ -151,22 +163,32 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # Tag pushes only. Needs no approval, so the result is there to read before
+  # the publish jobs ask for one.
+  image-scan:
+    name: image scan
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/image-scan.yml # zizmor: ignore[self-repository] same reason as install-release-tools below
+
   build-and-push:
     name: build & push image
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # Only real pushes to main and v* tags may produce a signed, attested
     # image; a manual dispatch (from any ref) never publishes. On a tag push
-    # the preflight must have passed; on main it is skipped.
-    needs: preflight
+    # the preflight and the image scan must have passed; on main both are
+    # skipped.
+    needs: [preflight, image-scan]
     if: >-
       !cancelled()
       && github.event_name == 'push'
-      && (needs.preflight.result == 'success'
+      && ((needs.preflight.result == 'success' && needs.image-scan.result == 'success')
         || (needs.preflight.result == 'skipped' && github.ref == 'refs/heads/main'))
     # Tag runs wait for approval in the protected `release` environment
     # (docs/release/README.md, "The release environment"). A push to main
-    # gets an empty name, meaning no environment, so :main/:latest updates
+    # gets an empty name, meaning no environment, so :main/:edge updates
     # need no approval. The job can only run on push events (see `if`), so
     # a PR or dispatch dry run never references the environment. The
     # cosign identity is the workflow path and ref, not the environment.
@@ -214,13 +236,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Decides whether this tag moves :latest. Checked here, after the approval
+      # wait, so a late approval or a re-run of an older version sees newer tags.
+      # Any pushed stable tag counts, published or not.
+      - name: Is this the newest stable version
+        id: newest
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          result="$(git ls-remote --tags --refs origin 'refs/tags/v*' \
+            | sed 's|.*refs/tags/||' | bash scripts/newest-stable-tag.sh "$TAG")"
+          echo "newest_stable=$result" >> "$GITHUB_OUTPUT"
+          echo "newest stable: $result"
+
       # docker/metadata-action handles tag inference. flavor latest=false
-      # turns off its automatic :latest on stable tags; :latest is set only by
-      # the explicit raw entry on the default branch (main), so :latest means
-      # main. Tags per event:
-      #   push to main:  main, latest
+      # turns off its automatic :latest, which would also move it back when an
+      # older line gets a patch; :latest is set only when the step above
+      # found this to be the newest stable version. Tags per event:
+      #   push to main:  main, edge
       #   v1.0.0-rc.1:   1.0.0-rc.1, v1.0.0-rc.1   (no :1.0, no :latest)
-      #   v1.0.0:        1.0.0, 1.0, v1.0.0        (:1.0 floats over patch releases)
+      #   v1.0.0:        1.0.0, 1.0, v1.0.0, latest (:1.0 floats over patch releases)
       - name: Compute image metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -233,7 +270,8 @@ jobs:
             type=ref,event=tag
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ steps.newest.outputs.newest_stable == 'true' }}
           # OCI image labels expected by tools like `crane manifest`:
           labels: |
             org.opencontainers.image.title=Bulwark
@@ -307,10 +345,11 @@ jobs:
   # in the dry-run job below.
   binaries:
     name: binaries & draft release
-    needs: [preflight, web]
+    needs: [preflight, image-scan, web]
     if: >-
       !cancelled()
       && needs.preflight.result == 'success'
+      && needs.image-scan.result == 'success'
       && needs.web.result == 'success'
       && github.event_name == 'push'
       && startsWith(github.ref, 'refs/tags/v')
