@@ -123,6 +123,21 @@ git checkout -q work/x; git merge -q -s ours -m 'keep ours' main; git push -q or
 ok run work/x                                            # same tree, but main must come along
 ok test "$(r merge-base main bot/work/x)" = "$(r rev-parse main)"
 
+good="$(r rev-parse bot/work/x)"
+for msg in 'docs: x [skip ci]' $'docs: x\n\nskip-checks: true'; do
+  git commit -q --allow-empty -m "$msg"; echo "$msg" >b; git commit -qa --amend --no-edit; git push -q origin work/x
+  refuses 'skip CI' work/x
+done
+ok test "$(r rev-parse bot/work/x)" = "$good"
+
+real_git="$(command -v git)"                             # a failing history walk must not pass as "no commits"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n[ "$1 $#" != "rev-list 2" ] || exit 3\nexec "%s" "$@"\n' "$real_git" >"$t/bin/git"; chmod +x "$t/bin/git"
+echo six >b; git commit -qam 'fix: six'; git push -q origin work/x
+n=$((n + 1)); if run work/x; then echo "FAIL (#$n): accepted a failed rev-list" >&2; exit 1; fi
+ok test "$(r rev-parse bot/work/x)" = "$good"
+rm "$t/bin/git"; ok run work/x
+
 git checkout -q -b empty main; git push -q origin empty
 refuses 'changes nothing' empty
 echo "forge-sign: OK ($n checks)"

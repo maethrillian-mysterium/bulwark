@@ -41,8 +41,10 @@ fork="$(git merge-base "$base" "$src")" || die "source_ref shares no history wit
 # of the base branch ("Update branch"). Otherwise the App would vouch for a
 # commit it never made, or overwrite one a reviewer added to the pull request.
 check_bot_branch() { # <head>
-  local sha info p1 p2 merged
-  for sha in $(git rev-list "${base}..$1"); do
+  local sha shas info p1 p2 merged
+  # Assigned first: a failure inside `for ... in $(...)` would check nothing.
+  shas="$(git rev-list "${base}..$1")"
+  for sha in $shas; do
     info="$(gh api "repos/${REPO}/commits/${sha}" --jq '"\(.commit.verification.verified) \(.author.login) \(.committer.login)"')"
     [ "$info" != "true ${APP_LOGIN} web-flow" ] || continue
     read -r _ p1 p2 _ < <(git rev-list --parents -n1 "$sha") || true
@@ -88,6 +90,10 @@ else
 fi
 
 if [ "${#parents[@]}" -gt 0 ]; then
+  # GitHub honours these anywhere in the head commit's message, which would leave
+  # the pull request without its checks.
+  ! grep -qiE '\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:' <<<"$message" ||
+    die "a commit message on ${SOURCE_REF} asks GitHub to skip CI; reword it and run again"
   # Payloads go through stdin, never argv. No author/committer: supplying one
   # makes GitHub leave the commit unsigned.
   result="$(printf '%s' "$message" |

@@ -25,7 +25,8 @@ GitHub App opens them instead.
    a commit to the same pull request. Never push to `bot/**`.
 5. If `main` moved, merge `main` into your branch and run it again.
 6. After a merge, start the next change on a new branch from `main`. A reused
-   branch brings the old commit messages into the new pull request.
+   branch brings the old commit messages into the new pull request, and can
+   bring back work that was since reverted on `main`.
 
 Agents never approve or merge, and never turn on auto-merge.
 
@@ -48,9 +49,12 @@ Agents never approve or merge, and never turn on auto-merge.
   write and nothing else, and is revoked when the job ends.
 
 **What it does not do.** It gives agent work its own author. It does not take
-away rights an agent already has: an agent connected through a maintainer's
-GitHub account can still technically approve. Closing that needs the agent to
-connect through an account without admin or code-owner rights.
+away rights an agent already has. An agent connected through a maintainer's
+GitHub account can still technically approve. It could also reach the App key,
+because anyone who can merge to `main` or administer the repository can change
+the workflow that uses it, and that key works everywhere the App is installed.
+Closing that needs the agent to connect through an account without admin or
+code-owner rights.
 
 ## Setup (maintainer, once per repository owner)
 
@@ -59,12 +63,18 @@ connect through an account without admin or code-owner rights.
 2. In **Settings > Environments**, create `forge-sign`. Under **Deployment
    branches and tags** choose **Selected branches and tags** and add the branch
    `main`, nothing else.
-3. Generate a private key in the App's settings and add it to that environment
+3. Merge or close the pull requests agents opened under your account, because
+   the next rule blocks them. Then require a pull request with one approval on
+   `main`, including code-owner review and **Dismiss stale pull request
+   approvals when new commits are pushed**. Without the last one, work added
+   after your approval could be merged unseen. This comes before the key, so
+   that a change to the workflow cannot reach `main` without a review.
+4. Generate a private key in the App's settings and add it to that environment
    as the secret `FORGE_SIGNER_PRIVATE_KEY`. Never add it as a repository
    secret: any branch could read it there. Delete the downloaded file.
-4. Add a branch ruleset for `bot/**` that restricts creations and updates, with
+5. Add a branch ruleset for `bot/**` that restricts creations and updates, with
    the App and yourself as the only bypass actors.
-5. Run the workflow on a small branch and check that the pull request's author
-   is `arbiter-review[bot]` and its commit shows **Verified**.
-6. Only then require one approval on `main`. Before step 5 works, that rule
-   would block every agent pull request.
+6. Run the workflow on a small branch and check that the pull request's author
+   is `arbiter-review[bot]` and its commit shows **Verified**. Push a second
+   change and run it again, then try a branch that edits a workflow file. If
+   the trial fails, remove the key and lift the approval rule until it is fixed.
