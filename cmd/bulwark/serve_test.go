@@ -60,6 +60,12 @@ func freePort(t *testing.T) string {
 	return addr
 }
 
+// serverExitWait bounds how long a test waits for a daemon to exit.
+// http.Server.Shutdown gives a connection that has sent no request 5s of
+// grace, and the client can leave such a spare one behind, so a shorter or
+// equal wait fails at random.
+const serverExitWait = 20 * time.Second
+
 func waitForReady(t *testing.T, addr string) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -128,8 +134,8 @@ func TestServe_LifecycleAndDIUNDispatch(t *testing.T) {
 		if err != nil {
 			t.Errorf("serve returned error: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("serve did not shut down within 5s of context cancel")
+	case <-time.After(serverExitWait):
+		t.Fatal("serve did not shut down after context cancel")
 	}
 
 	// Drain done channel so the deferred receive doesn't block.
@@ -188,7 +194,7 @@ func TestServe_RejectsUnauthorizedDIUN(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(serverExitWait):
 		t.Fatal("serve did not shut down")
 	}
 }

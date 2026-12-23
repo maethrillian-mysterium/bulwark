@@ -255,6 +255,92 @@ func TestScanApply_SafeUpdate_AppliesAndAdjustsAction(t *testing.T) {
 	}
 }
 
+func TestScanApply_AppliedUpdateIsNotifiedAfterPendingAlert(t *testing.T) {
+	// A first scan reports the update as pending. An apply of the same digest
+	// within the dedup TTL must still report that it was applied.
+
+	st, _ := store.Open(t.TempDir())
+	rec := &recordingNotifier{name: "test", min: types.RiskSafe}
+
+	fd := &fakeDocker{
+		containers: []docker.Container{{
+			ID: "old-id", Name: "sonarr",
+			Image:   "lscr.io/linuxserver/sonarr:4.0.10-ls45",
+			ImageID: "sha256:l1",
+			Labels:  map[string]string{},
+		}},
+		images: map[string]*docker.ImageInspect{
+			"sha256:l1": {RepoDigests: []string{"lscr.io/linuxserver/sonarr@sha256:old"}},
+		},
+	}
+	fr := &fakeRegistry{digests: map[string]string{
+		"lscr.io/linuxserver/sonarr:4.0.10-ls45": "sha256:new",
+	}}
+
+	stubDoc := &stubUpdaterDocker{
+		startupHealth: docker.HealthHealthy,
+		containers: map[string]*docker.ContainerInspect{
+			"old-id": {
+				ID:              "old-id",
+				Name:            "/sonarr",
+				Image:           "sha256:old",
+				ImageRef:        "lscr.io/linuxserver/sonarr:4.0.10-ls45",
+				Running:         true,
+				Health:          docker.HealthNone,
+				Config:          json.RawMessage(`{"Image":"lscr.io/linuxserver/sonarr:4.0.10-ls45","Env":["TZ=UTC"]}`),
+				HostConfig:      json.RawMessage(`{"Binds":["/data:/data"]}`),
+				NetworkSettings: json.RawMessage(`{"Networks":{"media":{}}}`),
+			},
+		},
+	}
+	upd := &updater.Updater{
+		Docker:         stubDoc,
+		HealthTimeout:  100 * time.Millisecond,
+		HealthInterval: 1 * time.Millisecond,
+		StartupGrace:   1 * time.Millisecond,
+	}
+
+	deps := scanDeps{
+		Docker:    fd,
+		Registry:  fr,
+		Notifiers: []notifier.Notifier{rec},
+		Store:     st,
+		Updater:   upd,
+		Gate:      scanGate(),
+		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
+	}
+	var stdout, stderr bytes.Buffer
+	if err := cmdScanWith([]string{"--no-fetch-notes", "--no-color", "--notify"}, &stdout, &stderr, deps); err != nil {
+		t.Fatalf("first scan: %v\nstderr: %s", err, stderr.String())
+	}
+	if len(rec.got) != 1 || rec.got[0].Action == types.ActionAutoUpdated {
+		t.Fatalf("first scan must send one pending alert, got %+v", rec.got)
+	}
+	rec.got = nil
+	pinAll(t, st, fd, fr)
+	err := cmdScanWith(
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"),
+		&stdout, &stderr, deps,
+	)
+	if err != nil {
+		t.Fatalf("scan: %v\nstderr: %s", err, stderr.String())
+	}
+
+	if got := atomic.LoadInt32(&stubDoc.pulls); got != 1 {
+		t.Errorf("pulls = %d, want 1", got)
+	}
+	if got := atomic.LoadInt32(&stubDoc.creates); got != 1 {
+		t.Errorf("creates = %d, want 1", got)
+	}
+	// The notification dispatched must reflect AutoUpdated action.
+	if len(rec.got) != 1 {
+		t.Fatalf("dispatched events = %d, want 1; output: %s", len(rec.got), stdout.String())
+	}
+	if rec.got[0].Action != types.ActionAutoUpdated {
+		t.Errorf("event action = %v, want AutoUpdated", rec.got[0].Action)
+	}
+}
+
 func TestScanApply_BreakingDoesNotApply(t *testing.T) {
 	st, _ := store.Open(t.TempDir())
 	rec := &recordingNotifier{name: "test", min: types.RiskSafe}
@@ -467,6 +553,16 @@ func TestScanApply_DryRunRecordsNoMutation(t *testing.T) {
 	// Notification still goes out, with AutoUpdated action (synthetic).
 	if len(rec.got) != 1 || rec.got[0].Action != types.ActionAutoUpdated {
 		t.Errorf("expected one synthetic AutoUpdated event, got %+v", rec.got)
+	}
+	// The next dry run says the same thing, so dedup silences it.
+	if err := cmdScanWith(
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply", "--dry-run"),
+		&stdout, &stderr, deps,
+	); err != nil {
+		t.Fatalf("second scan: %v", err)
+	}
+	if len(rec.got) != 1 {
+		t.Errorf("repeated dry run notified again: %+v", rec.got)
 	}
 	// Audit log carries the dry-run tombstone.
 	events, _ := st.ReadAudit(0)
