@@ -146,7 +146,10 @@ Only the maintainer pushes release tags. For `v1.0.0-rc.1`:
    `-rc.N` suffix is marked as a pre-release automatically.
 
 The image is pushed by the tag run itself, before the draft is reviewed. If
-the review finds a problem, do not reuse the tag: cut the next `-rc.N`.
+the review finds a problem, do not reuse the tag: cut the next `-rc.N`. For a
+stable tag, `:latest` and `:1.0` have already moved, so cut a patch release.
+Delete a stable tag that never published an image, or it keeps lower versions
+from taking `:latest`.
 
 ### Release branches
 
@@ -179,7 +182,8 @@ or on a schedule:
 ```sh
 gh workflow run release.yml --ref release/1.0      # dry run
 gh workflow run integration.yml --ref release/1.0
-gh workflow run image-scan.yml --ref release/1.0
+gh workflow run expanded.yml --ref release/1.0     # govulncheck, fuzzing
+gh workflow run image-scan.yml --ref release/1.0   # also weekly during a soak
 ```
 
 ### Tag ruleset (maintainer, one-time)
