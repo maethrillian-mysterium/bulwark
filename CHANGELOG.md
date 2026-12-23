@@ -5,6 +5,14 @@ All notable changes to Bulwark are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Release candidates are tagged
 `vX.Y.Z-rc.N`.
 
+## [Unreleased]
+
+### Changed
+
+- `:latest` now means the newest stable release. Builds of `main` are tagged
+  `:edge` (and `:main`, as before). `:latest` does not move again until
+  `v1.0.0`; if you run it to follow `main`, switch to `:edge`.
+
 ## [1.0.0-rc.2] - Unreleased
 
 ### Changed
