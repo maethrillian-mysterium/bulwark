@@ -61,8 +61,8 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # Tag pushes only. Refuses a malformed tag, a tag whose commit is not on
-  # main, or a tag with no committed release notes, before anything is built.
+  # Tag pushes only. Refuses a malformed tag, a tag whose commit is on neither
+  # main nor its own release/X.Y branch, or a tag with no committed release notes, before anything is built.
   preflight:
     name: tag preflight
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -88,17 +88,28 @@ jobs:
             echo "::error::tag '$TAG' must look like v1.2.3 or v1.2.3-rc.1" >&2
             exit 1
           fi
-          # Fetch main by name so the check does not depend on checkout depth.
+          # v1.2.3 may come from main or from release/1.2, nothing else. Fetch
+          # by name so the check does not depend on checkout depth.
+          minor="${TAG#v}"; minor="${minor%%-*}"; minor="${minor%.*}"
+          release_branch="release/${minor}"
           git fetch --no-tags origin main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "$SHA" origin/main; then
-            echo "::error::tagged commit $SHA is not an ancestor of origin/main" >&2
+          if git ls-remote --exit-code --heads origin "refs/heads/${release_branch}" > /dev/null; then
+            git fetch --no-tags origin "${release_branch}:refs/remotes/origin/${release_branch}"
+          fi
+          if git merge-base --is-ancestor "$SHA" origin/main; then
+            from=main
+          elif git show-ref --verify --quiet "refs/remotes/origin/${release_branch}" \
+            && git merge-base --is-ancestor "$SHA" "origin/${release_branch}"; then
+            from="$release_branch"
+          else
+            echo "::error::tagged commit $SHA is on neither origin/main nor origin/${release_branch}" >&2
             exit 1
           fi
           if [ ! -f "docs/release/notes/${TAG}.md" ]; then
             echo "::error::docs/release/notes/${TAG}.md is missing; commit release notes before tagging" >&2
             exit 1
           fi
-          echo "preflight ok: $TAG at $SHA"
+          echo "preflight ok: $TAG at $SHA (from $from)"
       # Decides whether this tag moves :latest. Any pushed stable tag counts,
       # published or not, so a patch to an older line never moves it back.
       - name: Is this the newest stable version

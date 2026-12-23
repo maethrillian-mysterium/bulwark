@@ -57,8 +57,8 @@ GoReleaser and syft are installed by the local composite action
 sha256 hard-coded in the action.
 
 `preflight` refuses a tag that is not `vMAJOR.MINOR.PATCH` or
-`vMAJOR.MINOR.PATCH-rc.N`, whose commit is not an ancestor of `origin/main`,
-or that has no `docs/release/notes/<tag>.md`. It also refuses every tag while
+`vMAJOR.MINOR.PATCH-rc.N`, whose commit is on neither `main` nor the tag's own
+`release/MAJOR.MINOR` branch, or that has no `docs/release/notes/<tag>.md`. It also refuses every tag while
 the `release` environment is missing or unprotected
 (`scripts/check-release-environment.sh`). This guards against maintainer
 mistakes only: whoever can push a tag controls the `release.yml` at that tag, so
@@ -147,6 +147,40 @@ Only the maintainer pushes release tags. For `v1.0.0-rc.1`:
 
 The image is pushed by the tag run itself, before the draft is reviewed. If
 the review finds a problem, do not reuse the tag: cut the next `-rc.N`.
+
+### Release branches
+
+A tag may point at `main` or at `release/MAJOR.MINOR` for its own version
+(`v1.0.1` at `release/1.0`, never at `release/1.1`). A release branch lets
+`main` take new work while a release candidate soaks, and lets a patch ship
+without it.
+
+1. **Cut the branch** from the commit that is soaking, or from a later `main`
+   commit whose only changes since are ones the soak rules allow
+   ([what restarts the clock](../soak.md#what-restarts-the-clock)). A tag runs
+   the workflows of its own commit, so the branch must contain the
+   `release.yml` that accepts release branches.
+2. **Protect it** before using it: a branch ruleset on `refs/heads/release/**`
+   with the same rules as `main` (pull request required, the same required
+   checks, no force push, no deletion).
+3. **Fix on `main` first, then cherry-pick** with `git cherry-pick -x` through a
+   pull request to the release branch. Take only fixes, release notes and the
+   changelog section. If `main` no longer has the broken code, fix it on the
+   release branch and say so in the pull request.
+4. **Tag the release branch.** Preconditions and steps are the ones above, read
+   with the release branch in place of `main`. Copy the changelog section and
+   release notes back to `main` afterwards.
+
+Pull requests to `release/**` run the same checks as pull requests to `main`. A
+push there runs nothing and publishes no image, so keep the "branch must be up
+to date" rule on. Before tagging, run the lanes that otherwise run only on `main`
+or on a schedule:
+
+```sh
+gh workflow run release.yml --ref release/1.0      # dry run
+gh workflow run integration.yml --ref release/1.0
+gh workflow run image-scan.yml --ref release/1.0
+```
 
 ### Tag ruleset (maintainer, one-time)
 
@@ -417,9 +451,9 @@ the project's published checksums file.
 
 ## Troubleshooting
 
-- **`preflight` says the commit is not an ancestor of `origin/main`.** The tag
-  points at a commit that is not on `main` (a branch commit or a rewritten
-  history). Delete the tag and retag a `main` commit.
+- **`preflight` says the commit is on neither `origin/main` nor the release
+  branch.** The tag points at some other branch, at another version's release
+  branch, or at rewritten history. Delete the tag and retag the right commit.
 - **`goreleaser` complains about a dirty tree.** Something other than the
   placeholder `internal/api/ui-react/dist/index.html` changed during the build.
   The workflow hides that one file with `git update-index --skip-worktree`.
