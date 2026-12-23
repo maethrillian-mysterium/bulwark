@@ -218,10 +218,12 @@ a pinned cosign binary over an embedded library is recorded in
 ### Run from a published image
 
 ```sh
-# 1. Generate a starter config + bearer token in one shot.
+# 1. Pick a version from the releases page and pin it. Then generate a
+#    starter config + bearer token in one shot.
+export BULWARK_VERSION=<version>    # for example 1.0.0, without the "v"
 mkdir -p config data
 docker run --rm -v $(pwd)/config:/config \
-    ghcr.io/ranklancer/bulwark:latest \
+    ghcr.io/ranklancer/bulwark:${BULWARK_VERSION} \
     init --output /config/bulwark.yaml
 # This prints the bearer token to stdout — copy it; it appears once.
 

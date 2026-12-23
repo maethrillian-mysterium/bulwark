@@ -68,7 +68,9 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
 # userspace tools the CLI snapshot backends shell out to; the proxmox
 # backend is HTTP and needs nothing.
 FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
-RUN apk add --no-cache ca-certificates tzdata zfs btrfs-progs restic && \
+# The upgrade picks up fixes published since the pinned base image was built.
+RUN apk upgrade --no-cache && \
+    apk add --no-cache ca-certificates tzdata zfs btrfs-progs restic && \
     addgroup -S bulwark && adduser -S -G bulwark bulwark && \
     mkdir -p /config /data && chown -R bulwark:bulwark /config /data
 

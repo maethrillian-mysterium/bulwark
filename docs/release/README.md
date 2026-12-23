@@ -20,29 +20,31 @@ Each archive holds the `bulwark` binary (with the web dashboard embedded),
 full commit SHA and the commit date.
 
 Tag pushes (`v1.2.3` or `v1.2.3-rc.1`) produce all of the above. Pushes to
-`main` update only the `:main` and `:latest` image tags. Image tags per event:
+`main` update only the `:main` and `:edge` image tags. Image tags per event:
 
 | Event | Image tags |
 |---|---|
-| Push to `main` | `main`, `latest` |
+| Push to `main` | `main`, `edge` |
 | Release candidate tag `v1.0.0-rc.1` | `1.0.0-rc.1`, `v1.0.0-rc.1` |
-| Stable tag `v1.0.0` | `1.0.0`, `1.0`, `v1.0.0` |
+| Stable tag `v1.0.0` | `1.0.0`, `1.0`, `v1.0.0`, and `latest` if it is the highest stable version |
 
-`:latest` always means the tip of `main`, never a release; `:1.0` floats over
-the patch releases of a stable minor line. Pin production to a versioned tag.
+`:edge` is the tip of `main`: unreleased and not approved by anyone. `:latest`
+is the newest stable release, never a release candidate. Before this rule
+`:latest` followed `main`; it now stays where it was until `v1.0.0`. `:1.0`
+floats over the patch releases of a stable minor line. Pin production to a versioned tag.
 
 ## The workflow
 
 | Trigger | Jobs |
 |---|---|
-| Push of a `v*` tag (a real push only) | `preflight`, then `build-and-push` (image) and, after `web`, `binaries` (archives and a **draft** GitHub release) |
+| Push of a `v*` tag (a real push only) | `preflight` and `image-scan`, then `build-and-push` (image) and, after `web`, `binaries` (archives and a **draft** GitHub release) |
 | Push to `main` | `build-and-push` |
 | Pull request touching `release.yml`, `.goreleaser.yaml`, the `install-release-tools` action, `Dockerfile`, `go.mod`, `web/package.json` or `web/package-lock.json` | `web`, then `dry-run` (same-repository PRs only; forks get no OIDC token) |
 | `workflow_dispatch` from `main` or a branch (not a tag) | `web`, then `dry-run` |
 
 A `workflow_dispatch` never publishes: `preflight`, `build-and-push` and
 `binaries` require a push event, so dispatching with `--ref vX` or from `main`
-cannot republish a tag or move `:main`/`:latest`.
+cannot republish a tag or move `:main`, `:edge` or `:latest`.
 
 The `web` job builds the dashboard bundle with only `contents: read` and no
 OIDC token, and uploads it as an artifact; `binaries` and `dry-run` download it.
@@ -55,12 +57,19 @@ GoReleaser and syft are installed by the local composite action
 sha256 hard-coded in the action.
 
 `preflight` refuses a tag that is not `vMAJOR.MINOR.PATCH` or
-`vMAJOR.MINOR.PATCH-rc.N`, whose commit is not an ancestor of `origin/main`,
-or that has no `docs/release/notes/<tag>.md`. It also refuses every tag while
+`vMAJOR.MINOR.PATCH-rc.N`, whose commit is on neither `main` nor the tag's own
+`release/MAJOR.MINOR` branch, or that has no `docs/release/notes/<tag>.md`. It also refuses every tag while
 the `release` environment is missing or unprotected
 (`scripts/check-release-environment.sh`). This guards against maintainer
 mistakes only: whoever can push a tag controls the `release.yml` at that tag, so
 the [tag ruleset](#tag-ruleset-maintainer-one-time) is the real control.
+
+`image-scan` (`.github/workflows/image-scan.yml`) builds the image and scans it
+with Grype. It fails on a HIGH or CRITICAL finding that has a fix and is not
+accepted in [`.grype.yaml`](../../.grype.yaml), and a failed scan stops the
+release before the approval prompts appear. It also runs daily and on pull
+requests that change the image's inputs. It scans a separate build of the same
+commit, not the published digest, and covers `linux/amd64` only.
 
 ## The dry run
 
@@ -112,7 +121,8 @@ Only the maintainer pushes release tags. For `v1.0.0-rc.1`:
    `main` is green (CI, integration, workflow-lint, gitleaks) and a dry run on
    the current `main` content has passed (`gh workflow run release.yml --ref
    main`). `CHANGELOG.md` has the version's section and
-   `docs/release/notes/v1.0.0-rc.1.md` exists on `main`. A tag ruleset and the `release` environment (both below)
+   `docs/release/notes/v1.0.0-rc.1.md` exists on `main`. The latest `image-scan`
+   run passed, and every entry in `.grype.yaml` still has a valid reason. A tag ruleset and the `release` environment (both below)
    must exist before the first tag.
 2. **Tag the commit on `main`**, signed:
 
@@ -136,7 +146,45 @@ Only the maintainer pushes release tags. For `v1.0.0-rc.1`:
    `-rc.N` suffix is marked as a pre-release automatically.
 
 The image is pushed by the tag run itself, before the draft is reviewed. If
-the review finds a problem, do not reuse the tag: cut the next `-rc.N`.
+the review finds a problem, do not reuse the tag: cut the next `-rc.N`. For a
+stable tag, `:latest` and `:1.0` have already moved, so cut a patch release.
+Delete a stable tag that never published an image, or it keeps lower versions
+from taking `:latest`.
+
+### Release branches
+
+A tag may point at `main` or at `release/MAJOR.MINOR` for its own version
+(`v1.0.1` at `release/1.0`, never at `release/1.1`). A release branch lets
+`main` take new work while a release candidate soaks, and lets a patch ship
+without it.
+
+1. **Cut the branch** from the commit that is soaking, or from a later `main`
+   commit whose only changes since are ones the soak rules allow
+   ([what restarts the clock](../soak.md#what-restarts-the-clock)). A tag runs
+   the workflows of its own commit, so the branch must contain the
+   `release.yml` that accepts release branches.
+2. **Protect it** before using it: a branch ruleset on `refs/heads/release/**`
+   with the same rules as `main` (pull request required, the same required
+   checks, no force push, no deletion).
+3. **Fix on `main` first, then cherry-pick** with `git cherry-pick -x` through a
+   pull request to the release branch. Take only fixes, release notes and the
+   changelog section. If `main` no longer has the broken code, fix it on the
+   release branch and say so in the pull request.
+4. **Tag the release branch.** Preconditions and steps are the ones above, read
+   with the release branch in place of `main`. Copy the changelog section and
+   release notes back to `main` afterwards.
+
+Pull requests to `release/**` run the same checks as pull requests to `main`. A
+push there runs nothing and publishes no image, so keep the "branch must be up
+to date" rule on. Before tagging, run the lanes that otherwise run only on `main`
+or on a schedule:
+
+```sh
+gh workflow run release.yml --ref release/1.0      # dry run
+gh workflow run integration.yml --ref release/1.0
+gh workflow run expanded.yml --ref release/1.0     # govulncheck, fuzzing
+gh workflow run image-scan.yml --ref release/1.0   # also weekly during a soak
+```
 
 ### Tag ruleset (maintainer, one-time)
 
@@ -174,7 +222,7 @@ The environment is used only on real tag runs:
 - `binaries` already runs only for pushed `v*` tags, so it names `release`
   unconditionally.
 - `build & push image` also runs on pushes to `main` (to update `:main` and
-  `:latest`). It uses `environment: ${{ startsWith(github.ref,
+  `:edge`). It uses `environment: ${{ startsWith(github.ref,
   'refs/tags/v') && 'release' || '' }}`, so a main push gets an empty
   environment name, which means no environment and no approval. GitHub's
   documentation allows an expression for `environment.name` but does not
@@ -394,6 +442,7 @@ not verify against `allowed_signers`.
 | Go | the `toolchain` line in `go.mod` | `go-version-file` / Dockerfile build arg |
 | GoReleaser | v2.20.6 | `.github/actions/install-release-tools` (version and sha256) |
 | syft | v1.57.2 | `.github/actions/install-release-tools` (version and sha256) |
+| Grype | v0.124.0 | `.github/workflows/image-scan.yml` (version and sha256; the database is always current) |
 | cosign | the `cosign-installer` default (v3.x) | `sigstore/cosign-installer` pin in `release.yml` |
 | Node | 22 | `release.yml`, for the web bundle |
 | BuildKit | v0.35.2, by digest | `release.yml` `driver-opts` (bumped by hand; Renovate does not see it) |
@@ -406,9 +455,9 @@ the project's published checksums file.
 
 ## Troubleshooting
 
-- **`preflight` says the commit is not an ancestor of `origin/main`.** The tag
-  points at a commit that is not on `main` (a branch commit or a rewritten
-  history). Delete the tag and retag a `main` commit.
+- **`preflight` says the commit is on neither `origin/main` nor the release
+  branch.** The tag points at some other branch, at another version's release
+  branch, or at rewritten history. Delete the tag and retag the right commit.
 - **`goreleaser` complains about a dirty tree.** Something other than the
   placeholder `internal/api/ui-react/dist/index.html` changed during the build.
   The workflow hides that one file with `git update-index --skip-worktree`.

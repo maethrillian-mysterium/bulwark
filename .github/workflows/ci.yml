@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
 
 # Least privilege: nothing at the top level, each job asks for what it needs.
 permissions: {}

@@ -25,6 +25,7 @@ check-commit-identity:
 # Negative tests for the release-environment check the tag preflight runs.
 check-release-environment:
 	bash scripts/test-check-release-environment.sh
+	bash scripts/test-newest-stable-tag.sh
 
 # The script that opens agent PRs as the App, against a local repo and a fake gh.
 check-forge-sign:
