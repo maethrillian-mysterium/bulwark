@@ -152,8 +152,8 @@ func TestRun_PeriodicScanFiresAndDispatches(t *testing.T) {
 		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Errorf("run returned error: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("daemon did not shut down within 5s of context cancel")
+	case <-time.After(serverExitWait):
+		t.Fatal("daemon did not shut down after context cancel")
 	}
 
 	// Scan history should contain at least one record.
@@ -273,7 +273,7 @@ func TestRun_NoDockerDisablesScheduler(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(serverExitWait):
 		t.Fatal("run did not shut down in --no-docker mode")
 	}
 }
@@ -424,7 +424,7 @@ func TestRun_DataDirWithoutConfigScans(t *testing.T) {
 			!strings.Contains(log, "classification") {
 			t.Errorf("startup did not warn that dashboard settings apply without --config:\n%s", log)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(serverExitWait):
 		t.Fatal("daemon did not shut down")
 	}
 }

@@ -427,7 +427,7 @@ func TestRun_ShutdownWaitsForAPITriggeredCycle(t *testing.T) {
 		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("run returned error: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(serverExitWait):
 		t.Fatal("run did not exit after the cycle finished")
 	}
 }
@@ -452,7 +452,7 @@ func TestRun_ServerStartFailureExits(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "run: server") {
 			t.Fatalf("run = %v, want the server's listen error", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(serverExitWait):
 		cancel()
 		<-done
 		t.Fatal("run kept running after its HTTP server failed to start")
