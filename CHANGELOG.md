@@ -5,12 +5,19 @@ All notable changes to Bulwark are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Release candidates are tagged
 `vX.Y.Z-rc.N`.
 
-## [Unreleased]
+## [1.0.0-rc.2] - Unreleased
+
+### Changed
+
+- The example Compose file uses a deny-by-default socket proxy (cetusguard),
+  with the apply and image-cleanup rules commented out (#117).
+- A release tag publishes only after approval in the protected `release`
+  environment (#116, #117).
 
 ### Fixed
 
 - An update applied after its "needs review" alert is now reported. Before,
-  the alert was dropped as a repeat for 24 hours.
+  the alert was dropped as a repeat for 24 hours (#120).
 
 ## [1.0.0-rc.1] - Unreleased
 
@@ -148,4 +155,5 @@ Read these before upgrading an existing deployment.
   gitleaks scoped to the tested ref, gosec and govulncheck on pull requests
   (#64, #72, #73).
 
+[1.0.0-rc.2]: https://github.com/ranklancer/bulwark/compare/v1.0.0-rc.1...v1.0.0-rc.2
 [1.0.0-rc.1]: https://github.com/ranklancer/bulwark/compare/ea92a3d...v1.0.0-rc.1
