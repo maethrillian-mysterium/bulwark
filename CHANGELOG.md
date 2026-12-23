@@ -5,6 +5,13 @@ All notable changes to Bulwark are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Release candidates are tagged
 `vX.Y.Z-rc.N`.
 
+## [Unreleased]
+
+### Fixed
+
+- An update applied after its "needs review" alert is now reported. Before,
+  the alert was dropped as a repeat for 24 hours.
+
 ## [1.0.0-rc.1] - Unreleased
 
 First release candidate. It covers everything merged since the public

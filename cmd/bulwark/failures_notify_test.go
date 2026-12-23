@@ -32,14 +32,14 @@ func TestFilterByDedup_RollbackAfterAvailableSameDigestIsDelivered(t *testing.T)
 	markSentEvents(st, []notifier.Event{avail}, []notifier.DispatchResult{{Notifier: "n", Sent: 1}}, now, failureTestLogger())
 
 	// Sanity: the same "available" event is still deduped.
-	kept, silenced := filterByDedup(st, []notifier.Event{avail}, now.Add(time.Hour), 24*time.Hour, failureTestLogger())
+	kept, silenced := filterByDedup(st, []notifier.Event{avail}, false, now.Add(time.Hour), 24*time.Hour, failureTestLogger())
 	if len(kept) != 0 || silenced != 1 {
 		t.Fatalf("available event: kept=%d silenced=%d, want 0/1", len(kept), silenced)
 	}
 
 	rb := avail
 	rb.Action = types.ActionRolledBack
-	kept, silenced = filterByDedup(st, []notifier.Event{rb}, now.Add(time.Hour), 24*time.Hour, failureTestLogger())
+	kept, silenced = filterByDedup(st, []notifier.Event{rb}, false, now.Add(time.Hour), 24*time.Hour, failureTestLogger())
 	if len(kept) != 1 || silenced != 0 {
 		t.Fatalf("rollback: kept=%d silenced=%d, want 1/0", len(kept), silenced)
 	}
@@ -50,7 +50,7 @@ func TestFilterByDedup_RepeatedFailuresEachNotify(t *testing.T) {
 	now := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
 	rb := notifier.Event{Container: "web", ContainerID: "c1", RegistryDigest: "sha256:new", Risk: types.RiskSafe, Action: types.ActionRolledBack}
 	for i := 0; i < 3; i++ {
-		kept, _ := filterByDedup(st, []notifier.Event{rb}, now.Add(time.Duration(i)*time.Minute), 24*time.Hour, failureTestLogger())
+		kept, _ := filterByDedup(st, []notifier.Event{rb}, false, now.Add(time.Duration(i)*time.Minute), 24*time.Hour, failureTestLogger())
 		if len(kept) != 1 {
 			t.Fatalf("cycle %d: failure was silenced", i)
 		}
@@ -158,23 +158,23 @@ func TestFilterByDedup_TrustGateBlock(t *testing.T) {
 
 	blk := avail
 	blk.Action = types.ActionBlocked
-	kept, _ := filterByDedup(st, []notifier.Event{blk}, now.Add(time.Hour), ttl, failureTestLogger())
+	kept, _ := filterByDedup(st, []notifier.Event{blk}, false, now.Add(time.Hour), ttl, failureTestLogger())
 	if len(kept) != 1 {
 		t.Fatal("first block after an available record must be delivered")
 	}
 	markSentEvents(st, kept, sent, now.Add(time.Hour), failureTestLogger())
-	kept, silenced := filterByDedup(st, []notifier.Event{blk}, now.Add(2*time.Hour), ttl, failureTestLogger())
+	kept, silenced := filterByDedup(st, []notifier.Event{blk}, false, now.Add(2*time.Hour), ttl, failureTestLogger())
 	if len(kept) != 0 || silenced != 1 {
 		t.Fatalf("repeat block within TTL: kept=%d silenced=%d", len(kept), silenced)
 	}
-	kept, _ = filterByDedup(st, []notifier.Event{blk}, now.Add(26*time.Hour), ttl, failureTestLogger())
+	kept, _ = filterByDedup(st, []notifier.Event{blk}, false, now.Add(26*time.Hour), ttl, failureTestLogger())
 	if len(kept) != 1 {
 		t.Fatal("block must repeat after the TTL")
 	}
 	// The block record must not silence the rollback of the same digest.
 	rb := avail
 	rb.Action = types.ActionRolledBack
-	kept, _ = filterByDedup(st, []notifier.Event{rb}, now.Add(2*time.Hour), ttl, failureTestLogger())
+	kept, _ = filterByDedup(st, []notifier.Event{rb}, false, now.Add(2*time.Hour), ttl, failureTestLogger())
 	if len(kept) != 1 {
 		t.Fatal("rollback must never be suppressed")
 	}
@@ -194,5 +194,29 @@ func TestAdjustEventActions_SnapshotHoldHasOwnReason(t *testing.T) {
 	}
 	if strings.Contains(e.Rationale, "trust gate") || !strings.Contains(e.Rationale, "no snapshot backend is active") || !strings.Contains(e.Rationale, "NOT applied") {
 		t.Errorf("snapshot hold rationale: %q", e.Rationale)
+	}
+}
+
+// The usual path of a human-approved update: "needs review" was notified for
+// this digest, then the operator approves it and it is applied. The outcome is
+// news, not a repeat. A dry run changes nothing and says the same thing every
+// cycle, so it stays deduped, and it must not silence the real apply after it.
+func TestFilterByDedup_AppliedAfterReviewSameDigestIsDelivered(t *testing.T) {
+	st := openFailureStore(t)
+	now := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
+	ttl := 24 * time.Hour
+	sent := []notifier.DispatchResult{{Notifier: "n", Sent: 1}}
+	review := notifier.Event{Container: "web", ContainerID: "c1", RegistryDigest: "sha256:new", Risk: types.RiskReview, Action: types.ActionNeedsReview}
+	markSentEvents(st, []notifier.Event{review}, sent, now, failureTestLogger())
+
+	applied := review
+	applied.Action = types.ActionAutoUpdated
+	kept, silenced := filterByDedup(st, []notifier.Event{applied}, true, now.Add(time.Hour), ttl, failureTestLogger())
+	if len(kept) != 0 || silenced != 1 {
+		t.Fatalf("dry run: kept=%d silenced=%d, want 0/1", len(kept), silenced)
+	}
+	kept, silenced = filterByDedup(st, []notifier.Event{applied}, false, now.Add(time.Hour), ttl, failureTestLogger())
+	if len(kept) != 1 || silenced != 0 {
+		t.Fatalf("applied: kept=%d silenced=%d, want 1/0", len(kept), silenced)
 	}
 }

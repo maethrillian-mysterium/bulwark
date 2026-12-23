@@ -300,7 +300,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		afterApproval, approvalSilenced := filterByApproval(cfg.Store, allEvents, res.Applies, considered, logger)
 		res.ApprovalSilenced = approvalSilenced
 
-		afterDedup, dedupSilenced := filterByDedup(cfg.Store, afterApproval, res.FinishedAt, cfg.DedupTTL, logger)
+		afterDedup, dedupSilenced := filterByDedup(cfg.Store, afterApproval, cfg.DryRun, res.FinishedAt, cfg.DedupTTL, logger)
 		res.DedupSilenced = dedupSilenced
 
 		if len(afterDedup) > 0 {

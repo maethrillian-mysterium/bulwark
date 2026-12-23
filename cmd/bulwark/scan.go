@@ -300,8 +300,9 @@ Flags:`)
 
 // filterByDedup removes events the store says we've already notified about
 // (within the TTL). It returns the kept events and the count of silenced ones.
-// A nil store is the no-op (dedup disabled).
-func filterByDedup(st *store.Store, events []notifier.Event, now time.Time, ttl time.Duration, logger *slog.Logger) ([]notifier.Event, int) {
+// A nil store is the no-op (dedup disabled). dryRun says this cycle's applies
+// were simulated.
+func filterByDedup(st *store.Store, events []notifier.Event, dryRun bool, now time.Time, ttl time.Duration, logger *slog.Logger) ([]notifier.Event, int) {
 	if st == nil || ttl <= 0 {
 		return events, 0
 	}
@@ -314,6 +315,13 @@ func filterByDedup(st *store.Store, events []notifier.Event, now time.Time, ttl 
 		// deduped under its own key (see dedupKeyWithLegacy): the first block
 		// is always delivered, repeats at most once per TTL.
 		if e.IsFailure() && e.Action != types.ActionBlocked {
+			kept = append(kept, e)
+			continue
+		}
+		// A completed apply happens once, and the "update available" for its
+		// digest was usually sent before the operator approved it. A dry run
+		// repeats every cycle, so it is deduped like a pending update.
+		if e.Action == types.ActionAutoUpdated && !dryRun {
 			kept = append(kept, e)
 			continue
 		}
