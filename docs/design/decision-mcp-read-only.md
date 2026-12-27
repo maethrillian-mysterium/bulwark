@@ -21,9 +21,9 @@ Adding a tool or widening what one returns changes what agents can do or see. Th
 - The audit log is an allow-list of update events. Settings, notifier and trust-label changes are left out, and so is any new action until someone lists it.
 - Who decided, the note they left and the reason given for a break-glass are withheld. They are for people.
 - Release-note text and vulnerability titles are withheld. They are publisher or third-party prose, the likeliest carrier of instructions aimed at an agent. The release URL and the vulnerability IDs are given instead.
-- Names, image references, rationales and errors can still contain such text. Control and invisible characters are removed, common forms of credentials and host file paths are masked, each string is capped, and the server tells the client to treat them as data. This lowers the risk of prompt injection and does not remove it. The boundary above is what limits the damage.
+- Names, image references, rationales and errors can still contain such text. Control and invisible characters are removed, common forms of credentials and of host file paths are masked, each string is capped, and the server tells the client to treat them as data. This lowers the risk of prompt injection and does not remove it. The boundary above is what limits the damage.
 - When the server itself cannot read something, the cause goes to its log and the agent is told only that it failed. Errors that are part of a record, such as a failed registry lookup, are shown, and can name registries and hosts.
-- Damage is reported, not skipped: a record that cannot be read is named in the answer, because bulwark holds an update in that case and silence would read as "clear".
+- Damage is reported, not skipped: a record that cannot be read is named in the answer, because silence would read as "clear".
 - `next_step` is advice in plain words, written apart from the code that decides. A test compares the two for every combination of risk, decision and earlier failure.
 
 ## Dry run

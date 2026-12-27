@@ -3,6 +3,9 @@ package mcpsource
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"log/slog"
 	"math"
@@ -49,6 +52,34 @@ func TestImports_NoWritePath(t *testing.T) {
 		if slices.Contains(deps, module+"internal/"+name) {
 			t.Errorf("the MCP surface links internal/%s", name)
 		}
+	}
+}
+
+// This package may name the store's records and constants, and only the
+// read-only view of the store itself.
+func TestStore_OnlyReadOnlyIsNamed(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "mcpsource.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := []string{"ReadOnly", "ScanRecord", "ScanResultRecord", "DecisionApproved", "DecisionRejected", "DecisionUnknown", "ErrNotFound", "ErrInvalidScanID"}
+	seen := 0
+	ast.Inspect(f, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if x, ok := sel.X.(*ast.Ident); ok && x.Name == "store" {
+			seen++
+			if !slices.Contains(allowed, sel.Sel.Name) && !strings.HasPrefix(sel.Sel.Name, "Action") {
+				t.Errorf("mcpsource.go uses store.%s", sel.Sel.Name)
+			}
+		}
+		return true
+	})
+	files, err := filepath.Glob("*.go")
+	if err != nil || seen == 0 || len(files) != 2 {
+		t.Errorf("the check covers mcpsource.go only: files %v, %d uses, %v", files, seen, err)
 	}
 }
 

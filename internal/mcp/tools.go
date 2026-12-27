@@ -419,8 +419,8 @@ type verdict struct {
 	AppliedAt       time.Time `json:"applied_at,omitzero"`
 	Holds           []Hold    `json:"holds,omitempty"`
 	EarlierFailure  *Failure  `json:"earlier_failure,omitempty"`
-	// Unknown lists records that could not be read. Bulwark holds an update
-	// when it cannot read these, so the agent must not read silence as clear.
+	// Unknown lists records that could not be read, so that the agent does
+	// not read silence as clear.
 	Unknown  []string `json:"unknown,omitempty"`
 	NextStep string   `json:"next_step"`
 }
@@ -494,7 +494,7 @@ func nextStep(v verdict) string {
 	case !v.AppliedAt.IsZero():
 		return "Nothing to do: bulwark applied this update after the scan. The next scan shows the new state."
 	case len(v.Unknown) > 0:
-		return "Some of bulwark's records could not be read (see unknown). Bulwark holds an update when that happens; a person should check the daemon."
+		return "Some of bulwark's records could not be read (see unknown). Do not assume the update is held or clear; a person should check the daemon."
 	case v.MonitorOnly:
 		return "This container is monitor-only: bulwark reports updates and never applies them."
 	case v.Risk != "safe" && v.Risk != "review" && v.Risk != "breaking":
@@ -510,7 +510,7 @@ func nextStep(v verdict) string {
 	case held:
 		return "Held for the recorded reasons. A person has to resolve them."
 	case approved:
-		return "A person approved this exact image. Bulwark applies it at a coming cycle if automatic apply is on, a blocking vulnerability scan is configured, and the image passes the trust gate."
+		return "A person approved this exact image. Unless it is bulwark's own container, bulwark applies it at a coming cycle if automatic apply is on, a blocking vulnerability scan is configured, and the image passes the trust gate."
 	case v.Deferred != "" && v.Risk == "safe":
 		return "Deferred by the image cooldown unless a person approves it."
 	case v.Deferred != "":

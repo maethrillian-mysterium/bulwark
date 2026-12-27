@@ -400,6 +400,11 @@ func TestCleanText(t *testing.T) {
 		"tok" + "en: " + x:                                          "token: ***",
 		"https://e.example/x?X-Amz-Signature=" + x:                  "https://e.example/x?X-Amz-Signature=***",
 		"open /srv/private/data/first-seen.json: permission denied": "open [path]: permission denied",
+		`{\"pass` + `word\":\"` + x + `\"}`:                         `{\"password\":\"***"}`,
+		"X-Registry-Auth: " + x:                                     "X-Registry-Auth: ***",
+		"dckr_" + "pat_" + x:                                        "***",
+		"`/hooks/x.sh` [/a/b]":                                      "`[path]` [[path]]",
+		"example.com/authorization:1.2.3":                           "example.com/authorization:1.2.3",
 		"hook /hooks/x.sh failed":                                   "hook [path] failed",
 		"unix:///var/run/docker.sock":                               "unix:///var/run/docker.sock",
 		// Left alone: the trust gate's reasons, images, URLs, names.

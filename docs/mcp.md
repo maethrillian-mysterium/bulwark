@@ -22,8 +22,8 @@ so it can have less access than the daemon has.
 
 What agents do not see: who made a decision, the note they left, the reason
 given for a break-glass, changes to bulwark's settings, notifiers and trust
-labels, and the text of release notes. Common forms of credentials and file
-paths on the host are masked in every answer. Error texts can still name
+labels, and the text of release notes. Common forms of credentials and of
+host file paths are masked in every answer. Error texts can still name
 registries and hosts.
 
 The audit log is read from its end, about the newest 15,000 events.
