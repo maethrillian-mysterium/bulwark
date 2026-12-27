@@ -26,6 +26,7 @@ type limitedHub struct {
 	tags        map[string]string // "repo:tag" -> digest
 	bodies      map[string]string // digest -> manifest, index or config
 	gets, heads int
+	silent      bool // send no limit headers, like a pull-through cache
 }
 
 func hubDigest(body string) string {
@@ -61,8 +62,10 @@ func (h *limitedHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		h.heads++
 	}
-	w.Header().Set("ratelimit-limit", fmt.Sprintf("%d;w=21600", h.limit))
-	w.Header().Set("ratelimit-remaining", fmt.Sprintf("%d;w=21600", h.left))
+	if !h.silent {
+		w.Header().Set("ratelimit-limit", fmt.Sprintf("%d;w=21600", h.limit))
+		w.Header().Set("ratelimit-remaining", fmt.Sprintf("%d;w=21600", h.left))
+	}
 	if refused {
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
@@ -210,5 +213,87 @@ func TestScan_RefusedCheckIsNotNoUpdate(t *testing.T) {
 	}
 	if hub.gets != 0 {
 		t.Errorf("%d pulls sent to a registry that refuses", hub.gets)
+	}
+}
+
+// A cache in front of Docker Hub does not say what is left.
+func TestScan_UnreportedLimitIsRespected(t *testing.T) {
+	hub, _, s := hubHost(t, 300, 150, 100)
+	hub.silent = true
+	for scan := 1; scan <= 3; scan++ {
+		updates, _, failed, _ := tally(t, s)
+		if updates != 150 || failed != 0 || hub.gets != 50 {
+			t.Fatalf("scan %d: updates %d, failed %d, pulls %d; want 150, 0, 50", scan, updates, failed, hub.gets)
+		}
+	}
+}
+
+// Without a data folder, and with images that can never be read, every other
+// update still gets its turn.
+func TestScan_NoVersionWaitsForever(t *testing.T) {
+	hub, _, s := hubHost(t, 85, 85, 100)
+	for i := 0; i < 25; i++ {
+		repo := fmt.Sprintf("user/app%03d", i)
+		idx := `{"schemaVersion":2,"manifests":[],"mediaType":"application/vnd.oci.image.index.v1+json","n":"` + repo + `"}`
+		hub.bodies[hubDigest(idx)] = idx
+		hub.tags[repo+":16"] = hubDigest(idx)
+	}
+	safe := 0
+	for scan := 0; scan < 60 && safe < 60; scan++ {
+		hub.left = hub.limit // a new window
+		_, safe, _, _ = tally(t, s)
+	}
+	if safe != 60 {
+		t.Errorf("SAFE = %d after 60 windows, want all 60 readable updates", safe)
+	}
+}
+
+// refusingReader refuses every version read, and the checks listed in refuse.
+type refusingReader struct {
+	versionRegistry
+	refuse map[string]bool
+}
+
+func (r *refusingReader) Resolve(ctx context.Context, ref registry.Reference) (string, error) {
+	if r.refuse[ref.String()] {
+		return "", &registry.RateLimitError{Registry: ref.Registry}
+	}
+	return r.versionRegistry.Resolve(ctx, ref)
+}
+
+func (r *refusingReader) ImageVersion(_ context.Context, ref registry.Reference, _ string) (string, error) {
+	r.reads++
+	return "", &registry.RateLimitError{Registry: ref.Registry}
+}
+
+// One refusal, of a check or of a read, ends the reads from that registry.
+func TestScan_StopsReadingAfterRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		refuse    map[string]bool
+		wantReads int
+	}{
+		{"read refused", nil, 1},
+		{"check refused", map[string]bool{"registry.example.com/app0:16": true}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &fakeDocker{images: map[string]*docker.ImageInspect{}}
+			reg := &refusingReader{refuse: tc.refuse}
+			reg.digests = map[string]string{}
+			for i := 0; i < 6; i++ {
+				repo, id := fmt.Sprintf("registry.example.com/app%d", i), fmt.Sprintf("sha256:local%d", i)
+				reg.digests[repo+":16"] = "sha256:new"
+				d.containers = append(d.containers, docker.Container{ID: id, Name: repo, Image: repo + ":16", ImageID: id, Labels: map[string]string{}})
+				d.images[id] = &docker.ImageInspect{RepoDigests: []string{repo + "@sha256:old"}, Labels: map[string]string{"org.opencontainers.image.version": "16.3"}}
+			}
+			s := newScanner(t, d, nil, nil)
+			s.Registry, s.Concurrency = reg, 1
+			if _, err := s.Scan(context.Background(), false); err != nil {
+				t.Fatal(err)
+			}
+			if reg.reads != tc.wantReads {
+				t.Errorf("reads = %d, want %d", reg.reads, tc.wantReads)
+			}
+		})
 	}
 }

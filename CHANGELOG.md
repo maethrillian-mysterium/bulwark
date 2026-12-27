@@ -20,9 +20,11 @@ All notable changes to Bulwark are recorded here. The format follows
   spend all 100 anonymous pulls in one scan, after which Docker Hub refused
   further checks and updates were missed. All update checks, which Docker Hub
   does not count, now come first, and optional reads stop at half of the limit
-  a registry reports.
+  a registry reports, or of Docker Hub's limit where a registry reports none.
 - A check that a registry refused for its request limit says that bulwark
-  cannot tell whether an update exists.
+  cannot tell whether an update exists. The scan summary, the log line of a
+  scan, `bulwark queue list` and the queue page name the containers that could
+  not be checked, instead of reading as all clear.
 
 ## [1.0.0-rc.4] - Unreleased
 

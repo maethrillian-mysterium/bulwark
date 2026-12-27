@@ -18,23 +18,39 @@ type RateLimitError struct {
 
 func (e *RateLimitError) Error() string {
 	if e.Reserved {
-		return fmt.Sprintf("registry: half of the request limit of %s is used; the rest is left for image pulls", e.Registry)
+		return fmt.Sprintf("registry: half of the request limit of %s is used or reserved; the rest is left for image pulls", e.Registry)
 	}
 	return fmt.Sprintf("registry: %s refused the request because its request limit is reached (429)", e.Registry)
 }
 
-// pullLimit is the last state a registry reported in its ratelimit-limit and
-// ratelimit-remaining headers. Docker Hub sends them on manifest requests that
-// count, and leaves them out where no limit applies.
+// pullLimit is what is known of a registry's pull limit.
 type pullLimit struct {
 	limit, remaining int
-	at               time.Time
+	since            time.Time // when it was reported, or first assumed
+	assumed          bool
 }
 
-// limitStale is when a reported state stops being used. Every scan sends HEAD
-// requests just before its reads, so an older state means the registry no
-// longer reports a limit.
-const limitStale = time.Hour
+// Docker Hub reports its limit in the ratelimit-limit and ratelimit-remaining
+// headers of manifest responses that count. A pull-through cache in front of
+// Docker Hub usually does not pass them on, so a registry that reports nothing
+// is assumed to have Docker Hub's limit for an address without a login.
+// Nothing is lost where there is none: a version is read only once, so the
+// reads that did not fit follow in the next window.
+const (
+	assumedLimit  = 100
+	assumedWindow = 6 * time.Hour
+	// reportedStale is when a reported state stops being used. Every scan sends
+	// HEAD requests just before its reads, so an older state means the registry
+	// no longer reports a limit.
+	reportedStale = time.Hour
+)
+
+func (l pullLimit) stale() bool {
+	if l.assumed {
+		return time.Since(l.since) > assumedWindow
+	}
+	return time.Since(l.since) > reportedStale
+}
 
 // noteLimit records the limit headers of a manifest response. Docker Hub
 // counts a GET and not a HEAD. The answer to a GET can be older than a
@@ -53,7 +69,7 @@ func (c *Client) noteLimit(registry, method string, h http.Header) {
 	if c.limits == nil {
 		c.limits = map[string]pullLimit{}
 	}
-	c.limits[registry] = pullLimit{limit: limit, remaining: remaining, at: time.Now()}
+	c.limits[registry] = pullLimit{limit: limit, remaining: remaining, since: time.Now()}
 }
 
 // reservePulls claims n counted requests for an optional read, or refuses when
@@ -62,13 +78,16 @@ func (c *Client) reservePulls(registry string, n int) error {
 	c.tokensMu.Lock()
 	defer c.tokensMu.Unlock()
 	l, seen := c.limits[registry]
-	if !seen || time.Since(l.at) > limitStale {
-		return nil // no limit reported
+	if !seen || l.stale() {
+		l = pullLimit{limit: assumedLimit, remaining: assumedLimit, since: time.Now(), assumed: true}
 	}
 	if l.remaining-n < (l.limit+1)/2 {
 		return &RateLimitError{Registry: registry, Reserved: true}
 	}
 	l.remaining -= n
+	if c.limits == nil {
+		c.limits = map[string]pullLimit{}
+	}
 	c.limits[registry] = l
 	return nil
 }

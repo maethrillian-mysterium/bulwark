@@ -32,11 +32,35 @@ const configBlobReadCap = 4 << 20
 // Used by the scanner to decide whether a digest change on a floating tag
 // ("16", "stable") is a patch bump (H4). Errors are the caller's to treat as
 // "version unknown", which the classifier turns into REVIEW.
+//
+// A digest names fixed content, so an answer is remembered for the life of the
+// client and read only once.
 func (c *Client) ImageVersion(ctx context.Context, ref Reference, digest string) (string, error) {
 	digest = strings.ToLower(strings.TrimSpace(digest))
 	if !IsSHA256Digest(digest) {
 		return "", fmt.Errorf("registry: ImageVersion needs a sha256 digest, got %q", digest)
 	}
+	key := ref.FullName() + "@" + digest
+	c.tokensMu.Lock()
+	version, known := c.versions[key]
+	c.tokensMu.Unlock()
+	if known {
+		return version, nil
+	}
+	version, err := c.readImageVersion(ctx, ref, digest)
+	if err != nil {
+		return "", err
+	}
+	c.tokensMu.Lock()
+	defer c.tokensMu.Unlock()
+	if c.versions == nil {
+		c.versions = map[string]string{}
+	}
+	c.versions[key] = version
+	return version, nil
+}
+
+func (c *Client) readImageVersion(ctx context.Context, ref Reference, digest string) (string, error) {
 	// Up to two manifest GETs: the index and one platform.
 	if err := c.reservePulls(ref.Registry, 2); err != nil {
 		return "", err

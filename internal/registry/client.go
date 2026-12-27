@@ -52,6 +52,7 @@ type Client struct {
 	tokensMu sync.Mutex
 	tokens   map[string]string    // key: host|scope
 	limits   map[string]pullLimit // key: host; guarded by tokensMu
+	versions map[string]string    // ImageVersion results by repository@digest; guarded by tokensMu
 }
 
 // New returns a Client with sensible defaults: 30s HTTP timeout and a

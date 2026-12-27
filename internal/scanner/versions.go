@@ -3,7 +3,7 @@ package scanner
 import (
 	"context"
 	"errors"
-	"sort"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -97,7 +97,9 @@ func (s *Scanner) readVersions(ctx context.Context, checks []check) versionReads
 			missing = append(missing, key)
 		}
 	}
-	sort.Strings(missing)
+	// Not every version may fit the limit. A fixed order would try the same ones
+	// first in every scan, and ones that cannot be read would keep others out.
+	rand.Shuffle(len(missing), func(i, j int) { missing[i], missing[j] = missing[j], missing[i] })
 
 	var mu sync.Mutex
 	fresh := map[string]string{}

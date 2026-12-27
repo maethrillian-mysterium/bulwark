@@ -488,7 +488,7 @@ func (s *Scanner) judgeOne(ctx context.Context, chk check, versions versionReads
 		return r
 	}
 	if unread != nil {
-		assessment.Rationale += " The new image's version was not read this time (" + unread.Error() + "); the next scan tries again."
+		assessment.Rationale += " The new image's version was not read this time (" + unread.Error() + "); a later scan tries again."
 	}
 
 	if assessment.Level < types.RiskReview {
@@ -582,7 +582,7 @@ func UnprovenOrigin(ctx context.Context, resolver any, ref registry.Reference, d
 	known, err := mc.HasManifest(ctx, ref, digest)
 	switch {
 	case err != nil:
-		return "The registry could not confirm that the running image came from this repository, so the update is not proven to be a rebuild of it."
+		return "The registry could not confirm that the running image came from this repository (" + err.Error() + "), so the update is not proven to be a rebuild of it."
 	case !known:
 		return "The registry does not have the running image's digest: it was built or retagged locally, or the publisher has deleted it. The update may replace a different image."
 	}
