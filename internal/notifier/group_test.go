@@ -430,6 +430,34 @@ func TestPartlyDeliveredMessageIsNotRetried(t *testing.T) {
 	}
 }
 
+func TestTelegram_EveryChatDeadIsUndelivered(t *testing.T) {
+	srv, _ := refusing(t, func(string) bool { return true })
+	tg := mustChannel(t, "telegram://"+tokTG+"@telegram?chats=@deadone,@deadtwo")
+	tg.override = srv.URL
+	r := NewDispatcher([]Notifier{tg}, nil, 0).Dispatch(context.Background(), pending(1))[0]
+	if len(r.Delivered) != 0 || len(r.Undelivered) != 1 {
+		t.Errorf("got %+v", r)
+	}
+}
+
+// One very long rationale must not get a request refused.
+func TestCards_LongRationaleIsCut(t *testing.T) {
+	events := pending(5)
+	for i := range events {
+		events[i].Rationale = strings.Repeat("é", 20_000)
+	}
+	srv, _ := refusing(t, func(b string) bool { return len(b) > 25_000 })
+	for _, n := range []Notifier{
+		&SlackNotifier{HTTPClient: srv.Client(), WebhookURL: srv.URL},
+		&TeamsNotifier{HTTPClient: srv.Client(), WebhookURL: srv.URL},
+		&DiscordNotifier{HTTPClient: srv.Client(), WebhookURL: srv.URL},
+	} {
+		if err := n.Notify(context.Background(), events); err != nil {
+			t.Errorf("%T: %v", n, err)
+		}
+	}
+}
+
 func TestFromConfig_GenericNamesAreUnique(t *testing.T) {
 	c := &config.Config{}
 	c.Notifications.Generic = []config.GenericConfig{

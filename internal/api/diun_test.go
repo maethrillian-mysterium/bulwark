@@ -735,7 +735,7 @@ func TestDIUN_ImageNobodyRunsIsNotRaisedToReview(t *testing.T) {
 		h.Notifier = notifier.NewDispatcher([]notifier.Notifier{rec}, nil, time.Second)
 	})
 	resp := postJSON(h, map[string]any{"image": "nginx:1.27.0", "digest": "sha256:new"})
-	if len(rec.got) != 0 || !strings.Contains(resp.Body.String(), "No container on this host") {
+	if len(rec.got) != 0 || !strings.Contains(resp.Body.String(), "No container on this host runs") {
 		t.Errorf("sent %+v, response %s", rec.got, resp.Body.String())
 	}
 }
@@ -760,5 +760,60 @@ func TestDIUN_RecordsTheChannelThatMissedTheAlert(t *testing.T) {
 	missed, err := st.UndeliveredChannels(store.NotificationKey{ContainerID: "web", RegistryDigest: "sha256:new"})
 	if err != nil || len(missed) != 1 || missed[0] != "email" {
 		t.Errorf("missed = %v (%v), want email", missed, err)
+	}
+}
+
+type brokenDocker struct{ fakeDocker }
+
+func (b *brokenDocker) ListContainers(context.Context, bool) ([]docker.Container, error) {
+	return nil, errors.New("timeout")
+}
+
+// A new tag is announced once and no scan finds it later, so when bulwark
+// cannot tell which container it concerns, the alert must still go out.
+func TestDIUN_UnsureMatchStillAlerts(t *testing.T) {
+	id := "sha256:" + strings.Repeat("cd", 32)
+	app := docker.Container{ID: "a", Name: "app", Image: "ghcr.io/acme/app:1.2.3"}
+	other := docker.Container{ID: "b", Name: "app-two", Image: "ghcr.io/acme/app:1.2.3"}
+	unreadable := docker.Container{ID: "x", Name: "gone", Image: id, ImageID: id}
+	for name, tc := range map[string]struct {
+		docker DockerInspector
+		names  []string
+	}{
+		"another container unreadable": {&inspectingDocker{fakeDocker: fakeDocker{containers: []docker.Container{app, unreadable}}}, []string{"app", "gone"}},
+		"only an unreadable container": {&inspectingDocker{fakeDocker: fakeDocker{containers: []docker.Container{unreadable}}}, []string{"gone"}},
+		"two containers":               {&fakeDocker{containers: []docker.Container{app, other}}, []string{"app", "app-two"}},
+		"list fails":                   {&brokenDocker{}, []string{"could not be listed"}},
+	} {
+		rec := &recordingNotifier{name: "test", min: types.RiskReview}
+		h := minimalHandler(t, func(h *DIUNHandler) {
+			h.Docker = tc.docker
+			h.Notifier = notifier.NewDispatcher([]notifier.Notifier{rec}, nil, time.Second)
+		})
+		postJSON(h, map[string]any{"status": "new", "image": "ghcr.io/acme/app:2.0.0", "digest": "sha256:new"})
+		if len(rec.got) != 1 {
+			t.Errorf("%s: %d alerts, want 1", name, len(rec.got))
+			continue
+		}
+		for _, want := range tc.names {
+			if !strings.Contains(rec.got[0].Rationale, want) {
+				t.Errorf("%s: rationale %q lacks %q", name, rec.got[0].Rationale, want)
+			}
+		}
+	}
+}
+
+// A new tag is REVIEW anyway, so it must not wait for the registry's proof.
+func TestDIUN_NewTagSkipsTheOriginCheck(t *testing.T) {
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = &fakeDocker{
+			containers: []docker.Container{{ID: "c1", Name: "app", Image: "ghcr.io/acme/app:1.2.3", ImageID: "sha256:l1"}},
+			images:     map[string]*docker.ImageInspect{"sha256:l1": {RepoDigests: []string{"ghcr.io/acme/app@sha256:running"}}},
+		}
+		h.Registry = &originRegistry{known: false}
+	})
+	resp := postJSON(h, map[string]any{"status": "new", "image": "ghcr.io/acme/app:1.2.4", "digest": "sha256:new"})
+	if body := resp.Body.String(); !strings.Contains(body, "review until pinned") {
+		t.Errorf("response %s", body)
 	}
 }

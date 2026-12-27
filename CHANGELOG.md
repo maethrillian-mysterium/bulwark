@@ -27,6 +27,8 @@ All notable changes to Bulwark are recorded here. The format follows
   registry error.
 - An alert that a channel failed to deliver is no longer recorded as sent. The
   next scan that finds the same update retries it on that channel only.
+- A new tag announced through the DIUN webhook is reported for review when
+  bulwark cannot tell which container it is for. Before, it was dropped.
 - An empty `approvals.json` is treated as damage and holds every update.
   Before, it was read as "no decisions", which dropped earlier rejections.
 

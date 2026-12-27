@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -242,7 +243,7 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	available := types.ImageInfo{Repository: ref.FullName(), Tag: ref.Tag, Digest: payload.Digest}
 
 	var running *docker.ImageInspect
-	matched, newTag := h.findLocalContainer(r.Context(), ref)
+	matched, newTag, unsure := h.findLocalContainer(r.Context(), ref)
 	// newTag: matched through the repository-level fallback (no container runs
 	// the announced tag), including a digest-only running reference.
 	if matched != nil {
@@ -291,8 +292,8 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	if matched != nil && assessment.Level == types.RiskSafe && current.Digest != "" && current.Digest != available.Digest {
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	if matched != nil && !newTag && assessment.Level == types.RiskSafe && current.Digest != "" && current.Digest != available.Digest {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		if why := scanner.UnprovenOrigin(ctx, h.Registry, ref, current.Digest); why != "" {
 			assessment.Level = types.RiskReview
 			assessment.Confidence = types.ConfidenceLow
@@ -300,10 +301,17 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		cancel()
 	}
-	if matched == nil && assessment.Delta.Kind == types.ChangeNone {
+	switch {
+	case matched == nil && unsure != "":
+		// A new tag is announced once, and the scan only follows the running
+		// tag, so an alert dropped here would not come back.
+		assessment.Level = max(assessment.Level, types.RiskReview)
 		assessment.Confidence = types.ConfidenceLow
-		assessment.Rationale = "No container on this host is known to run this image."
-	} else if assessment.Delta.Kind == types.ChangeNone && (current.Digest == "" || available.Digest == "") {
+		assessment.Rationale = "Cannot tell which container this image is an update for: " + unsure + "."
+	case matched == nil && assessment.Delta.Kind == types.ChangeNone:
+		assessment.Confidence = types.ConfidenceLow
+		assessment.Rationale = "No container on this host runs this image."
+	case assessment.Delta.Kind == types.ChangeNone && (current.Digest == "" || available.Digest == ""):
 		// Same tag and a digest missing on one side: the classifier compared
 		// tags only. "Already current" would be a guess.
 		assessment.Level = max(assessment.Level, types.RiskReview)
@@ -414,17 +422,18 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // findLocalContainer looks for a running container whose image reference
 // matches the webhook's. Returns nil if Docker is unavailable or no match
-// is found. The bool is true when the match came from the repository-level
-// fallback (no container runs the announced tag).
-func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Reference) (*docker.Container, bool) {
+// is found. newTag is true when the match came from the repository-level
+// fallback (no container runs the announced tag). unsure, set only without a
+// match, says why a container here may run the image all the same.
+func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Reference) (match *docker.Container, newTag bool, unsure string) {
 	if h.Docker == nil {
-		return nil, false
+		return nil, false, "bulwark has no access to Docker"
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	containers, err := h.Docker.ListContainers(ctx, false)
 	if err != nil {
-		return nil, false
+		return nil, false, "the containers on this host could not be listed"
 	}
 	wantFull := want.FullName()
 	wantTag := want.Tag
@@ -451,7 +460,7 @@ func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Refe
 		}
 		if got.Tag == wantTag {
 			c := c
-			return &c, false
+			return &c, false, ""
 		}
 		sameRepo = append(sameRepo, c)
 	}
@@ -462,7 +471,10 @@ func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Refe
 	// no reconcile, logged.
 	switch len(sameRepo) {
 	case 0:
-		return nil, false
+		if len(unreadable) > 0 {
+			return nil, false, "the image of these containers could not be read: " + strings.Join(unreadable, ", ")
+		}
+		return nil, false, ""
 	case 1:
 		if len(unreadable) > 0 {
 			logger := h.Logger
@@ -471,10 +483,10 @@ func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Refe
 			}
 			logger.Warn("diun: new tag not reconciled: the image of another container could not be read, so the match may be ambiguous",
 				"image", want.String(), "container", sameRepo[0].Name, "unreadable", strings.Join(unreadable, ","))
-			return nil, false
+			return nil, false, fmt.Sprintf("%s runs this repository, and the image of these containers could not be read: %s", sameRepo[0].Name, strings.Join(unreadable, ", "))
 		}
 		c := sameRepo[0]
-		return &c, true
+		return &c, true, ""
 	default:
 		names := make([]string, 0, len(sameRepo))
 		for _, c := range sameRepo {
@@ -486,7 +498,7 @@ func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Refe
 		}
 		logger.Warn("diun: new tag matches several containers running the same repository; not reconciling (ambiguous)",
 			"image", want.String(), "containers", strings.Join(names, ","))
-		return nil, false
+		return nil, false, "several containers run this repository: " + strings.Join(names, ", ")
 	}
 }
 
