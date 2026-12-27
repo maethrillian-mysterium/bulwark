@@ -220,6 +220,10 @@ const UnknownDigestReason = "The running image has no recorded registry digest f
 // scanOne is the per-container pipeline. Pre-network filtering happens first
 // so excluded containers don't burn network budget.
 func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
+	// A container whose tag has moved to a newer image is listed by bare
+	// image ID. Recover the reference first: the exclusion lists below match
+	// on it, and it names the tag to check.
+	c, refErr := docker.ResolveImageRef(ctx, s.Docker, c)
 	// Label trust boundary: inspect the running image first so bulwark.*
 	// labels its publisher baked in are dropped before anything reads them.
 	// Every downstream consumer (opt-out, risk, hooks, snapshot, the verify
@@ -367,6 +371,16 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			"container", c.Name, "problems", strings.Join(overrides.Problems, "; "))
 	}
 
+	if refErr != nil {
+		r.Err = refErr
+		return r
+	}
+	if docker.IsBareImageID(c.Image, c.ImageID) {
+		// Never look an ID up as if it were a Docker Hub repository.
+		r.Skipped = true
+		r.SkipReason = "container was created from an image ID; updates can't be detected without a tag"
+		return r
+	}
 	ref, err := registry.Parse(c.Image)
 	if err != nil || ref.Repository == "" {
 		r.Skipped = true

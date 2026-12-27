@@ -406,6 +406,10 @@ func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Refe
 		if c.Image == "" {
 			continue
 		}
+		c, err := docker.ResolveImageRef(ctx, h.Docker, c)
+		if err != nil || docker.IsBareImageID(c.Image, c.ImageID) {
+			continue // no reference to match
+		}
 		got, err := registry.Parse(c.Image)
 		if err != nil {
 			continue

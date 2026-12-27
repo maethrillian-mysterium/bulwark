@@ -614,3 +614,40 @@ func TestDIUN_DockerHubRunningDigestFound(t *testing.T) {
 		}
 	}
 }
+
+type inspectingDocker struct {
+	fakeDocker
+	refs map[string]string // container ID -> configured reference; absent = inspect fails
+}
+
+func (f *inspectingDocker) InspectContainer(_ context.Context, id string) (*docker.ContainerInspect, error) {
+	ref, ok := f.refs[id]
+	if !ok {
+		return nil, errors.New("inspect refused")
+	}
+	return &docker.ContainerInspect{ImageRef: ref}, nil
+}
+
+// A container whose tag moved is listed by bare image ID; the webhook must
+// still match it by the reference it was created from.
+func TestDIUN_MatchesContainerListedByImageID(t *testing.T) {
+	id := "sha256:" + strings.Repeat("ab", 32)
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = &inspectingDocker{refs: map[string]string{"c2": "python:3.12-alpine", "c3": id}, fakeDocker: fakeDocker{
+			containers: []docker.Container{
+				{ID: "c1", Name: "unreadable", Image: id, ImageID: id},
+				{ID: "c3", Name: "from-id", Image: id, ImageID: id},
+				{ID: "c2", Name: "monitor", Image: id, ImageID: id},
+			},
+			images: map[string]*docker.ImageInspect{id: {RepoDigests: []string{"python@sha256:old"}}},
+		}}
+	})
+	resp := postJSON(h, map[string]any{"image": "docker.io/library/python:3.12-alpine", "digest": "sha256:new"})
+	var body diunResponse
+	if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.ContainerName != "monitor" || body.Kind != "digest" {
+		t.Errorf("matched %q kind %q, want monitor with a digest change", body.ContainerName, body.Kind)
+	}
+}
