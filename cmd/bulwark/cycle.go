@@ -455,8 +455,11 @@ func notifierKind(n notifier.Notifier) string {
 // SSE toast: e.g. "3 pending (1 breaking, 2 review)" or
 // "no pending updates".
 func scanCompletionDetail(res scanCycleResult) string {
-	pending, breaking, review, safe := 0, 0, 0, 0
+	pending, breaking, review, safe, unknown := 0, 0, 0, 0, 0
 	for _, r := range res.Results {
+		if r.DigestUnknown() {
+			unknown++
+		}
 		if r.Skipped || r.Err != nil || !r.HasUpdate() || r.Assessment == nil {
 			continue
 		}
@@ -471,6 +474,9 @@ func scanCompletionDetail(res scanCycleResult) string {
 		}
 	}
 	if pending == 0 {
+		if unknown > 0 {
+			return fmt.Sprintf("no pending updates found, %d unknown", unknown)
+		}
 		return "no pending updates"
 	}
 	parts := []string{}

@@ -119,14 +119,14 @@ func cmdHistoryList(args []string, stdout, stderr io.Writer, deps historyDeps) e
 		return nil
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "STARTED\tID\tTOTAL\tPENDING\tBREAKING\tREVIEW\tSAFE\tSKIPPED\tERRORED")
+	fmt.Fprintln(tw, "STARTED\tID\tTOTAL\tPENDING\tBREAKING\tREVIEW\tSAFE\tSKIPPED\tERRORED\tUNKNOWN")
 	for _, s := range scans {
-		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
 			s.StartedAt.Local().Format(time.RFC3339),
 			s.ID,
 			s.Summary.Total, s.Summary.Pending,
 			s.Summary.Breaking, s.Summary.Review, s.Summary.Safe,
-			s.Summary.Skipped, s.Summary.Errored,
+			s.Summary.Skipped, s.Summary.Errored, s.Summary.Unknown,
 		)
 	}
 	return tw.Flush()

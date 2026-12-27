@@ -290,6 +290,13 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
+	if assessment.Delta.Kind == types.ChangeNone && (current.Digest == "" || available.Digest == "") {
+		// Same tag and a digest missing on one side: the classifier compared
+		// tags only. "Already current" would be a guess.
+		assessment.Level = max(assessment.Level, types.RiskReview)
+		assessment.Confidence = types.ConfidenceLow
+		assessment.Rationale = "The running or the announced image digest is unknown, so bulwark cannot tell whether this is an update."
+	}
 	if newTag && assessment.Level == types.RiskSafe {
 		// A tag nobody pinned yet is never SAFE: review until pinned.
 		assessment.Level = types.RiskReview
@@ -402,13 +409,18 @@ func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Refe
 	wantFull := want.FullName()
 	wantTag := want.Tag
 	var sameRepo []docker.Container
+	var unreadable []string
 	for _, c := range containers {
 		if c.Image == "" {
 			continue
 		}
 		c, err := docker.ResolveImageRef(ctx, h.Docker, c)
-		if err != nil || docker.IsBareImageID(c.Image, c.ImageID) {
-			continue // no reference to match
+		if err != nil {
+			unreadable = append(unreadable, c.Name) // could be running anything
+			continue
+		}
+		if docker.IsBareImageID(c.Image, c.ImageID) {
+			continue // created from an ID: no reference to match
 		}
 		got, err := registry.Parse(c.Image)
 		if err != nil {
@@ -432,6 +444,15 @@ func (h *DIUNHandler) findLocalContainer(ctx context.Context, want registry.Refe
 	case 0:
 		return nil, false
 	case 1:
+		if len(unreadable) > 0 {
+			logger := h.Logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Warn("diun: new tag not reconciled: the image of another container could not be read, so the match may be ambiguous",
+				"image", want.String(), "container", sameRepo[0].Name, "unreadable", strings.Join(unreadable, ","))
+			return nil, false
+		}
 		c := sameRepo[0]
 		return &c, true
 	default:

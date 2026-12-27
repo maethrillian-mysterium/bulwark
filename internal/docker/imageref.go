@@ -16,11 +16,11 @@ type ContainerInspector interface {
 
 var _ ContainerInspector = (*Client)(nil)
 
-var hexID = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
+var hexID = regexp.MustCompile(`^[0-9a-f]{4,64}$`)
 
 // IsBareImageID reports whether image is not a reference but the ID of the
-// image imageID: "sha256:<64 hex>", or that hex (shortened to no less than
-// the 12 digits the docker CLI prints) without the prefix.
+// image imageID: "sha256:<64 hex>", or a prefix of imageID's own hex as in
+// "docker run 5b0da975".
 func IsBareImageID(image, imageID string) bool {
 	id := strings.TrimPrefix(image, "sha256:")
 	if !hexID.MatchString(id) {

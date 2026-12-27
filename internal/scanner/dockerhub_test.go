@@ -2,10 +2,12 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/maethrillian-mysterium/bulwark/internal/docker"
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
 	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
@@ -81,6 +83,9 @@ func TestScan_MissingRunningDigestIsUnknown(t *testing.T) {
 		if r.Assessment == nil || r.Assessment.Level < types.RiskReview || !strings.Contains(r.Assessment.Rationale, "digest") {
 			t.Errorf("%s: assessment = %+v, want at least REVIEW with the reason", name, r.Assessment)
 		}
+		if r.Assessment != nil && r.Assessment.Confidence != types.ConfidenceLow {
+			t.Errorf("%s: confidence = %v, want low", name, r.Assessment.Confidence)
+		}
 	}
 	// Errors and skips have their own state.
 	if r := scanImage(t, "nginx:1.27.0", nil, nil); r.Err == nil || r.DigestUnknown() {
@@ -88,5 +93,61 @@ func TestScan_MissingRunningDigestIsUnknown(t *testing.T) {
 	}
 	if r := scanImage(t, "nginx@sha256:x", nil, nil); !r.Skipped || r.DigestUnknown() {
 		t.Errorf("digest pin: skipped=%v unknown=%v", r.Skipped, r.DigestUnknown())
+	}
+}
+
+type manifestRegistry struct {
+	fakeRegistry
+	known bool
+	err   error
+	asked string
+}
+
+func (m *manifestRegistry) HasManifest(_ context.Context, _ registry.Reference, digest string) (bool, error) {
+	m.asked = digest
+	return m.known, m.err
+}
+
+// The containerd store records a digest for a locally built or retagged image
+// too. Only an image the registry really served may be a SAFE rebuild.
+func TestScan_SafeNeedsRunningDigestKnownToRegistry(t *testing.T) {
+	const image = "linuxserver/bazarr:1.4.0"
+	for _, tc := range []struct {
+		name  string
+		known bool
+		err   error
+		want  types.RiskLevel
+	}{
+		{"pulled from the registry", true, nil, types.RiskSafe},
+		{"built locally or deleted upstream", false, nil, types.RiskReview},
+		{"registry cannot say", false, errors.New("429"), types.RiskReview},
+	} {
+		mr := &manifestRegistry{known: tc.known, err: tc.err}
+		mr.digests = map[string]string{"registry-1.docker.io/" + image: "sha256:new"}
+		s := newScanner(t, &fakeDocker{
+			containers: []docker.Container{{ID: "c1", Name: "app", Image: image, ImageID: "sha256:local", Labels: map[string]string{}}},
+			images:     map[string]*docker.ImageInspect{"sha256:local": {RepoDigests: []string{"linuxserver/bazarr@sha256:run"}}},
+		}, &mr.fakeRegistry, nil)
+		s.Registry = mr
+		res, err := s.Scan(context.Background(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := res[0]; !r.HasUpdate() || r.Assessment.Level != tc.want || mr.asked != "sha256:run" {
+			t.Errorf("%s: update=%v level=%v asked=%q, want update at %v", tc.name, r.HasUpdate(), r.Assessment.Level, mr.asked, tc.want)
+		}
+	}
+}
+
+// The digest a container is pinned to is what it runs, and it stays known
+// when the registry cannot be reached (erroredScanHold compares against it).
+func TestScan_PinnedDigestPreferredAndKeptOnError(t *testing.T) {
+	insp := &docker.ImageInspect{RepoDigests: []string{"nginx@sha256:aaa", "nginx@sha256:bbb"}}
+	const key = "registry-1.docker.io/library/nginx:1.27.0@sha256:bbb"
+	if r := scanImage(t, "nginx:1.27.0@sha256:bbb", insp, map[string]string{key: "sha256:new"}); r.LocalDigest != "sha256:bbb" {
+		t.Errorf("local digest = %s, want the pinned one", r.LocalDigest)
+	}
+	if r := scanImage(t, "nginx:1.27.0@sha256:bbb", insp, nil); r.Err == nil || r.LocalDigest != "sha256:bbb" {
+		t.Errorf("registry error: err=%v local=%q, want the running digest kept", r.Err, r.LocalDigest)
 	}
 }

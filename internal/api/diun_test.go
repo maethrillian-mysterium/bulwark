@@ -651,3 +651,47 @@ func TestDIUN_MatchesContainerListedByImageID(t *testing.T) {
 		t.Errorf("matched %q kind %q, want monitor with a digest change", body.ContainerName, body.Kind)
 	}
 }
+
+// "Already current" needs both digests.
+func TestDIUN_UnknownDigestIsNotCurrent(t *testing.T) {
+	for name, insp := range map[string]*docker.ImageInspect{"no digest": {}, "not inspectable": nil} {
+		rec := &recordingNotifier{name: "test", min: types.RiskSafe}
+		h := minimalHandler(t, func(h *DIUNHandler) {
+			h.Docker = &fakeDocker{
+				containers: []docker.Container{{ID: "c1", Name: "web", Image: "nginx:1.27.0", ImageID: "sha256:l1"}},
+				images:     map[string]*docker.ImageInspect{"sha256:l1": insp},
+			}
+			h.Notifier = notifier.NewDispatcher([]notifier.Notifier{rec}, nil, time.Second)
+		})
+		resp := postJSON(h, map[string]any{"image": "nginx:1.27.0", "digest": "sha256:new"})
+		var body diunResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Level != "review" || body.Confidence != "low" || !strings.Contains(body.Rationale, "unknown") {
+			t.Errorf("%s: level=%q confidence=%q rationale=%q", name, body.Level, body.Confidence, body.Rationale)
+		}
+	}
+}
+
+// A container that cannot be read may run the announced repository too, so a
+// new tag has no unambiguous match. An exact tag match still counts.
+func TestDIUN_UnreadableContainerMakesNewTagAmbiguous(t *testing.T) {
+	id := "sha256:" + strings.Repeat("cd", 32)
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = &inspectingDocker{fakeDocker: fakeDocker{containers: []docker.Container{
+			{ID: "x", Name: "unreadable", Image: id, ImageID: id},
+			{ID: "y", Name: "app", Image: "ghcr.io/acme/app:1.2.3"},
+		}}}
+	})
+	for tag, want := range map[string]bool{"1.2.4": false, "1.2.3": true} {
+		resp := postJSON(h, map[string]any{"image": "ghcr.io/acme/app:" + tag, "digest": "sha256:new"})
+		var body diunResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.ContainerMatched != want {
+			t.Errorf("tag %s: matched=%v, want %v", tag, body.ContainerMatched, want)
+		}
+	}
+}

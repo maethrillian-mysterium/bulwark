@@ -26,8 +26,8 @@ func TestIsBareImageID(t *testing.T) {
 		id: true, testImageHex: true, testImageHex[:12]: true, "sha256:" + testImageHex[:12]: true,
 		"sha256:" + strings.Repeat("a", 64): true,  // an ID, even if not this container's image
 		strings.Repeat("a", 12):             false, // a repository that merely looks like hex
-		testImageHex[:11]:                   false,
-		"busybox":                           false, "busybox@" + id: false, "python:3.12-alpine": false, "": false,
+		testImageHex[:4]:                    true, testImageHex[:3]: false, "cafe": false,
+		"busybox": false, "busybox@" + id: false, "python:3.12-alpine": false, "": false,
 	} {
 		if got := IsBareImageID(image, id); got != want {
 			t.Errorf("IsBareImageID(%q) = %v, want %v", image, got, want)

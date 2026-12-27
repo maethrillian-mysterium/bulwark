@@ -1,6 +1,11 @@
 package docker
 
-import "testing"
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 // Docker records the same repository under different names depending on how it
 // was pulled, and strips Docker Hub's host and "library/" prefix altogether.
@@ -73,5 +78,23 @@ func TestDigestFor_DescriptorFallback(t *testing.T) {
 	i.RepoDigests = []string{"quay.io/other/app@sha256:q"}
 	if got := i.DigestFor("busybox"); got != "" {
 		t.Errorf("got %q, want empty: the image is recorded under another repository", got)
+	}
+}
+
+// The wire shape of a containerd-store inspect after the tag moved on
+// (Docker 29.10): no RepoDigests, the digest only in Descriptor.
+func TestInspectImage_DecodesDescriptor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"Id":"sha256:de0e","RepoTags":[],"RepoDigests":[],
+			"Descriptor":{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:de0e","size":8084}}`))
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, HTTPClient: srv.Client()}
+	got, err := c.InspectImage(context.Background(), "sha256:de0e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := got.DigestFor("alpine"); d != "sha256:de0e" {
+		t.Errorf("DigestFor = %q, want the descriptor digest", d)
 	}
 }

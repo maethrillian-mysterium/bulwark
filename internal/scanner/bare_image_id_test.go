@@ -48,8 +48,8 @@ func TestScan_BareImageID(t *testing.T) {
 	}
 
 	r, fr := scanBareID(t, bareID, nil, nil)
-	if !r.Skipped || fr.calls != 0 {
-		t.Errorf("created from an ID: skipped=%v registry calls=%d, want a skip without a lookup", r.Skipped, fr.calls)
+	if r.Err == nil || r.Skipped || fr.calls != 0 {
+		t.Errorf("created from an ID: err=%v skipped=%v registry calls=%d, want an error without a lookup", r.Err, r.Skipped, fr.calls)
 	}
 
 	// A failed inspect is an error (held from memory), not a skip: a skipped
