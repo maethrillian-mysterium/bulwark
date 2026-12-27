@@ -5,6 +5,31 @@ All notable changes to Bulwark are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Release candidates are tagged
 `vX.Y.Z-rc.N`.
 
+## [1.0.0-rc.4] - Unreleased
+
+### Changed
+
+- More than five waiting updates in one scan arrive as one list per channel
+  instead of one message each. Failures, holds and applied updates still arrive
+  on their own. The generic webhooks are not grouped.
+- An update whose running image the registry does not know, such as a local
+  build, is REVIEW and never SAFE.
+
+### Fixed
+
+- Updates of Docker Hub images are detected. Every earlier build reported "no
+  update" for most of them.
+- When Docker does not record which registry version a container runs, the
+  result is `UNKNOWN` instead of "no update": in the scan output, the history,
+  the dashboard, the API (`update_unknown`) and the log.
+- A container whose tag has moved to another image, which Docker then lists by
+  image ID, is checked under its original name instead of failing with a
+  registry error.
+- An alert that a channel failed to deliver is no longer recorded as sent. The
+  next scan retries it on that channel only.
+- An empty `approvals.json` is treated as damage and holds every update.
+  Before, it was read as "no decisions", which dropped earlier rejections.
+
 ## [1.0.0-rc.3] - Unreleased
 
 ### Changed
