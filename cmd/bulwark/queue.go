@@ -129,6 +129,14 @@ func cmdQueueList(args []string, stdout, stderr io.Writer, deps queueDeps) error
 		return err
 	}
 
+	// A container the latest scan could not check may have an update that is
+	// not listed. stderr, so that --json stays an array.
+	if scans, err := st.ListScans(1); err == nil && len(scans) == 1 {
+		if n := scans[0].Summary.Errored + scans[0].Summary.Unknown; n > 0 {
+			fmt.Fprintf(stderr, "note: the latest scan could not check %d container(s), so an update of theirs may be missing here; see \"bulwark history\".\n", n)
+		}
+	}
+
 	if *jsonOut {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")

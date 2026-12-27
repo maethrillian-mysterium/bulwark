@@ -452,10 +452,13 @@ func notifierKind(n notifier.Notifier) string {
 
 // scanCompletionDetail summarises the cycle's outcome as a one-line
 // SSE toast: e.g. "3 pending (1 breaking, 2 review)" or
-// "no pending updates".
+// "no pending updates". Failed checks are named: they may hide an update.
 func scanCompletionDetail(res scanCycleResult) string {
-	pending, breaking, review, safe, unknown := 0, 0, 0, 0, 0
+	pending, breaking, review, safe, unknown, failed := 0, 0, 0, 0, 0, 0
 	for _, r := range res.Results {
+		if r.Err != nil && !r.Skipped {
+			failed++
+		}
 		if r.DigestUnknown() {
 			unknown++
 		}
@@ -472,9 +475,16 @@ func scanCompletionDetail(res scanCycleResult) string {
 			safe++
 		}
 	}
+	open := ""
+	if unknown > 0 {
+		open += fmt.Sprintf(", %d unknown", unknown)
+	}
+	if failed > 0 {
+		open += fmt.Sprintf(", %d could not be checked", failed)
+	}
 	if pending == 0 {
-		if unknown > 0 {
-			return fmt.Sprintf("no pending updates found, %d unknown", unknown)
+		if open != "" {
+			return "no pending updates found" + open
 		}
 		return "no pending updates"
 	}
@@ -489,9 +499,9 @@ func scanCompletionDetail(res scanCycleResult) string {
 		parts = append(parts, fmt.Sprintf("%d safe", safe))
 	}
 	if len(parts) == 0 {
-		return fmt.Sprintf("%d pending", pending)
+		return fmt.Sprintf("%d pending", pending) + open
 	}
-	return fmt.Sprintf("%d pending (%s)", pending, strings.Join(parts, ", "))
+	return fmt.Sprintf("%d pending (%s)", pending, strings.Join(parts, ", ")) + open
 }
 
 // filterUrgentSafe returns the subset of results that are SAFE-classified and
