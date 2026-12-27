@@ -366,7 +366,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 // classification, per-container scan errors, notification failures and the
 // duration. Counts only, never registry error text or channel names.
 func scanAuditDetail(res scanCycleResult) string {
-	var scanned, skipped, errored, pending, breaking, review, safe int
+	var scanned, skipped, errored, unknown, pending, breaking, review, safe int
 	for _, r := range res.Results {
 		switch {
 		case r.Skipped:
@@ -377,6 +377,9 @@ func scanAuditDetail(res scanCycleResult) string {
 			continue
 		}
 		scanned++
+		if r.DigestUnknown() {
+			unknown++
+		}
 		if !r.HasUpdate() || r.Assessment == nil {
 			continue
 		}
@@ -396,8 +399,8 @@ func scanAuditDetail(res scanCycleResult) string {
 			dispatchErrs++
 		}
 	}
-	return fmt.Sprintf("errored=%t containers=%d scanned=%d skipped=%d scan_errors=%d pending=%d breaking=%d review=%d safe=%d dispatch_errors=%d duration_ms=%d",
-		errored > 0 || res.RecordErr != nil, len(res.Results), scanned, skipped, errored, pending, breaking, review, safe, dispatchErrs,
+	return fmt.Sprintf("errored=%t containers=%d scanned=%d skipped=%d scan_errors=%d unknown=%d pending=%d breaking=%d review=%d safe=%d dispatch_errors=%d duration_ms=%d",
+		errored > 0 || res.RecordErr != nil, len(res.Results), scanned, skipped, errored, unknown, pending, breaking, review, safe, dispatchErrs,
 		res.FinishedAt.Sub(res.StartedAt).Milliseconds())
 }
 

@@ -11,6 +11,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/maethrillian-mysterium/bulwark/internal/scanner"
 	"github.com/maethrillian-mysterium/bulwark/internal/store"
 )
 
@@ -175,10 +176,10 @@ func cmdHistoryShow(args []string, stdout, stderr io.Writer, deps historyDeps) e
 	if rec.Host != "" {
 		fmt.Fprintf(stdout, "  host:     %s\n", rec.Host)
 	}
-	fmt.Fprintf(stdout, "  summary:  %d total, %d pending (%d breaking / %d review / %d safe), %d skipped, %d errored\n\n",
+	fmt.Fprintf(stdout, "  summary:  %d total, %d pending (%d breaking / %d review / %d safe), %d skipped, %d errored, %d unknown\n\n",
 		rec.Summary.Total, rec.Summary.Pending,
 		rec.Summary.Breaking, rec.Summary.Review, rec.Summary.Safe,
-		rec.Summary.Skipped, rec.Summary.Errored,
+		rec.Summary.Skipped, rec.Summary.Errored, rec.Summary.Unknown,
 	)
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "CONTAINER\tIMAGE\tSTATUS\tDETAIL")
@@ -195,6 +196,8 @@ func historyStatusFor(r store.ScanResultRecord) (string, string) {
 		return "ERROR", r.Error
 	case r.Skipped:
 		return "SKIPPED", r.SkipReason
+	case r.DigestUnknown():
+		return "UNKNOWN", scanner.UnknownDigestReason
 	case !r.UpdateAvailable:
 		return "current", "no digest movement"
 	}

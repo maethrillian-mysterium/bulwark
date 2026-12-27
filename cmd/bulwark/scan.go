@@ -668,6 +668,9 @@ func buildScanRecord(results []scanner.Result, dispatch []notifier.DispatchResul
 			rr.Rationale = r.Assessment.Rationale
 			rr.ReleaseURL = r.Assessment.ReleaseURL
 			rr.Security = r.Assessment.Security
+			if r.DigestUnknown() {
+				rec.Summary.Unknown++
+			}
 			if rr.UpdateAvailable {
 				rec.Summary.Pending++
 				switch r.Assessment.Level {
@@ -694,6 +697,7 @@ type jsonResult struct {
 	Skipped         bool     `json:"skipped"`
 	SkipReason      string   `json:"skip_reason,omitempty"`
 	UpdateAvailable bool     `json:"update_available"`
+	UpdateUnknown   bool     `json:"update_unknown,omitempty"` // no running digest: update_available=false is not a verdict
 	LocalDigest     string   `json:"local_digest,omitempty"`
 	RegistryDigest  string   `json:"registry_digest,omitempty"`
 	Level           string   `json:"level,omitempty"`
@@ -718,6 +722,7 @@ func writeScanJSON(w io.Writer, results []scanner.Result, dispatch []notifier.Di
 			Skipped:         r.Skipped,
 			SkipReason:      r.SkipReason,
 			UpdateAvailable: r.HasUpdate(),
+			UpdateUnknown:   r.DigestUnknown(),
 			LocalDigest:     r.LocalDigest,
 			RegistryDigest:  r.RegistryDigest,
 			NotesSource:     r.NotesSource,
@@ -801,7 +806,7 @@ func writeScanText(w io.Writer, results []scanner.Result, color bool) error {
 		}
 	}
 
-	// Sort: errors first, then breaking, review, safe, no-update, skipped — so
+	// Sort: errors first, then breaking, review, safe, unknown, no-update, skipped — so
 	// the most actionable items are at the top of the list.
 	sorted := append([]scanner.Result(nil), results...)
 	sort.SliceStable(sorted, func(i, j int) bool {
@@ -820,6 +825,8 @@ func writeScanText(w io.Writer, results []scanner.Result, color bool) error {
 			fmt.Fprintf(w, "    %sERROR%s  %s\n", c.red, c.reset, r.Err.Error())
 		case r.Skipped:
 			fmt.Fprintf(w, "    %sSKIPPED%s  %s\n", c.dim, c.reset, r.SkipReason)
+		case r.DigestUnknown():
+			fmt.Fprintf(w, "    %sUNKNOWN%s  %s\n", c.yellow, c.reset, scanner.UnknownDigestReason)
 		case !r.HasUpdate():
 			fmt.Fprintf(w, "    %sno update%s  digest %s\n", c.dim, c.reset, shortDigest(r.RegistryDigest))
 		default:
@@ -845,13 +852,15 @@ func writeScanText(w io.Writer, results []scanner.Result, color bool) error {
 	}
 
 	// Summary line.
-	pending, breaking, review, safe, skipped, errored := 0, 0, 0, 0, 0, 0
+	pending, breaking, review, safe, skipped, errored, unknown := 0, 0, 0, 0, 0, 0, 0
 	for _, r := range results {
 		switch {
 		case r.Err != nil:
 			errored++
 		case r.Skipped:
 			skipped++
+		case r.DigestUnknown():
+			unknown++
 		case !r.HasUpdate():
 			// nothing
 		default:
@@ -866,8 +875,8 @@ func writeScanText(w io.Writer, results []scanner.Result, color bool) error {
 			}
 		}
 	}
-	fmt.Fprintf(w, "%d update(s) pending: %d breaking, %d review, %d safe.  %d skipped, %d error.\n",
-		pending, breaking, review, safe, skipped, errored)
+	fmt.Fprintf(w, "%d update(s) pending: %d breaking, %d review, %d safe.  %d skipped, %d error, %d unknown.\n",
+		pending, breaking, review, safe, skipped, errored, unknown)
 	return nil
 }
 
@@ -877,6 +886,8 @@ func scanRank(r scanner.Result) int {
 		return 0
 	case r.Skipped:
 		return 6
+	case r.DigestUnknown():
+		return 4
 	case !r.HasUpdate():
 		return 5
 	}

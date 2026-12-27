@@ -127,6 +127,33 @@ func TestStateAPI_ListContainers(t *testing.T) {
 	}
 }
 
+// The dashboard must be able to tell "up to date" from "could not be judged".
+func TestStateAPI_ListContainers_UnknownAndError(t *testing.T) {
+	h, st := newStateHandlerWithStore(t)
+	if _, err := st.RecordScan(store.ScanRecord{Results: []store.ScanResultRecord{
+		{ContainerName: "a", LocalDigest: "sha256:x", RegistryDigest: "sha256:x"},
+		{ContainerName: "b", RegistryDigest: "sha256:x"},
+		{ContainerName: "c", Error: "registry resolve: 401"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.listContainers(rec, nil)
+	var rows []containerView
+	if err := json.NewDecoder(rec.Body).Decode(&rows); err != nil || len(rows) != 3 {
+		t.Fatalf("rows = %+v, err %v", rows, err)
+	}
+	if rows[0].UpdateUnknown || rows[0].Error != "" {
+		t.Errorf("current: %+v", rows[0])
+	}
+	if !rows[1].UpdateUnknown {
+		t.Errorf("missing running digest: %+v, want update_unknown", rows[1])
+	}
+	if rows[2].Error == "" || rows[2].UpdateUnknown {
+		t.Errorf("errored: %+v, want error set", rows[2])
+	}
+}
+
 func TestStateAPI_ListContainers_NoScansYet(t *testing.T) {
 	h, _ := newStateHandlerWithStore(t)
 	mux := http.NewServeMux()

@@ -586,3 +586,31 @@ func TestDIUN_DigestOnlyRunningRefIsNewTag(t *testing.T) {
 		t.Fatalf("reconcile must see NewTag=true, got %+v", fr.got)
 	}
 }
+
+// Docker records Docker Hub images without the host and "library/" prefix, and
+// may record several digests of one repository.
+func TestDIUN_DockerHubRunningDigestFound(t *testing.T) {
+	for _, tc := range []struct{ announced, wantLocal, wantKind string }{
+		{"sha256:new", "sha256:aaa", "digest"},
+		{"sha256:bbb", "sha256:bbb", "none"},
+	} {
+		rec := &recordingNotifier{name: "test", min: types.RiskSafe}
+		h := minimalHandler(t, func(h *DIUNHandler) {
+			h.Docker = &fakeDocker{
+				containers: []docker.Container{{ID: "c1", Name: "web", Image: "nginx:1.27.0", ImageID: "sha256:l1"}},
+				images: map[string]*docker.ImageInspect{
+					"sha256:l1": {RepoDigests: []string{"nginx@sha256:aaa", "nginx@sha256:bbb"}},
+				},
+			}
+			h.Notifier = notifier.NewDispatcher([]notifier.Notifier{rec}, nil, time.Second)
+		})
+		resp := postJSON(h, map[string]any{"image": "docker.io/library/nginx:1.27.0", "digest": tc.announced})
+		var body diunResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Kind != tc.wantKind || len(rec.got) != 1 || rec.got[0].LocalDigest != tc.wantLocal {
+			t.Errorf("announced %s: kind=%q events=%+v, want kind %q local %s", tc.announced, body.Kind, rec.got, tc.wantKind, tc.wantLocal)
+		}
+	}
+}

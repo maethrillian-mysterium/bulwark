@@ -240,6 +240,7 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	current := types.ImageInfo{Repository: ref.FullName(), Tag: ref.Tag}
 	available := types.ImageInfo{Repository: ref.FullName(), Tag: ref.Tag, Digest: payload.Digest}
 
+	var running *docker.ImageInspect
 	matched, newTag := h.findLocalContainer(r.Context(), ref)
 	// newTag: matched through the repository-level fallback (no container runs
 	// the announced tag), including a digest-only running reference.
@@ -253,8 +254,8 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			current.Tag = got.Tag
 		}
 		if h.Docker != nil && matched.ImageID != "" {
-			if insp, err := h.Docker.InspectImage(r.Context(), matched.ImageID); err == nil && insp != nil {
-				current.Digest = insp.DigestFor(ref.FullName())
+			if insp, err := h.Docker.InspectImage(r.Context(), matched.ImageID); err == nil {
+				running = insp
 			}
 		}
 	}
@@ -274,6 +275,10 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cancel()
 		}
 	}
+
+	// The running image may record several digests of this repository; if the
+	// announced one is among them, that is what runs.
+	current.Digest = running.DigestFor(ref.FullName(), available.Digest)
 
 	if h.Classifier == nil {
 		writeJSON(w, http.StatusOK, resp)

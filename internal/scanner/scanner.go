@@ -140,6 +140,13 @@ func (r Result) HasUpdate() bool {
 	return r.LocalDigest != "" && r.RegistryDigest != "" && r.LocalDigest != r.RegistryDigest
 }
 
+// DigestUnknown reports whether the scan ran without an error but could not
+// learn the running (or registry) digest, so it cannot tell whether an update
+// exists. HasUpdate is false then, and must not be shown as "no update".
+func (r Result) DigestUnknown() bool {
+	return !r.Skipped && r.Err == nil && (r.LocalDigest == "" || r.RegistryDigest == "")
+}
+
 // Scan iterates the host's containers in parallel and returns per-container
 // results. The slice order is stable (sorted by container name) so output is
 // deterministic across runs.
@@ -204,6 +211,11 @@ const restartingSkipReason = "container is restarting (crash loop); skipped beca
 func (r Result) SkippedRestarting() bool {
 	return r.Skipped && r.SkipReason == restartingSkipReason
 }
+
+// UnknownDigestReason explains a DigestUnknown result to the operator.
+const UnknownDigestReason = "The running image has no recorded registry digest for this repository (it was built locally, " +
+	"loaded from a file, retagged from another repository, or could not be inspected), so bulwark cannot tell whether an update exists. " +
+	"Pull the image and recreate the container to fix this."
 
 // scanOne is the per-container pipeline. Pre-network filtering happens first
 // so excluded containers don't burn network budget.
@@ -368,15 +380,9 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	}
 	r.Reference = ref
 
-	// Discover the digest of what's currently running. Two sources, in order:
-	//   1. RepoDigests on the local image (the digest the daemon recorded when it
-	//      pulled this tag). Most accurate.
-	//   2. The container's local ImageID as a fallback. Not the registry digest,
-	//      but lets us at least detect a *change* relative to a freshly-resolved
-	//      registry digest if RepoDigests is missing.
-	if insp != nil {
-		r.LocalDigest = insp.DigestFor(ref.FullName())
-	}
+	// Discover the digest of what's currently running, as the daemon recorded
+	// it. A digest the container itself is pinned to wins over the others.
+	r.LocalDigest = insp.DigestFor(ref.FullName(), ref.Digest)
 
 	regDigest, err := s.Registry.Resolve(ctx, ref)
 	if err != nil {
@@ -384,6 +390,9 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		return r
 	}
 	r.RegistryDigest = regDigest
+	// The running image may record several digests of this repository; if the
+	// registry's current one is among them, that is what runs (see DigestFor).
+	r.LocalDigest = insp.DigestFor(ref.FullName(), regDigest, ref.Digest)
 
 	// Build the inputs to the classifier. The current ImageInfo carries the
 	// digest the local daemon has; the available ImageInfo carries the digest
@@ -412,6 +421,17 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	if err != nil {
 		r.Err = fmt.Errorf("classify: %w", err)
 		return r
+	}
+
+	if r.DigestUnknown() {
+		// Without the running digest the classifier compares tags only and
+		// finds nothing to report. That is not a verdict: say so.
+		if assessment.Level < types.RiskReview {
+			assessment.Level = types.RiskReview
+		}
+		assessment.Confidence = types.ConfidenceLow
+		assessment.Rationale = UnknownDigestReason
+		s.logger().Warn("scan: cannot tell whether an update exists", "container", c.Name, "image", c.Image, "reason", UnknownDigestReason)
 	}
 
 	// Stack-level YAML override applies first, then the per-container YAML

@@ -97,6 +97,9 @@ Try a public image (e.g. `nginx:1.25` against `nginx:1.26`).
 - Lists every running container, sorted by risk severity.
 - For containers Bulwark can map (most of `lscr.io/linuxserver/*` and
   `ghcr.io/*`), the column shows level + version delta.
+- `UNKNOWN` means bulwark could not learn the running image's registry digest
+  (for example a locally built image), so it cannot tell whether an update
+  exists. It is not the same as `no update`.
 - A summary line at the bottom: `N update(s) pending: …`.
 
 If you see "docker: socket not found", you're running outside of a host
