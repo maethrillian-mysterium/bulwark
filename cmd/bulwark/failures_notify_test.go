@@ -29,7 +29,7 @@ func TestFilterByDedup_RollbackAfterAvailableSameDigestIsDelivered(t *testing.T)
 	st := openFailureStore(t)
 	now := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
 	avail := notifier.Event{Container: "web", ContainerID: "c1", RegistryDigest: "sha256:new", Risk: types.RiskSafe, Action: types.ActionNeedsReview}
-	markSentEvents(st, []notifier.Event{avail}, []notifier.DispatchResult{{Notifier: "n", Sent: 1}}, now, failureTestLogger())
+	markSentEvents(st, []notifier.Event{avail}, []notifier.DispatchResult{{Notifier: "n", Sent: 1, Delivered: []int{0}}}, now, failureTestLogger(), nil)
 
 	// Sanity: the same "available" event is still deduped.
 	kept, silenced := filterByDedup(st, []notifier.Event{avail}, false, now.Add(time.Hour), 24*time.Hour, failureTestLogger())
@@ -54,7 +54,7 @@ func TestFilterByDedup_RepeatedFailuresEachNotify(t *testing.T) {
 		if len(kept) != 1 {
 			t.Fatalf("cycle %d: failure was silenced", i)
 		}
-		markSentEvents(st, kept, []notifier.DispatchResult{{Notifier: "n", Sent: 1}}, now, failureTestLogger())
+		markSentEvents(st, kept, []notifier.DispatchResult{{Notifier: "n", Sent: 1, Delivered: []int{0}}}, now, failureTestLogger(), nil)
 	}
 }
 
@@ -152,9 +152,9 @@ func TestFilterByDedup_TrustGateBlock(t *testing.T) {
 	st := openFailureStore(t)
 	now := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
 	ttl := 24 * time.Hour
-	sent := []notifier.DispatchResult{{Notifier: "n", Sent: 1}}
+	sent := []notifier.DispatchResult{{Notifier: "n", Sent: 1, Delivered: []int{0}}}
 	avail := notifier.Event{Container: "web", ContainerID: "c1", RegistryDigest: "sha256:new", Risk: types.RiskSafe, Action: types.ActionNeedsReview}
-	markSentEvents(st, []notifier.Event{avail}, sent, now, failureTestLogger())
+	markSentEvents(st, []notifier.Event{avail}, sent, now, failureTestLogger(), nil)
 
 	blk := avail
 	blk.Action = types.ActionBlocked
@@ -162,7 +162,7 @@ func TestFilterByDedup_TrustGateBlock(t *testing.T) {
 	if len(kept) != 1 {
 		t.Fatal("first block after an available record must be delivered")
 	}
-	markSentEvents(st, kept, sent, now.Add(time.Hour), failureTestLogger())
+	markSentEvents(st, kept, sent, now.Add(time.Hour), failureTestLogger(), nil)
 	kept, silenced := filterByDedup(st, []notifier.Event{blk}, false, now.Add(2*time.Hour), ttl, failureTestLogger())
 	if len(kept) != 0 || silenced != 1 {
 		t.Fatalf("repeat block within TTL: kept=%d silenced=%d", len(kept), silenced)
@@ -205,9 +205,9 @@ func TestFilterByDedup_AppliedAfterReviewSameDigestIsDelivered(t *testing.T) {
 	st := openFailureStore(t)
 	now := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
 	ttl := 24 * time.Hour
-	sent := []notifier.DispatchResult{{Notifier: "n", Sent: 1}}
+	sent := []notifier.DispatchResult{{Notifier: "n", Sent: 1, Delivered: []int{0}}}
 	review := notifier.Event{Container: "web", ContainerID: "c1", RegistryDigest: "sha256:new", Risk: types.RiskReview, Action: types.ActionNeedsReview}
-	markSentEvents(st, []notifier.Event{review}, sent, now, failureTestLogger())
+	markSentEvents(st, []notifier.Event{review}, sent, now, failureTestLogger(), nil)
 
 	applied := review
 	applied.Action = types.ActionAutoUpdated
@@ -218,5 +218,68 @@ func TestFilterByDedup_AppliedAfterReviewSameDigestIsDelivered(t *testing.T) {
 	kept, silenced = filterByDedup(st, []notifier.Event{applied}, false, now.Add(time.Hour), ttl, failureTestLogger())
 	if len(kept) != 1 || silenced != 0 {
 		t.Fatalf("applied: kept=%d silenced=%d, want 1/0", len(kept), silenced)
+	}
+}
+
+// An alert that one channel missed is recorded as missing there and retried on
+// that channel alone until it arrives. One that no channel delivered is not
+// recorded at all.
+func TestDedup_RetriesOnlyTheChannelThatMissedTheAlert(t *testing.T) {
+	st := openFailureStore(t)
+	now := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
+	ttl := 24 * time.Hour
+	log := failureTestLogger()
+	events := []notifier.Event{
+		{Container: "web", ContainerID: "c1", RegistryDigest: "sha256:a", Risk: types.RiskReview, Action: types.ActionNeedsReview},
+		{Container: "db", ContainerID: "c2", RegistryDigest: "sha256:b", Risk: types.RiskReview, Action: types.ActionNeedsReview},
+		{Container: "lost", ContainerID: "c3", RegistryDigest: "sha256:c", Risk: types.RiskReview, Action: types.ActionNeedsReview},
+	}
+	markSentEvents(st, events, []notifier.DispatchResult{
+		{Notifier: "push", Delivered: []int{0, 1}, Undelivered: []int{2}},
+		{Notifier: "email", Delivered: []int{0}, Undelivered: []int{1, 2}},
+	}, now, log, nil)
+
+	for i := 1; i <= 2; i++ { // the retry fails once, too
+		kept, silenced := filterByDedup(st, events, false, now.Add(time.Duration(i)*time.Hour), ttl, log)
+		if len(kept) != 2 || silenced != 1 {
+			t.Fatalf("scan %d: kept=%d silenced=%d, want 2/1", i, len(kept), silenced)
+		}
+		if kept[0].Container != "db" || len(kept[0].OnlyChannels) != 1 || kept[0].OnlyChannels[0] != "email" {
+			t.Errorf("scan %d: db must be retried by email only: %+v", i, kept[0])
+		}
+		if kept[1].Container != "lost" || len(kept[1].OnlyChannels) != 0 {
+			t.Errorf("scan %d: lost must go to every channel: %+v", i, kept[1])
+		}
+		markSentEvents(st, kept, []notifier.DispatchResult{{Notifier: "push", Undelivered: []int{1}}, {Notifier: "email", Undelivered: []int{0, 1}}}, now.Add(time.Duration(i)*time.Hour), log, nil)
+	}
+
+	at := now.Add(3 * time.Hour)
+	kept, _ := filterByDedup(st, events, false, at, ttl, log)
+	markSentEvents(st, kept, []notifier.DispatchResult{{Notifier: "push", Delivered: []int{1}}, {Notifier: "email", Delivered: []int{0, 1}}}, at, log, nil)
+	if kept, _ := filterByDedup(st, events, false, at.Add(time.Hour), ttl, log); len(kept) != 0 {
+		t.Fatalf("everything arrived, yet %d events are sent again", len(kept))
+	}
+	// The retry did not delay the daily reminder of the channel that was fine.
+	kept, _ = filterByDedup(st, events, false, now.Add(ttl+time.Minute), ttl, log)
+	if len(kept) != 2 || len(kept[1].OnlyChannels) != 0 {
+		t.Fatalf("reminder: %+v", kept)
+	}
+}
+
+// An interrupted update is left unrecorded, and the events after it keep their
+// own delivery result.
+func TestMarkSentEvents_SkipKeepsIndexesAligned(t *testing.T) {
+	st := openFailureStore(t)
+	now := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
+	events := []notifier.Event{
+		{Container: "cut", ContainerID: "c1", RegistryDigest: "sha256:a", Risk: types.RiskReview, Action: types.ActionNeedsReview},
+		{Container: "lost", ContainerID: "c2", RegistryDigest: "sha256:b", Risk: types.RiskReview, Action: types.ActionNeedsReview},
+		{Container: "ok", ContainerID: "c3", RegistryDigest: "sha256:c", Risk: types.RiskReview, Action: types.ActionNeedsReview},
+	}
+	markSentEvents(st, events, []notifier.DispatchResult{{Notifier: "n", Delivered: []int{0, 2}, Undelivered: []int{1}}},
+		now, failureTestLogger(), interrupted(map[string]applyOutcome{"cut": {Interrupted: true}}))
+	kept, _ := filterByDedup(st, events, false, now.Add(time.Hour), 24*time.Hour, failureTestLogger())
+	if len(kept) != 2 || kept[0].Container != "cut" || kept[1].Container != "lost" {
+		t.Fatalf("kept %+v, want cut and lost", kept)
 	}
 }

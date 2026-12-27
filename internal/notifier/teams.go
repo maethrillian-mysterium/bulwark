@@ -6,14 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
 
 // TeamsNotifier delivers events to a Microsoft Teams Incoming Webhook
-// using the Adaptive Card v1.4 payload format. Each Notify call sends one
-// HTTP POST containing every event in the batch as separate cards (Teams
+// using the Adaptive Card v1.4 payload format. Each HTTP POST carries up to
+// HTTP POST with up to teamsMaxCards events as separate cards (Teams
 // renders multiple cards in a single attachment array nicely).
 //
 // Threat model is the same as Slack/Discord: the webhook URL is the only
@@ -48,18 +49,53 @@ func NewTeams(webhookURL string, min types.RiskLevel, name string) (*TeamsNotifi
 func (t *TeamsNotifier) Name() string              { return t.channelName }
 func (t *TeamsNotifier) MinLevel() types.RiskLevel { return t.Min }
 
-// Notify renders every event as its own Adaptive Card attachment and
-// POSTs them in a single message. Teams Incoming Webhooks accept up to
-// ~25 KB per request; cards are bounded by Bulwark's batch size so this
-// is comfortable in practice.
+// A Teams webhook refuses a request over about 25 KB.
+const (
+	teamsMaxCards = 10
+	teamsMaxText  = 3900
+)
+
+// Notify renders every event as its own Adaptive Card, up to teamsMaxCards in
+// one request. Many waiting updates are sent as one card with a list instead
+// (see planMessages).
 func (t *TeamsNotifier) Notify(ctx context.Context, events []Event) error {
-	if len(events) == 0 {
-		return nil
+	return sendCards(events, teamsMaxCards, teamsMaxText,
+		func(batch []Event) error {
+			attachments := make([]map[string]any, 0, len(batch))
+			for _, e := range batch {
+				attachments = append(attachments, teamsAttachment(e))
+			}
+			return t.post(ctx, attachments)
+		},
+		func(m message) error {
+			return t.post(ctx, []map[string]any{teamsGroupAttachment(m)})
+		})
+}
+
+// teamsGroupAttachment is a card with one line per update. Teams joins the
+// lines of a TextBlock, so each gets its own.
+func teamsGroupAttachment(m message) map[string]any {
+	body := []map[string]any{{
+		"type": "TextBlock", "size": "Medium", "weight": "Bolder",
+		"text": m.Title, "color": teamsColor(m.Event.Risk), "wrap": true,
+	}}
+	for _, line := range strings.Split(m.Body, "\n") {
+		if line != "" {
+			body = append(body, map[string]any{"type": "TextBlock", "text": line, "wrap": true, "spacing": "None"})
+		}
 	}
-	attachments := make([]map[string]any, 0, len(events))
-	for _, e := range events {
-		attachments = append(attachments, teamsAttachment(e))
+	return map[string]any{
+		"contentType": "application/vnd.microsoft.card.adaptive",
+		"content": map[string]any{
+			"type":    "AdaptiveCard",
+			"$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+			"version": "1.4",
+			"body":    body,
+		},
 	}
+}
+
+func (t *TeamsNotifier) post(ctx context.Context, attachments []map[string]any) error {
 	payload := map[string]any{
 		"type":        "message",
 		"attachments": attachments,

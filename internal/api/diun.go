@@ -344,7 +344,11 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		results := h.Notifier.Dispatch(r.Context(), []notifier.Event{evt})
 		anyOK := false
+		var missed []string // retried by the next scan, see NotificationRecord
 		for _, r := range results {
+			if len(r.Undelivered) > 0 {
+				missed = append(missed, r.Notifier)
+			}
 			if r.Ok() && r.Sent > 0 {
 				anyOK = true
 				resp.Notifications += r.Sent
@@ -355,6 +359,7 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				ContainerName: evt.Container,
 				Image:         evt.Image,
 				Level:         evt.Risk,
+				Undelivered:   missed,
 			}
 			if err := h.Store.MarkNotified(dedupKey, meta, now()); err != nil {
 				logger.Warn("api: could not mark notification as sent", "err", err)

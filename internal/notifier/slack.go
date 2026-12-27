@@ -53,9 +53,34 @@ func NewSlack(webhookURL, channelOverride string, min types.RiskLevel, name stri
 func (s *SlackNotifier) Name() string              { return s.channelName }
 func (s *SlackNotifier) MinLevel() types.RiskLevel { return s.Min }
 
-// Notify renders events as a single Block Kit message and POSTs it.
+// Slack refuses a message with more than 50 blocks (an event takes up to 4,
+// plus the header) or a text over 3000 characters.
+const (
+	slackMaxEvents = 12
+	slackMaxText   = 2900
+)
+
+// Notify sends events as Block Kit messages, up to slackMaxEvents in each.
+// Many waiting updates are sent as a list instead (see planMessages).
 func (s *SlackNotifier) Notify(ctx context.Context, events []Event) error {
-	payload := s.payload(events)
+	return sendCards(events, slackMaxEvents, slackMaxText,
+		func(batch []Event) error { return s.post(ctx, s.payload(batch)) },
+		func(m message) error { return s.post(ctx, s.groupPayload(m)) })
+}
+
+// groupPayload is a header and the list as plain text.
+func (s *SlackNotifier) groupPayload(m message) map[string]any {
+	out := map[string]any{"blocks": []map[string]any{
+		{"type": "header", "text": map[string]any{"type": "plain_text", "text": cutBytes(m.Title, 150)}},
+		{"type": "section", "text": map[string]any{"type": "plain_text", "text": m.Body}},
+	}}
+	if s.Channel != "" {
+		out["channel"] = s.Channel
+	}
+	return out
+}
+
+func (s *SlackNotifier) post(ctx context.Context, payload map[string]any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("slack: marshal payload: %w", err)

@@ -43,6 +43,6 @@ func flushDigest(
 		logger.Info("digest: flushing", "count", len(events))
 	}
 	dispatch := dispatcher.Dispatch(ctx, events)
-	markSentEvents(st, events, dispatch, when, logger)
+	markSentEvents(st, events, dispatch, when, logger, nil)
 	return digestFlushResult{Drained: len(events), Dispatch: dispatch}
 }

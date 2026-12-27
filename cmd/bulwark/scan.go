@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -335,8 +336,13 @@ func filterByDedup(st *store.Store, events []notifier.Event, dryRun bool, now ti
 			continue
 		}
 		if !ok {
-			silenced++
-			continue
+			// Already sent, but a channel may have missed it: retry it there.
+			missed, err := st.UndeliveredChannels(key, legacy)
+			if err != nil || len(missed) == 0 {
+				silenced++
+				continue
+			}
+			e.OnlyChannels = missed
 		}
 		kept = append(kept, e)
 	}
@@ -576,33 +582,54 @@ func filterByApproval(st *store.Store, events []notifier.Event, applied map[stri
 	return kept, decided
 }
 
-// We deliberately treat "all channels failed" as "not delivered" — better to
-// re-notify next scan than to silently swallow a failed alert.
-func markSentEvents(st *store.Store, events []notifier.Event, results []notifier.DispatchResult, when time.Time, logger *slog.Logger) {
-	if st == nil || len(events) == 0 {
+// markSentEvents records what was delivered, per event and channel, so an
+// alert that did not arrive is never recorded as sent:
+//
+//   - No channel delivered it: no record; the next scan sends it everywhere.
+//   - Some did: recorded, with the channels that failed. The next scan retries
+//     those alone, so a dead channel does not repeat the alert on a live one.
+//
+// skip, when non-nil, names events to leave unrecorded.
+func markSentEvents(st *store.Store, events []notifier.Event, results []notifier.DispatchResult, when time.Time, logger *slog.Logger, skip func(notifier.Event) bool) {
+	if st == nil {
 		return
 	}
-	anyOK := false
-	for _, r := range results {
-		if r.Ok() && r.Sent > 0 {
-			anyOK = true
-			break
+	for i, e := range events {
+		if skip != nil && skip(e) {
+			continue
 		}
-	}
-	if !anyOK {
-		return
-	}
-	for _, e := range events {
-		key, _ := dedupKeyWithLegacy(e) // always write under the new ID-keyed form
-		meta := store.NotificationRecord{
-			ContainerName: e.Container,
-			Image:         e.Image,
-			Level:         e.Risk,
+		delivered, failed := deliveryOf(i, results)
+		if !delivered {
+			continue
 		}
-		if err := st.MarkNotified(key, meta, when); err != nil {
+		key, legacy := dedupKeyWithLegacy(e) // always write under the new ID-keyed form
+		var err error
+		if len(e.OnlyChannels) > 0 {
+			err = st.SetUndelivered(failed, key, legacy)
+		} else {
+			err = st.MarkNotified(key, store.NotificationRecord{
+				ContainerName: e.Container,
+				Image:         e.Image,
+				Level:         e.Risk,
+				Undelivered:   failed,
+			}, when)
+		}
+		if err != nil {
 			logger.Warn("could not mark notification as sent", "container", e.Container, "err", err)
 		}
 	}
+}
+
+// deliveryOf reports whether any channel delivered event i, and which failed.
+func deliveryOf(i int, results []notifier.DispatchResult) (delivered bool, failed []string) {
+	for _, r := range results {
+		if slices.Contains(r.Undelivered, i) {
+			failed = append(failed, r.Notifier)
+		} else if slices.Contains(r.Delivered, i) {
+			delivered = true
+		}
+	}
+	return delivered, failed
 }
 
 // blockedDedupSuffix marks the dedup key of a trust-gate block; stored

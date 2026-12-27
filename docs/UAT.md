@@ -139,7 +139,10 @@ Run a scan with `--data-dir` to record history:
 - The scan finishes and the listing shows one row.
 - `show latest` displays per-container detail.
 - A second run within the dedup TTL (default 24h) does not re-notify (the
-  output's "Notifications" section reports silenced events).
+  output's "Notifications" section reports silenced events). An alert that a
+  channel failed to deliver is sent again on that channel.
+- With more than five updates waiting, a channel gets one list of them instead
+  of one message each. The generic webhooks still get one request per update.
 
 ---
 

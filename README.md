@@ -555,6 +555,10 @@ notifications:
       body:  "{{ .Container }} {{ .From }} -> {{ .To }}"
 ```
 
+When more than five updates wait in one scan, a channel gets one list of them
+in the built-in format instead of a message for each. Failures and applied
+updates always arrive on their own. The generic webhooks are never grouped.
+
 | Scheme | URL form | Parameters |
 |---|---|---|
 | `ntfy` | `ntfy://[user:pass@][host[:port]]/topic` (empty host = `ntfy.sh`) | `priority` (1-5 or min..max), `tags`, `scheme`, `disabletls`, `token`, `click`, `icon`, `markdown` |

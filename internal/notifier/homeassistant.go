@@ -78,34 +78,61 @@ func NewHomeAssistant(c config.HAConfig, name string) (*HomeAssistantNotifier, e
 func (h *HomeAssistantNotifier) Name() string              { return h.channelName }
 func (h *HomeAssistantNotifier) MinLevel() types.RiskLevel { return types.RiskSafe }
 
+// haMaxBody bounds a grouped message; Home Assistant itself has no fixed
+// limit, but a phone push does.
+const haMaxBody = 3800
+
 // Notify routes each event to the HA services configured for its
-// effective category. Per-call failures are accumulated into a single
-// joined error so one bad service name doesn't silence the rest.
+// effective category. Many waiting updates are listed together, per risk
+// level because each level has its own services. Per-call failures are
+// accumulated so one bad service name doesn't silence the rest.
 func (h *HomeAssistantNotifier) Notify(ctx context.Context, events []Event) error {
-	var errs []error
-	for _, e := range events {
-		level := h.levelFor(e)
-		if !level.Persistent && !level.Push {
-			if !e.IsFailure() {
-				continue
-			}
-			level.Persistent = true
+	var failed deliveryErrors
+	byLevel := map[types.RiskLevel][]int{}
+	for i, e := range events {
+		byLevel[e.alertRisk()] = append(byLevel[e.alertRisk()], i)
+	}
+	for _, risk := range []types.RiskLevel{types.RiskBreaking, types.RiskReview, types.RiskSafe, types.RiskUnknown} {
+		idx := byLevel[risk]
+		batch := make([]Event, len(idx))
+		for j, i := range idx {
+			batch[j] = events[i]
 		}
-		title := titleFor(e)
-		message := haBody(e)
-		if level.Persistent {
-			if err := h.callService(ctx, "persistent_notification", title, message, false); err != nil {
-				errs = append(errs, fmt.Errorf("homeassistant: persistent_notification for %s: %w", e.Container, err))
-			}
-		}
-		if level.Push {
-			if err := h.callService(ctx, h.pushService(), title, message, level.Critical); err != nil {
-				errs = append(errs, fmt.Errorf("homeassistant: %s for %s: %w", h.pushService(), e.Container, err))
+		for _, m := range planMessages(batch, haMaxBody) {
+			if err := h.sendOne(ctx, m); err != nil {
+				orig := make([]int, len(m.Events))
+				for k, j := range m.Events {
+					orig[k] = idx[j]
+				}
+				failed.add(orig, err)
 			}
 		}
 	}
-	if len(errs) == 0 {
-		return nil
+	return failed.err()
+}
+
+func (h *HomeAssistantNotifier) sendOne(ctx context.Context, m message) error {
+	level := h.levelFor(m.Event)
+	if !level.Persistent && !level.Push {
+		if !m.Event.IsFailure() {
+			return nil
+		}
+		level.Persistent = true
+	}
+	title, body, what := m.Title, m.Body, m.Title
+	if !m.grouped() {
+		title, body, what = titleFor(m.Event), haBody(m.Event), m.Event.Container
+	}
+	var errs []error
+	if level.Persistent {
+		if err := h.callService(ctx, "persistent_notification", title, body, false); err != nil {
+			errs = append(errs, fmt.Errorf("homeassistant: persistent_notification for %s: %w", what, err))
+		}
+	}
+	if level.Push {
+		if err := h.callService(ctx, h.pushService(), title, body, level.Critical); err != nil {
+			errs = append(errs, fmt.Errorf("homeassistant: %s for %s: %w", h.pushService(), what, err))
+		}
 	}
 	return errors.Join(errs...)
 }

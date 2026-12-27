@@ -325,7 +325,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 				dctx, cancel := outcomeDispatchContext(ctx, res.Applies)
 				res.Dispatch = cfg.Dispatcher.Dispatch(dctx, toDispatch)
 				cancel()
-				markSentEvents(cfg.Store, withoutInterrupted(toDispatch, res.Applies), res.Dispatch, res.FinishedAt, logger)
+				markSentEvents(cfg.Store, toDispatch, res.Dispatch, res.FinishedAt, logger, interrupted(res.Applies))
 				countDispatch(cfg.Metrics, cfg.Dispatcher, res.Dispatch)
 			}
 		}
@@ -572,17 +572,10 @@ func dropNotStarted(events []notifier.Event, applies map[string]applyOutcome) []
 	return kept
 }
 
-// withoutInterrupted leaves out the events of interrupted updates (see
-// applyOutcome.Interrupted) from those marked sent: marked, the alarm's
-// dedup key would silence the "Auto-updated" notice of the next cycle,
-// which retries the update.
-func withoutInterrupted(events []notifier.Event, applies map[string]applyOutcome) []notifier.Event {
-	kept := make([]notifier.Event, 0, len(events))
-	for _, e := range events {
-		if oc, ok := applies[e.Container]; ok && oc.Interrupted {
-			continue
-		}
-		kept = append(kept, e)
-	}
-	return kept
+// interrupted reports the events of interrupted updates (see
+// applyOutcome.Interrupted), which must not be marked sent: marked, the
+// alarm's dedup key would silence the "Auto-updated" notice of the next
+// cycle, which retries the update.
+func interrupted(applies map[string]applyOutcome) func(notifier.Event) bool {
+	return func(e notifier.Event) bool { return applies[e.Container].Interrupted }
 }
