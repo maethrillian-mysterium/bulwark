@@ -345,8 +345,8 @@ Sigstore bundle format.
 
 ## Verifying the tag signature
 
-Release tags are SSH-signed by the maintainer. The trusted key is committed
-as `.github/allowed_signers` (the directory that already holds repository
+Release tags are SSH-signed by the maintainer. The trusted keys are committed
+in `.github/allowed_signers` (the directory that already holds repository
 trust configuration such as workflows; git itself does not care where the
 file lives). After cloning:
 
@@ -358,7 +358,7 @@ git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=.github/allowed_signers \
 ```
 
 Expect a `Good "git" signature for 43620530+ranklancer@users.noreply.github.com`
-line naming the fingerprint in the table below. git does not compare the
+line naming one of the fingerprints in the table below. git does not compare the
 principal with the tagger email, so check yourself that the line names
 `43620530+ranklancer@users.noreply.github.com`. Take both files from a commit
 you already trust, not from the tag being checked.
@@ -379,16 +379,22 @@ Only `.github/revoked_signers` actually stops a key from verifying.
 
 ## Signing key lifecycle
 
-| Item | Value |
-| --- | --- |
-| Key type and fingerprint | ed25519, `SHA256:L4xw6h8NPTSgS5O63JveesZVb+xtETb+TaBdF5FlBZg` |
-| Valid from | 2026-12-01 (UTC) |
-| Valid before | 2027-12-31 (UTC, start of the day); review yearly, well before then |
-| Source | Extracted from the SSH signature of the published tag `v1.0.0-rc.1`, which GitHub marks Verified |
+The maintainer signs from two machines, each with its own key. Both are valid;
+the laptop key does not replace the first one.
 
-**Maintainer, please confirm:** this fingerprint must match your SSH
-signing key on GitHub (Settings > SSH and GPG keys, type "Signing Key"). If
-it does not, stop and fix `.github/allowed_signers` before the next tag.
+| Item | Desktop key | Laptop key |
+| --- | --- | --- |
+| Type and fingerprint | ed25519, `SHA256:L4xw6h8NPTSgS5O63JveesZVb+xtETb+TaBdF5FlBZg` | ed25519, `SHA256:/XQqZYsZYBRDtmbIeOc9BIYvdKpWhkisSUbZ+/ZxcBQ` |
+| First tag | `v1.0.0-rc.1` | `v1.0.0-rc.3` |
+| Valid from | 2026-12-01 (UTC) | 2026-12-27 (UTC) |
+| Valid before | 2027-12-31 (UTC, start of the day) | 2027-12-31 (UTC, start of the day) |
+| Source | Extracted from the SSH signature of the published tag `v1.0.0-rc.1`, which GitHub marks Verified | Public key read on the laptop and matched to the signing key on the maintainer's GitHub account |
+
+Review both well before they expire.
+
+**Maintainer, please confirm:** both fingerprints must match your SSH
+signing keys on GitHub (Settings > SSH and GPG keys, type "Signing Key"). If
+one does not, stop and fix `.github/allowed_signers` before the next tag.
 
 Because the window is checked against the signer-chosen tagger date, expiry
 does not break verification of old tags, and no workaround is needed. Rotate
