@@ -43,6 +43,9 @@ const (
 	// HEAD requests just before its reads, so an older state means the registry
 	// no longer reports a limit.
 	reportedStale = time.Hour
+	// pullsPerVersion is the most manifest GETs one version takes: the index
+	// and one platform.
+	pullsPerVersion = 2
 )
 
 func (l pullLimit) stale() bool {
@@ -70,6 +73,70 @@ func (c *Client) noteLimit(registry, method string, h http.Header) {
 		c.limits = map[string]pullLimit{}
 	}
 	c.limits[registry] = pullLimit{limit: limit, remaining: remaining, since: time.Now()}
+}
+
+// noteRefusal records a 429. Until the registry reports a new state, or an
+// hour has passed, no optional read is sent to it.
+func (c *Client) noteRefusal(registry string) {
+	c.tokensMu.Lock()
+	defer c.tokensMu.Unlock()
+	if c.limits == nil {
+		c.limits = map[string]pullLimit{}
+	}
+	limit := assumedLimit
+	if old, seen := c.limits[registry]; seen {
+		limit = old.limit
+	}
+	c.limits[registry] = pullLimit{limit: limit, since: time.Now()}
+}
+
+// VersionRead is a version label read from a registry, and when.
+type VersionRead struct {
+	Version string
+	At      time.Time
+}
+
+// NoteEarlierReads tells the client about version reads that may have been
+// made by another process, keyed by "<repository>@<digest>". They count
+// against the assumed limit of a registry that reports none: without this,
+// every run of a short-lived command would start with a full one.
+func (c *Client) NoteEarlierReads(reads map[string]VersionRead) {
+	type recent struct {
+		n      int
+		oldest time.Time
+	}
+	now := time.Now()
+	byHost := map[string]recent{}
+	for key, r := range reads {
+		if age := now.Sub(r.At); age < 0 || age > assumedWindow {
+			continue
+		}
+		host, _, _ := strings.Cut(key, "/")
+		h := byHost[host]
+		if h.n == 0 || r.At.Before(h.oldest) {
+			h.oldest = r.At
+		}
+		h.n++
+		byHost[host] = h
+	}
+	c.tokensMu.Lock()
+	defer c.tokensMu.Unlock()
+	for host, h := range byHost {
+		left := max(assumedLimit-h.n*pullsPerVersion, 0)
+		l, seen := c.limits[host]
+		switch {
+		case !seen || l.stale():
+			l = pullLimit{limit: assumedLimit, remaining: left, since: h.oldest, assumed: true}
+		case l.assumed:
+			l.remaining = min(l.remaining, left)
+		default:
+			continue // the registry said what is left
+		}
+		if c.limits == nil {
+			c.limits = map[string]pullLimit{}
+		}
+		c.limits[host] = l
+	}
 }
 
 // reservePulls claims n counted requests for an optional read, or refuses when

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
 )
 
 // Image version labels read from registries, so that a scan does not spend a
@@ -57,18 +59,18 @@ func (s *Store) loadImageVersions() (map[string]imageVersionRecord, error) {
 	return f.Images, nil
 }
 
-// ImageVersions returns every remembered version label by
+// ImageVersions returns every remembered version label, and when it was read, by
 // "<repository>@<digest>".
-func (s *Store) ImageVersions() (map[string]string, error) {
+func (s *Store) ImageVersions() (map[string]registry.VersionRead, error) {
 	if s == nil {
 		return nil, nil
 	}
 	imageVersionsMu.Lock()
 	defer imageVersionsMu.Unlock()
 	images, err := s.loadImageVersions()
-	out := make(map[string]string, len(images))
+	out := make(map[string]registry.VersionRead, len(images))
 	for k, r := range images {
-		out[k] = r.Version
+		out[k] = registry.VersionRead{Version: r.Version, At: r.ReadAt}
 	}
 	return out, err
 }

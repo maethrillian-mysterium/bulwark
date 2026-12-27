@@ -22,6 +22,8 @@ const ociVersionLabel = "org.opencontainers.image.version"
 // cap only stops a hostile registry from streaming without end.
 const configBlobReadCap = 4 << 20
 
+const maxVersionLabel = 256
+
 // ImageVersion returns the org.opencontainers.image.version label of the
 // image that digest names in ref's repository, or "" when the image carries
 // no such label. digest may name a single-arch manifest or a multi-arch
@@ -61,8 +63,7 @@ func (c *Client) ImageVersion(ctx context.Context, ref Reference, digest string)
 }
 
 func (c *Client) readImageVersion(ctx context.Context, ref Reference, digest string) (string, error) {
-	// Up to two manifest GETs: the index and one platform.
-	if err := c.reservePulls(ref.Registry, 2); err != nil {
+	if err := c.reservePulls(ref.Registry, pullsPerVersion); err != nil {
 		return "", err
 	}
 	body, err := c.getVerified(ctx, ref, "manifests", digest, manifestBodyReadCap)
@@ -119,7 +120,11 @@ func (c *Client) readImageVersion(ctx context.Context, ref Reference, digest str
 	if err := json.Unmarshal(cfgBody, &cfg); err != nil {
 		return "", fmt.Errorf("registry: parse image config %s: %w", cfgDigest, err)
 	}
-	return strings.TrimSpace(cfg.Config.Labels[ociVersionLabel]), nil
+	version := strings.TrimSpace(cfg.Config.Labels[ociVersionLabel])
+	if len(version) > maxVersionLabel {
+		return "", nil // not a version, and it would be stored and shown
+	}
+	return version, nil
 }
 
 // versionManifest is the subset of an image manifest or index ImageVersion

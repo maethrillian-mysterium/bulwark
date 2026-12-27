@@ -166,17 +166,17 @@ func TestScan_VersionsAreReadOnceAcrossScans(t *testing.T) {
 	if updates, _, failed, results := tally(t, s); updates != 35 || failed != 0 || hub.gets != 50 {
 		t.Fatalf("first scan: updates %d, failed %d, pulls %d; want 35, 0, 50", updates, failed, hub.gets)
 	} else {
-		unread := 0
+		unread := map[string]bool{} // by image: which ones are read is random
 		for _, r := range results {
 			if strings.Contains(r.Assessment.Rationale, "half of the request limit") {
-				unread++
+				unread[r.RegistryDigest] = true
 				if r.Assessment.Level != types.RiskReview {
 					t.Errorf("%s: unread version rated %v, want REVIEW", r.Container.Name, r.Assessment.Level)
 				}
 			}
 		}
-		if unread != 5 {
-			t.Errorf("%d updates say their version was not read, want 5", unread)
+		if len(unread) != 5 {
+			t.Errorf("%d images say their version was not read, want 5", len(unread))
 		}
 	}
 	hub.left, hub.gets = 100, 0 // the window has passed
@@ -248,52 +248,33 @@ func TestScan_NoVersionWaitsForever(t *testing.T) {
 	}
 }
 
-// refusingReader refuses every version read, and the checks listed in refuse.
-type refusingReader struct {
-	versionRegistry
-	refuse map[string]bool
-}
-
-func (r *refusingReader) Resolve(ctx context.Context, ref registry.Reference) (string, error) {
-	if r.refuse[ref.String()] {
-		return "", &registry.RateLimitError{Registry: ref.Registry}
+// Versions already read keep their verdicts while the limit is used up, also
+// without a data folder.
+func TestScan_VerdictsStaySteadyWithinAWindow(t *testing.T) {
+	hub, _, s := hubHost(t, 60, 60, 100)
+	for scan := 1; scan <= 5; scan++ {
+		if _, safe, failed, _ := tally(t, s); safe != 25 || failed != 0 || hub.gets != 50 {
+			t.Fatalf("scan %d: SAFE %d, failed %d, pulls %d; want 25, 0, 50", scan, safe, failed, hub.gets)
+		}
 	}
-	return r.versionRegistry.Resolve(ctx, ref)
 }
 
-func (r *refusingReader) ImageVersion(_ context.Context, ref registry.Reference, _ string) (string, error) {
-	r.reads++
-	return "", &registry.RateLimitError{Registry: ref.Registry}
-}
-
-// One refusal, of a check or of a read, ends the reads from that registry.
-func TestScan_StopsReadingAfterRefusal(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		refuse    map[string]bool
-		wantReads int
-	}{
-		{"read refused", nil, 1},
-		{"check refused", map[string]bool{"registry.example.com/app0:16": true}, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d := &fakeDocker{images: map[string]*docker.ImageInspect{}}
-			reg := &refusingReader{refuse: tc.refuse}
-			reg.digests = map[string]string{}
-			for i := 0; i < 6; i++ {
-				repo, id := fmt.Sprintf("registry.example.com/app%d", i), fmt.Sprintf("sha256:local%d", i)
-				reg.digests[repo+":16"] = "sha256:new"
-				d.containers = append(d.containers, docker.Container{ID: id, Name: repo, Image: repo + ":16", ImageID: id, Labels: map[string]string{}})
-				d.images[id] = &docker.ImageInspect{RepoDigests: []string{repo + "@sha256:old"}, Labels: map[string]string{"org.opencontainers.image.version": "16.3"}}
-			}
-			s := newScanner(t, d, nil, nil)
-			s.Registry, s.Concurrency = reg, 1
-			if _, err := s.Scan(context.Background(), false); err != nil {
-				t.Fatal(err)
-			}
-			if reg.reads != tc.wantReads {
-				t.Errorf("reads = %d, want %d", reg.reads, tc.wantReads)
-			}
-		})
+// Short runs that share a data folder share the assumed limit too.
+func TestScan_RunsShareAnUnreportedLimit(t *testing.T) {
+	hub, _, s := hubHost(t, 100, 100, 100)
+	hub.silent = true
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Versions = st
+	base := s.Registry.(*registry.Client).BaseURL
+	for run := 1; run <= 4; run++ {
+		c := registry.New()
+		c.BaseURL = base
+		s.Registry = c
+		if updates, safe, failed, _ := tally(t, s); updates != 100 || safe != 25 || failed != 0 || hub.gets != 50 {
+			t.Fatalf("run %d: updates %d, SAFE %d, failed %d, pulls %d; want 100, 25, 0, 50", run, updates, safe, failed, hub.gets)
+		}
 	}
 }

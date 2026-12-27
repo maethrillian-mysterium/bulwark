@@ -163,14 +163,42 @@ var repositoryName = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(
 func (c *Client) doManifest(ctx context.Context, method, endpoint, registry, repository string) (*http.Response, error) {
 	resp, err := c.doAuthenticated(ctx, method, endpoint, registry, repository)
 	if err != nil {
-		return nil, err
+		var refused *RateLimitError
+		if errors.As(err, &refused) {
+			c.noteRefusal(registry)
+		}
+		return nil, hideURLSecrets(err)
 	}
 	c.noteLimit(registry, method, resp.Header)
 	if resp.StatusCode == http.StatusTooManyRequests {
 		_ = resp.Body.Close()
+		c.noteRefusal(registry)
 		return nil, &RateLimitError{Registry: registry}
 	}
 	return resp, nil
+}
+
+// urlQuery matches the query or fragment of a URL inside an error text.
+var urlQuery = regexp.MustCompile(`[?#][^\s"']+`)
+
+// hideURLSecrets removes queries and passwords from the URLs in err. A blob
+// request is redirected to storage by a signed URL, and errors end up in
+// alerts and in the history.
+func hideURLSecrets(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	if u, perr := url.Parse(ue.URL); perr == nil {
+		u.User, u.RawQuery, u.Fragment = nil, "", ""
+		ue.URL = u.String()
+	} else {
+		ue.URL = "(unreadable URL)"
+	}
+	if ue.Err != nil && urlQuery.MatchString(ue.Err.Error()) {
+		ue.Err = errors.New(urlQuery.ReplaceAllString(ue.Err.Error(), ""))
+	}
+	return err
 }
 
 func (c *Client) doAuthenticated(ctx context.Context, method, endpoint, registry, repository string) (*http.Response, error) {

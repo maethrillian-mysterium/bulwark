@@ -2,7 +2,6 @@ package scanner
 
 import (
 	"context"
-	"errors"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -26,7 +25,7 @@ import (
 // digest names fixed content, so an entry never goes stale. It holds no answer
 // to "which digest does this tag point to": every scan asks the registry that.
 type VersionStore interface {
-	ImageVersions() (map[string]string, error)
+	ImageVersions() (map[string]registry.VersionRead, error)
 	SaveImageVersions(versions map[string]string, now time.Time) error
 }
 
@@ -58,22 +57,17 @@ func (v versionReads) evidence(c check) (*classifier.VersionEvidence, error) {
 	return &classifier.VersionEvidence{Current: c.runningVersion, Available: v.versions[key]}, v.errs[key]
 }
 
-// readVersions reads the version label of every candidate that needs one. It
-// stops asking a registry that refuses for its request limit.
+// readVersions reads the version label of every candidate that needs one. The
+// registry client refuses reads that do not fit the registry's limit.
 func (s *Scanner) readVersions(ctx context.Context, checks []check) versionReads {
 	vr, ok := s.Registry.(VersionReader)
 	out := versionReads{enabled: ok, versions: map[string]string{}, errs: map[string]error{}}
 	if !ok {
 		return out
 	}
-	limited := map[string]error{} // registry host -> its refusal
 	wanted := map[string]registry.Reference{}
 	digests := map[string]string{}
 	for _, c := range checks {
-		var refused *registry.RateLimitError
-		if errors.As(c.Err, &refused) {
-			limited[refused.Registry] = refused
-		}
 		if wantsVersion(c) {
 			key := versionKey(c.Reference, c.RegistryDigest)
 			wanted[key], digests[key] = c.Reference, c.RegistryDigest
@@ -82,17 +76,22 @@ func (s *Scanner) readVersions(ctx context.Context, checks []check) versionReads
 	if len(wanted) == 0 {
 		return out
 	}
-	var known map[string]string
+	var known map[string]registry.VersionRead
 	if s.Versions != nil {
 		var err error
 		if known, err = s.Versions.ImageVersions(); err != nil {
 			s.logger().Warn("scan: remembered image versions are unreadable; reading them again", "err", err)
 		}
+		if n, ok := s.Registry.(interface {
+			NoteEarlierReads(map[string]registry.VersionRead)
+		}); ok {
+			n.NoteEarlierReads(known)
+		}
 	}
 	var missing []string
 	for key := range wanted {
 		if v, ok := known[key]; ok {
-			out.versions[key] = v
+			out.versions[key] = v.Version
 		} else {
 			missing = append(missing, key)
 		}
@@ -105,22 +104,11 @@ func (s *Scanner) readVersions(ctx context.Context, checks []check) versionReads
 	fresh := map[string]string{}
 	s.each(len(missing), func(i int) {
 		key := missing[i]
-		ref := wanted[key]
-		mu.Lock()
-		err := limited[ref.Registry]
-		mu.Unlock()
-		var v string
-		if err == nil {
-			v, err = vr.ImageVersion(ctx, ref, digests[key])
-		}
+		v, err := vr.ImageVersion(ctx, wanted[key], digests[key])
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {
 			out.errs[key] = err
-			var refused *registry.RateLimitError
-			if errors.As(err, &refused) {
-				limited[ref.Registry] = refused
-			}
 			return
 		}
 		out.versions[key], fresh[key] = v, v

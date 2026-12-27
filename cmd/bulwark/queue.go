@@ -299,6 +299,9 @@ func cmdQueueDecision(args []string, stdout, stderr io.Writer, deps queueDeps, d
 		if r.ContainerName != container {
 			continue
 		}
+		if r.Error != "" || r.DigestUnknown() {
+			return fmt.Errorf("queue: the latest scan could not check container %q, so its update cannot be decided now; scan again first", container)
+		}
 		if !r.UpdateAvailable {
 			continue
 		}

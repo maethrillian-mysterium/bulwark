@@ -444,6 +444,10 @@ func (h *StateHandler) postDecision(w http.ResponseWriter, r *http.Request) {
 	var match *store.ScanResultRecord
 	for i := range full.Results {
 		rr := full.Results[i]
+		if rr.ContainerName == req.Container && (rr.Error != "" || rr.DigestUnknown()) {
+			writeJSON(w, http.StatusNotFound, errEnvelope(fmt.Errorf("the latest scan could not check container %q, so its update cannot be decided now; scan again first", req.Container)))
+			return
+		}
 		if rr.ContainerName == req.Container && rr.UpdateAvailable {
 			match = &full.Results[i]
 			break

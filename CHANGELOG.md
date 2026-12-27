@@ -23,8 +23,10 @@ All notable changes to Bulwark are recorded here. The format follows
   a registry reports, or of Docker Hub's limit where a registry reports none.
 - A check that a registry refused for its request limit says that bulwark
   cannot tell whether an update exists. The scan summary, the log line of a
-  scan, `bulwark queue list` and the queue page name the containers that could
-  not be checked, instead of reading as all clear.
+  scan, `bulwark queue list`, the dashboard and the queue page say how many
+  containers could not be checked, instead of reading as all clear.
+- Signed storage links no longer appear in registry error texts, which are part
+  of alerts and the history.
 
 ## [1.0.0-rc.4] - Unreleased
 

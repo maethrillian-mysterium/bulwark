@@ -59,7 +59,7 @@ func versionFixture() (*fakeDocker, versionStub) {
 
 func wantRememberedVersion(t *testing.T, st *store.Store) {
 	t.Helper()
-	if got, err := st.ImageVersions(); err != nil || got["registry.example.com/db@sha256:new"] != "16.4" {
+	if got, err := st.ImageVersions(); err != nil || got["registry.example.com/db@sha256:new"].Version != "16.4" {
 		t.Errorf("remembered versions = %v, %v", got, err)
 	}
 }
@@ -96,4 +96,19 @@ func TestRun_RemembersImageVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantRememberedVersion(t, st)
+}
+
+func TestQueueApprove_SaysTheCheckFailed(t *testing.T) {
+	st := openStore(t)
+	if _, err := st.RecordScan(store.ScanRecord{
+		StartedAt: time.Now(),
+		Results:   []store.ScanResultRecord{{ContainerName: "db", Error: "429"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	err := cmdQueueWith([]string{"approve", "--digest", "sha256:x", "db"}, &stdout, &stderr, queueDeps{Store: st})
+	if err == nil || !strings.Contains(err.Error(), "could not check") {
+		t.Errorf("err = %v", err)
+	}
 }

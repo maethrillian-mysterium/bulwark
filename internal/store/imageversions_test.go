@@ -27,10 +27,10 @@ func TestImageVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := s2.ImageVersions()
-	if err != nil || len(got) != 2 || got["r/a@sha256:2"] != "1.1" {
+	if err != nil || len(got) != 2 || got["r/a@sha256:2"].Version != "1.1" || !got["r/a@sha256:2"].At.Equal(now) {
 		t.Fatalf("got %v, %v; want the two recent entries", got, err)
 	}
-	if v, ok := got["r/b@sha256:3"]; !ok || v != "" {
+	if v, ok := got["r/b@sha256:3"]; !ok || v.Version != "" {
 		t.Error("an image without a label must be remembered too")
 	}
 }
@@ -51,7 +51,7 @@ func TestImageVersions_DamagedFileIsReplaced(t *testing.T) {
 		if err := s.SaveImageVersions(map[string]string{"r/a@sha256:1": "1.0"}, time.Now()); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := s.ImageVersions(); err != nil || got["r/a@sha256:1"] != "1.0" {
+		if got, err := s.ImageVersions(); err != nil || got["r/a@sha256:1"].Version != "1.0" {
 			t.Errorf("%q: after save: %v, %v", body, got, err)
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -131,5 +132,98 @@ func TestResolve_TooManyRequests(t *testing.T) {
 	var limited *RateLimitError
 	if !errors.As(err, &limited) || limited.Reserved || limited.Registry != demoRef.Registry {
 		t.Fatalf("err = %v, want a RateLimitError", err)
+	}
+}
+
+// One refusal ends the optional reads, until the registry reports a new state.
+func TestImageVersion_NotSentAfterRefusal(t *testing.T) {
+	gets, refuse := 0, true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			gets++
+		}
+		if refuse {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("ratelimit-limit", "100;w=21600")
+		w.Header().Set("ratelimit-remaining", "100;w=21600")
+		w.Header().Set("Docker-Content-Digest", digestOf("x"))
+	}))
+	defer srv.Close()
+	c := newTestClient(srv)
+	ctx := context.Background()
+	if _, err := c.Resolve(ctx, demoRef); err == nil {
+		t.Fatal("want a refusal")
+	}
+	if _, err := c.ImageVersion(ctx, demoRef, digestOf("x")); err == nil || gets != 0 {
+		t.Fatalf("after a refused check: err = %v, %d reads sent", err, gets)
+	}
+	refuse = false
+	if _, err := c.Resolve(ctx, demoRef); err != nil {
+		t.Fatal(err)
+	}
+	if _, _ = c.ImageVersion(ctx, demoRef, digestOf("x")); gets != 1 {
+		t.Fatalf("after a new state: %d reads sent, want 1", gets)
+	}
+}
+
+func TestNoteEarlierReads(t *testing.T) {
+	now := time.Now()
+	reads := map[string]VersionRead{}
+	add := func(host string, n int, at time.Time) {
+		for i := 0; i < n; i++ {
+			reads[host+"/app"+strconv.Itoa(i)+"@sha256:"+at.String()] = VersionRead{At: at}
+		}
+	}
+	add("full.example.com", 25, now.Add(-time.Hour))
+	add("old.example.com", 25, now.Add(-assumedWindow-time.Hour))
+	add("reported.example.com", 25, now.Add(-time.Hour))
+	add("many.example.com", 80, now.Add(-time.Hour))
+	c := New()
+	c.noteLimit("reported.example.com", http.MethodHead, limitHeaders("100", "100"))
+	c.NoteEarlierReads(reads)
+	for host, allowed := range map[string]bool{
+		"full.example.com": false, "many.example.com": false,
+		"old.example.com": true, "reported.example.com": true, "other.example.com": true,
+	} {
+		if err := c.reservePulls(host, 2); (err == nil) != allowed {
+			t.Errorf("%s: err = %v, want allowed = %v", host, err, allowed)
+		}
+	}
+	// Told again within the window, it neither adds up nor resets.
+	c = New()
+	reads = map[string]VersionRead{}
+	add("half.example.com", 10, now.Add(-time.Hour))
+	for i := 0; i < 15; i++ {
+		c.NoteEarlierReads(reads)
+		if err := c.reservePulls("half.example.com", 2); err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+	}
+	c.NoteEarlierReads(reads)
+	if c.reservePulls("half.example.com", 2) == nil {
+		t.Error("more than half used")
+	}
+}
+
+// Storage answers a blob request through a signed URL. It must not reach an
+// error text: those are sent in alerts.
+func TestErrorsHideSignedURLs(t *testing.T) {
+	for name, location := range map[string]string{
+		"unreachable": "http://user:SECRET@127.0.0.1:1/blob?verify=SECRET#SECRET",
+		"malformed":   "http://bad host/blob?verify=SECRET",
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", location)
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			}))
+			defer srv.Close()
+			_, err := newTestClient(srv).getVerified(context.Background(), demoRef, "blobs", digestOf("x"), 10)
+			if err == nil || strings.Contains(err.Error(), "SECRET") {
+				t.Errorf("err = %v", err)
+			}
+		})
 	}
 }

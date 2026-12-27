@@ -136,6 +136,9 @@ func TestScan_SafeNeedsRunningDigestKnownToRegistry(t *testing.T) {
 		if r := res[0]; !r.HasUpdate() || r.Assessment.Level != tc.want || mr.asked != "sha256:run" {
 			t.Errorf("%s: update=%v level=%v asked=%q, want update at %v", tc.name, r.HasUpdate(), r.Assessment.Level, mr.asked, tc.want)
 		}
+		if tc.err != nil && !strings.Contains(res[0].Assessment.Rationale, tc.err.Error()) {
+			t.Errorf("%s: the rationale does not say why: %s", tc.name, res[0].Assessment.Rationale)
+		}
 	}
 }
 

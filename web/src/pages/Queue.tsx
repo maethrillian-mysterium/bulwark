@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { UncheckedNote, uncheckedCount } from "@/components/UncheckedNote";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from "@/components/ui/Card";
@@ -39,7 +40,7 @@ export default function Queue() {
   // Containers the latest scan could not check may have an update that is
   // not listed here.
   const latest = scans.data?.[0]?.summary;
-  const unchecked = (latest?.errored ?? 0) + (latest?.unknown ?? 0);
+  const unchecked = uncheckedCount(latest);
 
   const rows = useMemo(() => queue.data ?? [], [queue.data]);
   const pending = rows.filter((r) => r.decision === "pending");
@@ -75,12 +76,7 @@ export default function Queue() {
         </p>
       ) : null}
 
-      {unchecked > 0 ? (
-        <p className="text-sm text-amber-700 dark:text-amber-400" role="status">
-          The latest scan could not check {unchecked} container{unchecked === 1 ? "" : "s"}, so an
-          update of theirs may be missing here. See History for the reason.
-        </p>
-      ) : null}
+      <UncheckedNote summary={latest} />
 
       <Card>
         <CardHeader>
