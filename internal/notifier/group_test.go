@@ -265,3 +265,179 @@ type scriptedNotifier struct{ fn func([]Event) error }
 func (s *scriptedNotifier) Name() string                              { return "s" }
 func (s *scriptedNotifier) MinLevel() types.RiskLevel                 { return types.RiskReview }
 func (s *scriptedNotifier) Notify(_ context.Context, e []Event) error { return s.fn(e) }
+
+// refusing answers 400 to a request the real service would refuse, and
+// records every body.
+func refusing(t *testing.T, refuse func(body string) bool) (*httptest.Server, *[]string) {
+	t.Helper()
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		if refuse(string(b)) {
+			http.Error(w, "refused", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &bodies
+}
+
+// Ten alarms with long reasons fit no single Discord message (6000 characters
+// over all embeds) and must be spread, not refused.
+func TestDiscord_TotalSizeLimit(t *testing.T) {
+	srv, _ := refusing(t, func(body string) bool {
+		var p struct {
+			Embeds []struct {
+				Title, Description string
+				Fields             []struct{ Name, Value string }
+			}
+		}
+		if err := json.Unmarshal([]byte(body), &p); err != nil {
+			return true
+		}
+		n := 0
+		for _, e := range p.Embeds {
+			n += len(e.Title) + len(e.Description)
+			for _, f := range e.Fields {
+				n += len(f.Name) + len(f.Value)
+			}
+		}
+		return n > 6000 || len(p.Embeds) > 10
+	})
+	events := pending(25)
+	for i := range events {
+		events[i].Action, events[i].Rationale = types.ActionFailed, strings.Repeat("why ", 100*(i%6))
+	}
+	d := &DiscordNotifier{HTTPClient: srv.Client(), WebhookURL: srv.URL}
+	if err := d.Notify(context.Background(), events); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The texts of a long list stay under what each service accepts.
+func TestGroupedText_ServiceLimits(t *testing.T) {
+	events := pending(400)
+	for i := range events {
+		events[i].Container += strings.Repeat("x", 60)
+	}
+	for name, tc := range map[string]struct {
+		limit int
+		text  func(p map[string]any) string
+		make  func(*httptest.Server) Notifier
+	}{
+		"ntfy": {4096, func(p map[string]any) string { return p["message"].(string) },
+			func(s *httptest.Server) Notifier {
+				n, _ := NewNtfy(s.URL, "topic", "", types.RiskSafe, "ntfy")
+				return n
+			}},
+		"slack": {3000, func(p map[string]any) string {
+			b := p["blocks"].([]any)
+			return b[1].(map[string]any)["text"].(map[string]any)["text"].(string)
+		}, func(s *httptest.Server) Notifier {
+			return &SlackNotifier{HTTPClient: s.Client(), WebhookURL: s.URL}
+		}},
+		"discord": {4096, func(p map[string]any) string {
+			return p["embeds"].([]any)[0].(map[string]any)["description"].(string)
+		}, func(s *httptest.Server) Notifier {
+			return &DiscordNotifier{HTTPClient: s.Client(), WebhookURL: s.URL}
+		}},
+	} {
+		srv, bodies := refusing(t, func(string) bool { return false })
+		if err := tc.make(srv).Notify(context.Background(), events); err != nil {
+			t.Fatal(err)
+		}
+		for _, b := range *bodies {
+			var p map[string]any
+			if err := json.Unmarshal([]byte(b), &p); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(tc.text(p)); got > tc.limit {
+				t.Errorf("%s: %d bytes in a message, limit %d", name, got, tc.limit)
+			}
+		}
+	}
+	srv, bodies := refusing(t, func(b string) bool { return len(b) > 25_000 })
+	if err := (&TeamsNotifier{HTTPClient: srv.Client(), WebhookURL: srv.URL}).Notify(context.Background(), events); err != nil {
+		t.Errorf("teams: %v after %d requests", err, len(*bodies))
+	}
+}
+
+// Every event of a refused request is reported, and later requests still go out.
+func TestChannels_FailedRequestReportsAllItsEvents(t *testing.T) {
+	alarms := pending(24)
+	for i := range alarms {
+		alarms[i].Action = types.ActionFailed
+	}
+	for name, mk := range map[string]func(*httptest.Server) Notifier{
+		"slack": func(s *httptest.Server) Notifier {
+			return &SlackNotifier{HTTPClient: s.Client(), WebhookURL: s.URL}
+		},
+		"ntfy": func(s *httptest.Server) Notifier {
+			n, _ := NewNtfy(s.URL, "topic", "", types.RiskSafe, "ntfy")
+			return n
+		},
+	} {
+		many := pending(200)
+		for i := range many {
+			many[i].Container = fmt.Sprintf("many-%04d", i)
+		}
+		for _, events := range [][]Event{alarms, many} {
+			srv, bodies := refusing(t, func(b string) bool { return strings.Contains(b, "app-00") || strings.Contains(b, "many-0000") })
+			err := mk(srv).Notify(context.Background(), events)
+			var partial *DeliveryError
+			if !errors.As(err, &partial) {
+				t.Fatalf("%s: err = %v", name, err)
+			}
+			if len(*bodies) < 2 {
+				t.Errorf("%s: stopped after the failed request", name)
+			}
+			for i, e := range events {
+				lost := strings.Contains((*bodies)[0], e.Container)
+				if lost != slices.Contains(partial.Failed, i) {
+					t.Errorf("%s: %s lost=%v, reported %v", name, e.Container, lost, !lost)
+				}
+			}
+		}
+	}
+	c := &ShoutrrrChannel{name: "c", service: "gotify", limits: shoutrrrLimits{Title: 200, Body: 4000},
+		send: func(context.Context, *ShoutrrrChannel, shoutrrrOut) error { return errors.New("boom") }}
+	var partial *DeliveryError
+	if err := c.Notify(context.Background(), pending(20)); !errors.As(err, &partial) || len(partial.Failed) != 20 {
+		t.Errorf("shoutrrr: %v", err)
+	}
+}
+
+// One dead destination of several must not repeat the alert on the others.
+func TestPartlyDeliveredMessageIsNotRetried(t *testing.T) {
+	srv, _ := refusing(t, func(b string) bool { return strings.Contains(b, `"@dead"`) })
+	tg := mustChannel(t, "telegram://"+tokTG+"@telegram?chats=@good,@dead")
+	tg.override = srv.URL
+	push := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/persistent_notification") {
+			http.Error(w, "no such service", http.StatusBadRequest)
+		}
+	}))
+	defer push.Close()
+	ha, err := NewHomeAssistant(config.HAConfig{URL: push.URL, Token: "x", Review: config.HANotifyLevel{Persistent: true, Push: true}}, "ha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []Notifier{tg, ha} {
+		r := NewDispatcher([]Notifier{n}, nil, 0).Dispatch(context.Background(), pending(1))[0]
+		if r.Err == nil || len(r.Delivered) != 1 || len(r.Undelivered) != 0 {
+			t.Errorf("%s: want an error and the event delivered, got %+v", n.Name(), r)
+		}
+	}
+}
+
+func TestFromConfig_GenericNamesAreUnique(t *testing.T) {
+	c := &config.Config{}
+	c.Notifications.Generic = []config.GenericConfig{
+		{Enabled: true, Name: "hook", URL: "https://a.example.com"},
+		{Enabled: true, Name: "hook", URL: "https://b.example.com"},
+	}
+	ns, err := FromConfig(c)
+	if err != nil || len(ns) != 2 || ns[0].Name() != "hook" || ns[1].Name() == "hook" {
+		t.Fatalf("err=%v notifiers=%v", err, ns)
+	}
+}

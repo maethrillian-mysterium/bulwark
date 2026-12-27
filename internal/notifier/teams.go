@@ -14,7 +14,7 @@ import (
 
 // TeamsNotifier delivers events to a Microsoft Teams Incoming Webhook
 // using the Adaptive Card v1.4 payload format. Each HTTP POST carries up to
-// HTTP POST with up to teamsMaxCards events as separate cards (Teams
+// teamsMaxCards events as separate cards (Teams
 // renders multiple cards in a single attachment array nicely).
 //
 // Threat model is the same as Slack/Discord: the webhook URL is the only
@@ -51,7 +51,7 @@ func (t *TeamsNotifier) MinLevel() types.RiskLevel { return t.Min }
 
 // A Teams webhook refuses a request over about 25 KB.
 const (
-	teamsMaxCards = 10
+	teamsMaxCards = 8
 	teamsMaxText  = 3900
 )
 
@@ -59,7 +59,7 @@ const (
 // one request. Many waiting updates are sent as one card with a list instead
 // (see planMessages).
 func (t *TeamsNotifier) Notify(ctx context.Context, events []Event) error {
-	return sendCards(events, teamsMaxCards, teamsMaxText,
+	return sendCards(events, cardLimits{Cards: teamsMaxCards, Text: teamsMaxText},
 		func(batch []Event) error {
 			attachments := make([]map[string]any, 0, len(batch))
 			for _, e := range batch {
@@ -155,7 +155,7 @@ func teamsAttachment(e Event) map[string]any {
 	if e.Rationale != "" {
 		body = append(body, map[string]any{
 			"type": "TextBlock",
-			"text": e.Rationale,
+			"text": cardRationale(e),
 			"wrap": true,
 		})
 	}

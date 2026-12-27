@@ -134,6 +134,9 @@ func (h *HomeAssistantNotifier) sendOne(ctx context.Context, m message) error {
 			errs = append(errs, fmt.Errorf("homeassistant: %s for %s: %w", h.pushService(), what, err))
 		}
 	}
+	if level.Persistent && level.Push && len(errs) == 1 {
+		return partlyDelivered(errs[0])
+	}
 	return errors.Join(errs...)
 }
 

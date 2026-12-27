@@ -283,3 +283,29 @@ func TestMarkSentEvents_SkipKeepsIndexesAligned(t *testing.T) {
 		t.Fatalf("kept %+v, want cut and lost", kept)
 	}
 }
+
+// The DIUN webhook records under the container name. A channel it missed is
+// retried by the scan, which records under the container ID, and the record is
+// cleared once the retry arrives. A later reminder may miss a channel again.
+func TestDedup_RetryFindsTheWebhooksRecord(t *testing.T) {
+	st := openFailureStore(t)
+	now := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
+	ttl, log := 24*time.Hour, failureTestLogger()
+	e := notifier.Event{Container: "web", ContainerID: "c1", RegistryDigest: "sha256:a", Risk: types.RiskReview, Action: types.ActionNeedsReview}
+	key := store.NotificationKey{ContainerID: "web", RegistryDigest: "sha256:a"}
+	if err := st.MarkNotified(key, store.NotificationRecord{ContainerName: "web", Level: e.Risk}, now.Add(-2*ttl)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkNotified(key, store.NotificationRecord{ContainerName: "web", Level: e.Risk, Undelivered: []string{"email"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	at := now.Add(time.Hour)
+	kept, _ := filterByDedup(st, []notifier.Event{e}, false, at, ttl, log)
+	if len(kept) != 1 || len(kept[0].OnlyChannels) != 1 {
+		t.Fatalf("kept %+v, want a retry by email", kept)
+	}
+	markSentEvents(st, kept, []notifier.DispatchResult{{Notifier: "email", Delivered: []int{0}}}, at, log, nil)
+	if kept, _ := filterByDedup(st, []notifier.Event{e}, false, at, ttl, log); len(kept) != 0 {
+		t.Fatalf("the retry arrived, yet it is sent again: %+v", kept)
+	}
+}

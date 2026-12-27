@@ -695,3 +695,70 @@ func TestDIUN_UnreadableContainerMakesNewTagAmbiguous(t *testing.T) {
 		}
 	}
 }
+
+type originRegistry struct {
+	fakeRegistry
+	known bool
+}
+
+func (r *originRegistry) HasManifest(context.Context, registry.Reference, string) (bool, error) {
+	return r.known, nil
+}
+
+// A running digest that the registry does not have (a local build) is not
+// proof that the announced image is a rebuild of it.
+func TestDIUN_UnprovenOriginIsNotSafe(t *testing.T) {
+	for known, want := range map[bool]string{true: "safe", false: "review"} {
+		h := minimalHandler(t, func(h *DIUNHandler) {
+			h.Docker = &fakeDocker{
+				containers: []docker.Container{{ID: "c1", Name: "cache", Image: "redis:7.2.1", ImageID: "sha256:l1"}},
+				images:     map[string]*docker.ImageInspect{"sha256:l1": {RepoDigests: []string{"redis@sha256:running"}}},
+			}
+			h.Registry = &originRegistry{known: known}
+		})
+		resp := postJSON(h, map[string]any{"image": "redis:7.2.1", "digest": "sha256:new"})
+		var body diunResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Level != want {
+			t.Errorf("known=%v: level=%q rationale=%q, want %s", known, body.Level, body.Rationale, want)
+		}
+	}
+}
+
+// An image that no container here runs is not worth an alert at review level.
+func TestDIUN_ImageNobodyRunsIsNotRaisedToReview(t *testing.T) {
+	rec := &recordingNotifier{name: "test", min: types.RiskReview}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = &fakeDocker{}
+		h.Notifier = notifier.NewDispatcher([]notifier.Notifier{rec}, nil, time.Second)
+	})
+	resp := postJSON(h, map[string]any{"image": "nginx:1.27.0", "digest": "sha256:new"})
+	if len(rec.got) != 0 || !strings.Contains(resp.Body.String(), "No container on this host") {
+		t.Errorf("sent %+v, response %s", rec.got, resp.Body.String())
+	}
+}
+
+type failingNotifier struct{ recordingNotifier }
+
+func (f *failingNotifier) Notify(context.Context, []notifier.Event) error { return errors.New("down") }
+
+func TestDIUN_RecordsTheChannelThatMissedTheAlert(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = &fakeDocker{containers: []docker.Container{{ID: "c1", Name: "web", Image: "nginx:1.27.0"}}}
+		h.Store = st
+		h.Notifier = notifier.NewDispatcher([]notifier.Notifier{
+			&recordingNotifier{name: "push"}, &failingNotifier{recordingNotifier{name: "email"}},
+		}, nil, time.Second)
+	})
+	postJSON(h, map[string]any{"image": "nginx:1.27.0", "digest": "sha256:new"})
+	missed, err := st.UndeliveredChannels(store.NotificationKey{ContainerID: "web", RegistryDigest: "sha256:new"})
+	if err != nil || len(missed) != 1 || missed[0] != "email" {
+		t.Errorf("missed = %v (%v), want email", missed, err)
+	}
+}

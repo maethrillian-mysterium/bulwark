@@ -16,7 +16,10 @@ const groupThreshold = 5
 
 // DeliveryError is returned by a Notifier that delivered only part of a
 // batch. Failed holds the indexes, into the events passed to Notify, of those
-// that did not arrive. Any other error means none of them did.
+// that did not arrive. It is empty when every event arrived somewhere but a
+// channel with several destinations (Telegram chats, Home Assistant services)
+// missed one of them: sending again would repeat the alert on the others. Any
+// other error means none of the events arrived.
 type DeliveryError struct {
 	Failed []int
 	Err    error
@@ -25,6 +28,10 @@ type DeliveryError struct {
 func (e *DeliveryError) Error() string { return e.Err.Error() }
 func (e *DeliveryError) Unwrap() error { return e.Err }
 
+// partlyDelivered is the error of a message that reached some of a channel's
+// destinations.
+func partlyDelivered(err error) error { return &DeliveryError{Err: err} }
+
 // deliveryErrors collects per-message failures into one DeliveryError.
 type deliveryErrors struct {
 	failed []int
@@ -32,7 +39,10 @@ type deliveryErrors struct {
 }
 
 func (d *deliveryErrors) add(idx []int, err error) {
-	d.failed = append(d.failed, idx...)
+	var partial *DeliveryError
+	if !errors.As(err, &partial) || len(partial.Failed) > 0 {
+		d.failed = append(d.failed, idx...)
+	}
 	d.errs = append(d.errs, err)
 }
 
@@ -93,14 +103,36 @@ func planMessages(events []Event, maxBody int) []message {
 	return append(out, groupWaiting(events, waiting, maxBody)...)
 }
 
+// maxCardRationale (bytes) keeps one long rationale from making the service
+// refuse the whole request.
+const maxCardRationale = 1500
+
+// cardRationale is e's rationale, cut to maxCardRationale.
+func cardRationale(e Event) string {
+	if len(e.Rationale) <= maxCardRationale {
+		return e.Rationale
+	}
+	return cutBytes(e.Rationale, maxCardRationale) + "…"
+}
+
+// cardLimits are what a service accepts in one request. It refuses a request
+// over a limit whole.
+type cardLimits struct {
+	Cards int // event cards in one request
+	Text  int // bytes in the text of a grouped message
+	// Total, when set, caps the summed Size (bytes) of the cards.
+	Total int
+	Size  func(Event) int
+}
+
 // sendCards delivers a batch on a channel that can put several event cards in
-// one request, at most perRequest of them (the services reject a request over
-// their limit whole). Grouped updates go out through group. One failed request
-// does not stop the others.
-func sendCards(events []Event, perRequest, maxBody int, cards func([]Event) error, group func(message) error) error {
+// one request. Grouped updates go out through group. One failed request does
+// not stop the others.
+func sendCards(events []Event, lim cardLimits, cards func([]Event) error, group func(message) error) error {
 	var failed deliveryErrors
 	var idx []int
 	var batch []Event
+	total := 0
 	flush := func() {
 		if len(batch) == 0 {
 			return
@@ -108,9 +140,9 @@ func sendCards(events []Event, perRequest, maxBody int, cards func([]Event) erro
 		if err := cards(batch); err != nil {
 			failed.add(idx, err)
 		}
-		idx, batch = nil, nil
+		idx, batch, total = nil, nil, 0
 	}
-	for _, m := range planMessages(events, maxBody) {
+	for _, m := range planMessages(events, lim.Text) {
 		if m.grouped() {
 			flush()
 			if err := group(m); err != nil {
@@ -118,10 +150,14 @@ func sendCards(events []Event, perRequest, maxBody int, cards func([]Event) erro
 			}
 			continue
 		}
-		idx, batch = append(idx, m.Events...), append(batch, m.Event)
-		if len(batch) == perRequest {
+		size := 0
+		if lim.Total > 0 {
+			size = lim.Size(m.Event)
+		}
+		if len(batch) == lim.Cards || (lim.Total > 0 && total+size > lim.Total) {
 			flush()
 		}
+		idx, batch, total = append(idx, m.Events...), append(batch, m.Event), total+size
 	}
 	flush()
 	return failed.err()

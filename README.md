@@ -557,7 +557,7 @@ notifications:
 
 When more than five updates wait in one scan, a channel gets one list of them
 in the built-in format instead of a message for each. Failures and applied
-updates always arrive on their own. The generic webhooks are never grouped.
+updates are never part of that list. The generic webhooks are never grouped.
 
 | Scheme | URL form | Parameters |
 |---|---|---|

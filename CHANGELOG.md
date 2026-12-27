@@ -10,8 +10,8 @@ All notable changes to Bulwark are recorded here. The format follows
 ### Changed
 
 - More than five waiting updates in one scan arrive as one list per channel
-  instead of one message each. Failures, holds and applied updates still arrive
-  on their own. The generic webhooks are not grouped.
+  instead of one message each. Failures, holds and applied updates are never
+  part of that list, and failures are sent first. The generic webhooks are not grouped.
 - An update whose running image the registry does not know, such as a local
   build, is REVIEW and never SAFE.
 
@@ -26,7 +26,7 @@ All notable changes to Bulwark are recorded here. The format follows
   image ID, is checked under its original name instead of failing with a
   registry error.
 - An alert that a channel failed to deliver is no longer recorded as sent. The
-  next scan retries it on that channel only.
+  next scan that finds the same update retries it on that channel only.
 - An empty `approvals.json` is treated as damage and holds every update.
   Before, it was read as "no decisions", which dropped earlier rejections.
 

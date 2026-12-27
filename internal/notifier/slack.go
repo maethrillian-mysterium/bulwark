@@ -63,7 +63,7 @@ const (
 // Notify sends events as Block Kit messages, up to slackMaxEvents in each.
 // Many waiting updates are sent as a list instead (see planMessages).
 func (s *SlackNotifier) Notify(ctx context.Context, events []Event) error {
-	return sendCards(events, slackMaxEvents, slackMaxText,
+	return sendCards(events, cardLimits{Cards: slackMaxEvents, Text: slackMaxText},
 		func(batch []Event) error { return s.post(ctx, s.payload(batch)) },
 		func(m message) error { return s.post(ctx, s.groupPayload(m)) })
 }
@@ -111,6 +111,8 @@ func (s *SlackNotifier) payload(events []Event) map[string]any {
 	var header string
 	if len(events) == 1 {
 		header = titleFor(events[0])
+	} else if events[0].IsFailure() {
+		header = fmt.Sprintf("Bulwark: %d updates failed or were held", len(events))
 	} else {
 		header = fmt.Sprintf("Bulwark scan: %d update(s)", len(events))
 	}
@@ -145,7 +147,7 @@ func (s *SlackNotifier) payload(events []Event) map[string]any {
 			blocks = append(blocks, map[string]any{
 				"type": "context",
 				"elements": []map[string]any{
-					{"type": "mrkdwn", "text": e.Rationale},
+					{"type": "mrkdwn", "text": cardRationale(e)},
 				},
 			})
 		}

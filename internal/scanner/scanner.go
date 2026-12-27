@@ -522,11 +522,20 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 // Publishers also delete old untagged manifests, so this asks for a review
 // rather than hiding the update.
 func (s *Scanner) unprovenOrigin(ctx context.Context, r Result) string {
-	mc, ok := s.Registry.(ManifestChecker)
-	if !ok || !r.HasUpdate() {
+	if !r.HasUpdate() {
 		return ""
 	}
-	known, err := mc.HasManifest(ctx, r.Reference, r.LocalDigest)
+	return UnprovenOrigin(ctx, s.Registry, r.Reference, r.LocalDigest)
+}
+
+// UnprovenOrigin is that check for one running digest. A resolver that is not
+// a ManifestChecker cannot tell, and gives "".
+func UnprovenOrigin(ctx context.Context, resolver any, ref registry.Reference, digest string) string {
+	mc, ok := resolver.(ManifestChecker)
+	if !ok {
+		return ""
+	}
+	known, err := mc.HasManifest(ctx, ref, digest)
 	switch {
 	case err != nil:
 		return "The registry could not confirm that the running image came from this repository, so the update is not proven to be a rebuild of it."

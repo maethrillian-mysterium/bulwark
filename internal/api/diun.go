@@ -16,6 +16,7 @@ import (
 	"github.com/maethrillian-mysterium/bulwark/internal/notifier"
 	"github.com/maethrillian-mysterium/bulwark/internal/reconcile"
 	"github.com/maethrillian-mysterium/bulwark/internal/registry"
+	"github.com/maethrillian-mysterium/bulwark/internal/scanner"
 	"github.com/maethrillian-mysterium/bulwark/internal/store"
 	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
@@ -290,7 +291,19 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	if assessment.Delta.Kind == types.ChangeNone && (current.Digest == "" || available.Digest == "") {
+	if matched != nil && assessment.Level == types.RiskSafe && current.Digest != "" && current.Digest != available.Digest {
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		if why := scanner.UnprovenOrigin(ctx, h.Registry, ref, current.Digest); why != "" {
+			assessment.Level = types.RiskReview
+			assessment.Confidence = types.ConfidenceLow
+			assessment.Rationale = why
+		}
+		cancel()
+	}
+	if matched == nil && assessment.Delta.Kind == types.ChangeNone {
+		assessment.Confidence = types.ConfidenceLow
+		assessment.Rationale = "No container on this host is known to run this image."
+	} else if assessment.Delta.Kind == types.ChangeNone && (current.Digest == "" || available.Digest == "") {
 		// Same tag and a digest missing on one side: the classifier compared
 		// tags only. "Already current" would be a guess.
 		assessment.Level = max(assessment.Level, types.RiskReview)
@@ -344,14 +357,16 @@ func (h *DIUNHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		results := h.Notifier.Dispatch(r.Context(), []notifier.Event{evt})
 		anyOK := false
-		var missed []string // retried by the next scan, see NotificationRecord
+		// Channels that missed the alert. The next scan retries them if it finds
+		// the same update (not for a new tag or an image no container runs).
+		var missed []string
 		for _, r := range results {
 			if len(r.Undelivered) > 0 {
 				missed = append(missed, r.Notifier)
 			}
-			if r.Ok() && r.Sent > 0 {
+			if len(r.Delivered) > 0 {
 				anyOK = true
-				resp.Notifications += r.Sent
+				resp.Notifications += len(r.Delivered)
 			}
 		}
 		if anyOK && h.Store != nil {

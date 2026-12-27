@@ -148,35 +148,34 @@ func cycleHealthError(res scanCycleResult, err error) error {
 	return nil
 }
 
-// undeliveredNotifications reports an error when the cycle dispatched events
-// and no channel delivered any of them.
+// undeliveredNotifications reports an error when an alarm, or everything the
+// cycle dispatched, arrived on no channel. Retries (Event.OnlyChannels) do not
+// count: another channel already delivered those alerts, so one dead channel
+// does not make every later cycle unhealthy.
 func undeliveredNotifications(res scanCycleResult) error {
-	if len(res.Dispatched) == 0 || len(res.Dispatch) == 0 {
-		return nil
-	}
-	attempted, delivered := 0, 0
-	for _, d := range res.Dispatch {
-		if d.Sent == 0 {
-			continue // the channel filtered everything out; it attempted nothing
+	delivered, lost, alarms := 0, 0, 0
+	for i, e := range res.Dispatched {
+		if len(e.OnlyChannels) > 0 {
+			continue
 		}
-		attempted++
-		if d.Ok() {
+		ok, failed := deliveryOf(i, res.Dispatch)
+		switch {
+		case ok:
 			delivered++
+		case len(failed) > 0:
+			lost++
+			if e.IsFailure() {
+				alarms++
+			}
 		}
 	}
-	if attempted == 0 || delivered > 0 {
-		return nil
+	if alarms > 0 {
+		return fmt.Errorf("%d failure/rollback notification(s) were delivered on no channel", alarms)
 	}
-	failures := 0
-	for _, e := range res.Dispatched {
-		if e.IsFailure() {
-			failures++
-		}
+	if lost > 0 && delivered == 0 {
+		return fmt.Errorf("%d notification(s) were delivered on no channel", lost)
 	}
-	if failures > 0 {
-		return fmt.Errorf("%d failure/rollback notification(s) were delivered on no channel (%d channel(s) errored)", failures, attempted)
-	}
-	return fmt.Errorf("notifications were delivered on no channel (%d channel(s) errored)", attempted)
+	return nil
 }
 
 // runScanCycle executes one full pipeline iteration: scan → events → dedup
