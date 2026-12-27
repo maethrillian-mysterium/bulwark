@@ -17,6 +17,7 @@ These are the documents we publish and keep current for people who run bulwark.
 | Label modes: opt-in, monitor-only, depends-on | [label-modes.md](label-modes.md) |
 | Trust-label records and upgrading | [label-provenance.md](label-provenance.md) |
 | Image cooldown | [cooldown.md](cooldown.md) |
+| Read-only MCP server for AI agents | [mcp.md](mcp.md) |
 | Platform support (tiers) | [platform-support.md](platform-support.md) |
 | Coming from Watchtower or DIUN | [migrating-from-watchtower-diun.md](migrating-from-watchtower-diun.md) |
 | Smoke-test playbook | [UAT.md](UAT.md) |
@@ -31,6 +32,7 @@ README links to them; the behaviour they describe is documented above.
 - [`design/decision-progressive-enforcement.md`](design/decision-progressive-enforcement.md)
 - [`design/decision-floating-tags.md`](design/decision-floating-tags.md)
 - [`design/decision-admit-var-digest.md`](design/decision-admit-var-digest.md)
+- [`design/decision-mcp-read-only.md`](design/decision-mcp-read-only.md)
 - [`design/decision-testing-quality-tiers.md`](design/decision-testing-quality-tiers.md)
 
 ## Internal engineering notes

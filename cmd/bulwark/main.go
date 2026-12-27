@@ -23,6 +23,8 @@
 //	bulwark queue                inspect / approve / reject pending REVIEW updates;
 //	                             decisions silence notifications about specific
 //	                             (container, digest) pairs forever
+//	bulwark mcp                  serve scan results, verdicts, history and dry runs to AI
+//	                             agents over MCP; it cannot approve, pin or apply
 package main
 
 import (
@@ -108,6 +110,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return cmdReconcile(args[1:], stdout, stderr)
 	case "admit":
 		return cmdAdmit(args[1:], stdout, stderr)
+	case "mcp":
+		return cmdMCP(args[1:], stdout, stderr)
 	case "init":
 		return cmdInit(args[1:], stdout, stderr)
 	default:
@@ -141,6 +145,7 @@ Commands:
   audit               Tail the append-only audit log of decisions + applies
   snapshot            List / restore / prune filesystem snapshots
   admit               Gate a compose deploy on supply-chain posture (exit-code)
+  mcp                 Serve bulwark's records to AI agents, read-only (MCP)
   init                Generate a starter config + bearer token
 
 Run "bulwark <command> --help" for command-specific options.`)
