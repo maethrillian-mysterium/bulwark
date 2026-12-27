@@ -188,6 +188,7 @@ Flags:`)
 	}
 	if st != nil {
 		scn.FirstSeen = st.FirstSeen
+		scn.Versions = st
 	}
 
 	var dispatcher *notifier.Dispatcher

@@ -50,7 +50,8 @@ type Client struct {
 	insecureClient *http.Client // lazily built by httpFor; guarded by tokensMu
 
 	tokensMu sync.Mutex
-	tokens   map[string]string // key: host|scope
+	tokens   map[string]string    // key: host|scope
+	limits   map[string]pullLimit // key: host; guarded by tokensMu
 }
 
 // New returns a Client with sensible defaults: 30s HTTP timeout and a
@@ -156,7 +157,22 @@ func (c *Client) endpoint(registry, path string) string {
 // sent to the realm, so anything else is refused before any request.
 var repositoryName = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*$`)
 
+// doManifest sends a request for a manifest or blob, answering an auth
+// challenge once. A 429 is a *RateLimitError.
 func (c *Client) doManifest(ctx context.Context, method, endpoint, registry, repository string) (*http.Response, error) {
+	resp, err := c.doAuthenticated(ctx, method, endpoint, registry, repository)
+	if err != nil {
+		return nil, err
+	}
+	c.noteLimit(registry, method, resp.Header)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		_ = resp.Body.Close()
+		return nil, &RateLimitError{Registry: registry}
+	}
+	return resp, nil
+}
+
+func (c *Client) doAuthenticated(ctx context.Context, method, endpoint, registry, repository string) (*http.Response, error) {
 	if !repositoryName.MatchString(repository) {
 		return nil, fmt.Errorf("registry: invalid repository name %q", repository)
 	}
@@ -310,6 +326,9 @@ func (c *Client) fetchBearerToken(ctx context.Context, host string, params map[s
 		return "", fmt.Errorf("registry: token request: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return "", &RateLimitError{Registry: host}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("registry: token request: %s", resp.Status)
 	}

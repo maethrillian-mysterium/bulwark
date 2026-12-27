@@ -419,6 +419,7 @@ Flags:`)
 		}
 		if st != nil {
 			scn.FirstSeen = st.FirstSeen
+			scn.Versions = st
 		}
 		// snapshotOverrides lets the apply pipeline read per-container
 		// UI overrides from the configstore. A nil configstore yields

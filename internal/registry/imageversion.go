@@ -37,6 +37,10 @@ func (c *Client) ImageVersion(ctx context.Context, ref Reference, digest string)
 	if !IsSHA256Digest(digest) {
 		return "", fmt.Errorf("registry: ImageVersion needs a sha256 digest, got %q", digest)
 	}
+	// Up to two manifest GETs: the index and one platform.
+	if err := c.reservePulls(ref.Registry, 2); err != nil {
+		return "", err
+	}
 	body, err := c.getVerified(ctx, ref, "manifests", digest, manifestBodyReadCap)
 	if err != nil {
 		return "", err
