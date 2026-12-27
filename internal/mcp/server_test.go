@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ type fakeSource struct {
 	decisions []Decision
 	holds     []Hold
 	failure   *Failure
-	audit     []AuditEvent
+	audit     AuditLog
 
 	scanErr, decisionErr, holdErr, failureErr error
 }
@@ -48,7 +49,10 @@ func (f *fakeSource) Scan(_ context.Context, id string) (*Scan, error) {
 	}
 	return f.scan, nil
 }
-func (f *fakeSource) Scans(context.Context, int) ([]Scan, error) { return f.scans, nil }
+func (f *fakeSource) Scans(_ context.Context, offset, limit int) ([]Scan, int, error) {
+	start := min(offset, len(f.scans))
+	return f.scans[start:min(start+limit, len(f.scans))], len(f.scans), nil
+}
 func (f *fakeSource) Decisions(context.Context) ([]Decision, error) {
 	return f.decisions, f.decisionErr
 }
@@ -56,7 +60,7 @@ func (f *fakeSource) Holds(context.Context, Entry) ([]Hold, error) { return f.ho
 func (f *fakeSource) Failure(context.Context, string) (*Failure, error) {
 	return f.failure, f.failureErr
 }
-func (f *fakeSource) Audit(context.Context) ([]AuditEvent, error) { return f.audit, nil }
+func (f *fakeSource) Audit(context.Context) (AuditLog, error) { return f.audit, nil }
 
 type fakeDrySource struct {
 	fakeSource
@@ -229,8 +233,8 @@ func TestProtocol_MalformedMessages(t *testing.T) {
 func TestProtocol_LegacyHandshake(t *testing.T) {
 	h := newHandler(t, &fakeSource{})
 	for asked, want := range map[string]string{
-		"2025-11-25": "2025-11-25", "2025-06-18": "2025-06-18", "2025-03-26": "2025-03-26",
-		"2024-11-05": latestLegacy, "2099-01-01": latestLegacy, "": latestLegacy,
+		"2025-11-25": "2025-11-25", "2025-06-18": "2025-06-18",
+		"2025-03-26": latestLegacy, "2024-11-05": latestLegacy, "2099-01-01": latestLegacy, "": latestLegacy,
 	} {
 		w := post(h, `{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"`+asked+`","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`, nil)
 		var res struct {
@@ -381,4 +385,80 @@ func TestCall_CleansWhatPublishersWrote(t *testing.T) {
 	if !strings.Contains(src.scan.Entries[0].Rationale, "\u200b") {
 		t.Error("cleaning changed the source's own data, which other requests share")
 	}
+}
+
+func TestCleanText(t *testing.T) {
+	x := strings.Repeat("a1B2", 10) // built up, so secret scanners stay quiet
+	for in, want := range map[string]string{
+		// Masked.
+		"gh" + "p_" + x: "***",
+		"https://hooks.slack.com/services/T0/B0/x":                  "https://hooks.slack.com/***",
+		"Authorization: token " + x + " end":                        "Authorization: *** end",
+		"Basic " + x:                                                "Basic ***",
+		"api_" + "key=" + x + "&b=1":                                "api_key=***&b=1",
+		`{"pass` + `word":"` + x + `"}`:                             `{"password":"***"}`,
+		"tok" + "en: " + x:                                          "token: ***",
+		"https://e.example/x?X-Amz-Signature=" + x:                  "https://e.example/x?X-Amz-Signature=***",
+		"open /srv/private/data/first-seen.json: permission denied": "open [path]: permission denied",
+		"hook /hooks/x.sh failed":                                   "hook [path] failed",
+		"unix:///var/run/docker.sock":                               "unix:///var/run/docker.sock",
+		// Left alone: the trust gate's reasons, images, URLs, names.
+		"signature: untrusted or unsigned":           "signature: untrusted or unsigned",
+		"signature: trusted":                         "signature: trusted",
+		"signature: unable to verify (no tool)":      "signature: unable to verify (no tool)",
+		"ghcr.io/me/secret:v2":                       "ghcr.io/me/secret:v2",
+		"example.com/x/token:1.2.3@sha256:abc":       "example.com/x/token:1.2.3@sha256:abc",
+		"https://github.com/o/r/releases/tag/v1.2.3": "https://github.com/o/r/releases/tag/v1.2.3",
+		"/web":        "/web",
+		"linux/amd64": "linux/amd64",
+	} {
+		if got := cleanText(in); got != want {
+			t.Errorf("cleanText(%.60q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Agents call tools in parallel; the recorded data is decoded for one at a
+// time, so that memory stays bounded.
+func TestCall_ReadsOneAtATime(t *testing.T) {
+	src := &slowSource{}
+	h := newHandler(t, src)
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			post(h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bulwark_list_audit_events"}}`, nil)
+		})
+	}
+	wg.Wait()
+	if src.calls != 10 || src.most != 1 {
+		t.Errorf("%d calls, %d at once; want 10, 1", src.calls, src.most)
+	}
+
+	// A caller that gives up does not wait for its turn.
+	s := &Server{reading: make(chan struct{}, 1), tools: buildTools(src), logger: slog.Default()}
+	s.reading <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if res, rerr := s.call(ctx, params{Name: ToolListAudit}); rerr != nil || res["isError"] != true {
+		t.Errorf("cancelled caller: %v, %v", res, rerr)
+	}
+}
+
+type slowSource struct {
+	fakeSource
+	mu               sync.Mutex
+	calls, now, most int
+}
+
+func (s *slowSource) Audit(context.Context) (AuditLog, error) {
+	s.mu.Lock()
+	s.calls++
+	s.now++
+	s.most = max(s.most, s.now)
+	s.mu.Unlock()
+	time.Sleep(2 * time.Millisecond)
+	s.mu.Lock()
+	s.now--
+	s.mu.Unlock()
+	return AuditLog{}, nil
 }

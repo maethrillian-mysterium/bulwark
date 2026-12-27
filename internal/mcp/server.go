@@ -44,7 +44,8 @@ const (
 	latestLegacy  = "2025-11-25"
 )
 
-var legacyVersions = []string{latestLegacy, "2025-06-18", "2025-03-26"}
+// 2025-03-26 is left out: it requires servers to accept JSON-RPC batches.
+var legacyVersions = []string{latestLegacy, "2025-06-18"}
 
 func supportedVersions() []string { return append([]string{modernVersion}, legacyVersions...) }
 
@@ -89,6 +90,10 @@ type Server struct {
 	logger   *slog.Logger
 	tools    []tool
 	listed   []listedTool
+	// reading admits one call at a time to the recorded data. Agents call
+	// tools in parallel, and a scan record or the audit tail takes megabytes
+	// to decode.
+	reading chan struct{}
 }
 
 // New returns a handler serving src's tools at Path and an unauthenticated
@@ -103,7 +108,7 @@ func New(src Source, o Options) (http.Handler, error) {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
-	s := &Server{tokenSum: sha256.Sum256([]byte(o.Token)), version: o.Version, logger: o.Logger, tools: buildTools(src)}
+	s := &Server{tokenSum: sha256.Sum256([]byte(o.Token)), version: o.Version, logger: o.Logger, tools: buildTools(src), reading: make(chan struct{}, 1)}
 	for _, t := range s.tools {
 		s.listed = append(s.listed, listedTool{
 			Name: t.name, Title: t.title, Description: t.description,
@@ -391,6 +396,14 @@ func (s *Server) call(ctx context.Context, p params) (map[string]any, *rpcError)
 		return nil, &rpcError{Code: codeInvalidParams, Message: "Unknown tool", status: http.StatusOK}
 	}
 	start := time.Now()
+	if !s.tools[i].openWorld { // a dry run can take long; it has its own limit
+		select {
+		case s.reading <- struct{}{}:
+			defer func() { <-s.reading }()
+		case <-ctx.Done():
+			return textResult("the request ended before it was served", true), nil
+		}
+	}
 	v, err := s.tools[i].call(ctx, p.Arguments)
 
 	var ue *UserError

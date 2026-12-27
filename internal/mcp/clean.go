@@ -12,15 +12,25 @@ const maxText = 1500
 
 var (
 	urlUserinfo = regexp.MustCompile(`://[^/\s"'<>]*@`)
+	authHeader  = regexp.MustCompile(`(?i)\b(authorization["']?\s*[=:]\s*["']?)[^\s"',;]+(?:\s+[^\s"',;]+)?`)
 	authScheme  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	secretPair  = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|signature))(["']?\s*[=:]\s*["']?)[^\s"'&,;]+`)
+	// A colon needs a space or quote after it, or the tag of an image called
+	// ".../token:1.2" would be masked. "signature:" opens the trust gate's own
+	// reasons, so that name counts only in a query string.
+	secretPair = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key))(["']?\s*=\s*["']?|["']?:(?:\s+["']?|["']))[^\s"'&,;]+`)
+	signature  = regexp.MustCompile(`(?i)\b([a-z0-9_-]*signature=)[^\s"'&,;]+`)
+	knownToken = regexp.MustCompile(`\b(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-|AKIA)[A-Za-z0-9_-]{8,}`)
+	slackHook  = regexp.MustCompile(`(hooks\.slack\.com/)[^\s"'<>]+`)
+	// Two or more components, so a "/name" container is left alone.
+	filePath = regexp.MustCompile(`(^|[\s"'(=:,])(?:/[\w.@+-]+){2,}/?`)
 )
 
 // cleanText makes one string fit for an agent. Container names, image
 // references, error texts and rationales can carry text that a publisher or a
 // registry wrote, so control and invisible formatting characters are removed
-// (they can hide instructions from a person reviewing the transcript), and
-// anything shaped like a credential is masked in case an error quoted one.
+// (they can hide instructions from a person reviewing the transcript). Common
+// forms of credentials, and file paths on the host, are masked in case an
+// error quoted one.
 func cleanText(s string) string {
 	s = strings.ToValidUTF8(s, "\uFFFD")
 	s = strings.Map(func(r rune) rune {
@@ -33,8 +43,13 @@ func cleanText(s string) string {
 		return r
 	}, s)
 	s = urlUserinfo.ReplaceAllString(s, "://***@")
+	s = authHeader.ReplaceAllString(s, "$1***")
 	s = authScheme.ReplaceAllString(s, "$1 ***")
 	s = secretPair.ReplaceAllString(s, "$1$2***")
+	s = signature.ReplaceAllString(s, "$1***")
+	s = knownToken.ReplaceAllString(s, "***")
+	s = slackHook.ReplaceAllString(s, "$1***")
+	s = filePath.ReplaceAllString(s, "$1[path]")
 	if r := []rune(s); len(r) > maxText {
 		s = string(r[:maxText]) + " [truncated]"
 	}

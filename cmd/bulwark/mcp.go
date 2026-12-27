@@ -215,6 +215,7 @@ func mcpScan(c mcpScanConfig) (mcpsource.ScanFunc, error) {
 	if err != nil {
 		return nil, err
 	}
+	engine := dc.ReadOnly() // the only use of dc
 	reg := c.registry
 	if reg == nil {
 		rc := registry.New()
@@ -247,7 +248,7 @@ func mcpScan(c mcpScanConfig) (mcpsource.ScanFunc, error) {
 			policy = effective.ClassifierConfig()
 		}
 		s := &scanner.Scanner{
-			Logger: c.logger, Docker: dc.ReadOnly(), Registry: reg, Notes: notes,
+			Logger: c.logger, Docker: engine, Registry: reg, Notes: notes,
 			Classifier: classifier.New(policy), Config: effective,
 			CVE: cveSource, CVEThreshold: cveThreshold,
 			TrustedLabels: trusted, FirstSeen: c.store.LookupFirstSeen,

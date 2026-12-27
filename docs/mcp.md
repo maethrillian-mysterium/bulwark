@@ -20,15 +20,20 @@ so it can have less access than the daemon has.
 | `bulwark_list_audit_events` | Applies, failures, rollbacks, holds, decisions, canary steps and scans |
 | `bulwark_dry_run_scan` | A scan run now that records, notifies and changes nothing |
 
-What agents do not see: who made a decision, the note they left, changes to
-bulwark's settings, notifiers and trust labels, and the text of release notes.
-Text that looks like a credential is masked in every answer.
+What agents do not see: who made a decision, the note they left, the reason
+given for a break-glass, changes to bulwark's settings, notifiers and trust
+labels, and the text of release notes. Common forms of credentials and file
+paths on the host are masked in every answer. Error texts can still name
+registries and hosts.
+
+The audit log is read from its end, about the newest 15,000 events.
 
 **The dry run** compares running images with their registries and classifies
 the difference. It does not run the signature and vulnerability gate, and each
 answer lists what it did not check. It reads the same registries as the daemon
 and spends the same rate limit, so it runs at most once per
-`--dry-run-interval` (default `1h`); calls in between get the last result. It
+`--dry-run-interval` (default `1h`); calls in between get the last result. The
+interval starts again when the server restarts. The dry run
 does not read release notes unless you pass `--fetch-notes`, so the daemon may
 rate an update riskier than the dry run does.
 
@@ -39,11 +44,13 @@ start if it sees that this is also the API or DIUN token, because the API
 token can approve updates.
 
 ```sh
+mkdir -p secrets
 (umask 077; openssl rand -hex 32 > ./secrets/mcp_token)
+# The file must belong to the user inside the image, which is not root:
+sudo chown "$(docker run --rm --entrypoint id ghcr.io/maethrillian-mysterium/bulwark:<release tag> -u bulwark)" ./secrets/mcp_token
 ```
 
-The container's user must be able to read that file. Add a service next to the
-one in [`docker-compose.example.yaml`](../docker-compose.example.yaml):
+Add a service next to the one in [`docker-compose.example.yaml`](../docker-compose.example.yaml):
 
 ```yaml
 services:
@@ -124,7 +131,7 @@ header `Authorization: Bearer <token>`. For clients that take JSON:
 ```
 
 The server is stateless and speaks protocol revision 2026-07-28 as well as
-2025-11-25, 2025-06-18 and 2025-03-26. It refuses requests that carry an
+2025-11-25 and 2025-06-18. It refuses requests that carry an
 `Origin` header, so a web page cannot use it. Each client address gets 30
 requests at once and two per second after that.
 

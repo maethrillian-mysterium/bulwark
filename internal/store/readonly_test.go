@@ -5,13 +5,15 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
 
 // Whoever adds a method here widens what the MCP server can do. It must read.
 func TestReadOnly_MethodSet(t *testing.T) {
-	want := []string{"GetScan", "ListApprovals", "ListScans", "LookupFailedDigest", "LookupFirstSeen", "ReadAudit", "StackHoldsForContainer"}
+	want := []string{"GetScan", "ListApprovals", "LookupFailedDigest", "LookupFirstSeen", "ScanIDs", "StackHoldsForContainer", "TailAudit"}
 	typ := reflect.TypeFor[*ReadOnly]()
 	var got []string
 	for i := range typ.NumMethod() {
@@ -44,9 +46,9 @@ func TestOpenReadOnly_CreatesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	_, e1 := r.ListScans(0)
+	_, e1 := r.ScanIDs()
 	_, e2 := r.ListApprovals()
-	_, e3 := r.ReadAudit(0)
+	_, e3 := r.TailAudit(100)
 	_, e4 := r.LookupFailedDigest("sha256:x")
 	_, e5 := r.StackHoldsForContainer("i", "n", "p")
 	seen, e6 := r.LookupFirstSeen("repo", "sha256:x", now)
@@ -89,5 +91,60 @@ func TestReadOnly_LookupFirstSeenMatchesFirstSeen(t *testing.T) {
 	}
 	if _, err := r.LookupFirstSeen("repo", "sha256:x", t0); err == nil {
 		t.Error("a damaged file must be an error, so the update is deferred")
+	}
+}
+
+func TestReadOnly_TailAudit(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	r, err := OpenReadOnly(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := func(i int) string { return `{"action":"a` + strconv.Itoa(i) + `"}` + "\n" }
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(n int64) (string, AuditTail) {
+		t.Helper()
+		tail, err := r.TailAudit(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, e := range tail.Events {
+			got = append(got, e.Action)
+		}
+		return strings.Join(got, " "), tail
+	}
+
+	write(line(1) + "garbage\n\n" + line(2) + line(3) + `{"action":"half-writ`)
+	if got, tail := read(1 << 20); got != "a3 a2 a1" || tail.Damaged != 1 || tail.Partial {
+		t.Errorf("whole log: %q %+v", got, tail)
+	}
+	write(line(1) + line(2) + line(3))
+	n := int64(len(line(1)))
+	if got, tail := read(2*n + 3); got != "a3 a2" || tail.Damaged != 0 || !tail.Partial {
+		t.Errorf("tail: %q %+v", got, tail)
+	}
+	if got, tail := read(n - 2); got != "" || !tail.Partial {
+		t.Errorf("window inside one line: %q %+v", got, tail)
+	}
+}
+
+func TestReadOnly_EmptyApprovalsFileIsDamage(t *testing.T) {
+	dir := t.TempDir()
+	r, err := OpenReadOnly(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(r.s.approvalsPath(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ListApprovals(); err == nil {
+		t.Error("an empty approvals file read as no decisions")
 	}
 }

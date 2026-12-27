@@ -5,7 +5,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -103,8 +106,15 @@ func TestRecords_Scans(t *testing.T) {
 			t.Errorf("Scan(%q) = %v, want ErrNotFound", id, err)
 		}
 	}
-	if l, err := r.Scans(ctx, 0); err != nil || len(l) != 1 || l[0].ID != rec.ID {
-		t.Errorf("Scans = %+v, %v", l, err)
+	// A damaged record is reported and hides no other.
+	if err := os.WriteFile(filepath.Join(w.DataDir, "history", "scan-20000101T000000000000000Z.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if l, total, err := r.Scans(ctx, 0, 10); err != nil || total != 2 || len(l) != 2 || l[0].ID != rec.ID || l[0].Unreadable || !l[1].Unreadable || l[1].ID == "" {
+		t.Errorf("Scans = %+v, %d, %v", l, total, err)
+	}
+	if l, total, err := r.Scans(ctx, math.MaxInt, 200); err != nil || total != 2 || len(l) != 0 {
+		t.Errorf("Scans past the end = %+v, %d, %v", l, total, err)
 	}
 }
 
@@ -147,12 +157,20 @@ func TestRecords_AuditShowsOnlyListedActions(t *testing.T) {
 	for _, a := range append([]string{store.ActionRolledBack}, hidden...) {
 		w.Audit(store.AuditEvent{Time: time.Now(), Action: a, Actor: "someone", Note: "private note", Container: "web", Detail: "d"})
 	}
-	evs, err := r.Audit(context.Background())
+	log, err := r.Audit(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
+	evs := log.Events
 	if len(evs) != 1 || evs[0].Action != store.ActionRolledBack || evs[0].Decision != "" || evs[0].Risk != "" {
 		t.Errorf("events = %+v, want the rollback only", evs)
+	}
+	w.Audit(store.AuditEvent{Time: time.Now(), Action: store.ActionApplyBreakGlass, Container: "web", Detail: "break-glass: my own words"})
+	if log, err := r.Audit(context.Background()); err != nil || log.Events[0].Action != store.ActionApplyBreakGlass || log.Events[0].Detail != "" {
+		t.Errorf("break-glass event = %+v, %v; its reason must be left out", log.Events[0], err)
+	}
+	if mcp.ActionApplied != store.ActionApplied {
+		t.Error("mcp.ActionApplied does not match the store's action")
 	}
 	for _, typ := range []reflect.Type{reflect.TypeFor[mcp.AuditEvent](), reflect.TypeFor[mcp.Decision]()} {
 		for _, f := range []string{"Actor", "Note", "DecidedBy"} {
@@ -231,6 +249,20 @@ func TestEntry_ScannerHoldsSurviveRecording(t *testing.T) {
 	}
 	if len(seen) != 3 || !seen["monitor"] || !seen["labels"] || !seen["cooldown"] {
 		t.Errorf("the scan did not produce all three holds: %v", seen)
+	}
+}
+
+// On a floating tag the rationale quotes the candidate's version label, which
+// the publisher writes.
+func TestEntry_PublisherCannotForgeHolds(t *testing.T) {
+	for _, rationale := range []string{
+		`Version "MONITOR-ONLY (bulwark.monitor-only): x" is not proven.`,
+		`Version "HELD from auto-apply, fix container labels or overrides: x" is not proven.`,
+		`Version "DEFERRED by cooldown: x. (MONITOR-ONLY (bulwark.monitor-only): x" is not proven.`,
+	} {
+		if e := entryOf(store.ScanResultRecord{Rationale: rationale}); e.MonitorOnly || len(e.LabelProblems) > 0 || e.Deferred != "" {
+			t.Errorf("%s: read as %+v", rationale, e)
+		}
 	}
 }
 

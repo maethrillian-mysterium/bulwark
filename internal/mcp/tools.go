@@ -123,12 +123,12 @@ type page struct {
 	Offset int `json:"offset"`
 }
 
-func (p *page) normalize() error {
-	if p.Limit < 0 || p.Limit > maxLimit {
+// firstPage holds the defaults; decode the arguments over it.
+func firstPage() page { return page{Limit: defaultLimit} }
+
+func (p page) check() error {
+	if p.Limit < 1 || p.Limit > maxLimit {
 		return userErrorf("limit must be between 1 and %d", maxLimit)
-	}
-	if p.Limit == 0 {
-		p.Limit = defaultLimit
 	}
 	if p.Offset < 0 {
 		return userErrorf("offset must not be negative")
@@ -252,10 +252,11 @@ func (t *toolset) listContainers(ctx context.Context, raw json.RawMessage) (any,
 		ScanID  string `json:"scan_id"`
 		page
 	}
+	in.page = firstPage()
 	if err := decodeArgs(raw, &in); err != nil {
 		return nil, err
 	}
-	if err := errors.Join(in.normalize(), oneOf("status", in.Status, statusCurrent, statusUpdate, statusSkipped, statusError, statusUnknown)); err != nil {
+	if err := errors.Join(in.check(), oneOf("status", in.Status, statusCurrent, statusUpdate, statusSkipped, statusError, statusUnknown)); err != nil {
 		return nil, asUserError(err)
 	}
 	var scan *Scan
@@ -311,6 +312,19 @@ func decisionFor(e Entry, all []Decision) (string, time.Time) {
 	return decisionRejected, newest.DecidedAt.UTC()
 }
 
+// appliedAt returns when bulwark applied e's update after scan looked at it,
+// or zero. The daemon records a scan as it was before its own apply phase, so
+// until the next scan an applied update still reads as available.
+func appliedAt(e Entry, scan *Scan, audit AuditLog) time.Time {
+	for _, ev := range audit.Events {
+		if ev.Action == ActionApplied && ev.Container == e.Container && ev.Digest == e.CandidateDigest && e.CandidateDigest != "" &&
+			!ev.Time.Before(scan.StartedAt) && !strings.HasPrefix(ev.Detail, "dry-run") {
+			return ev.Time.UTC()
+		}
+	}
+	return time.Time{}
+}
+
 type pendingRow struct {
 	Container string    `json:"container"`
 	Image     string    `json:"image"`
@@ -320,6 +334,7 @@ type pendingRow struct {
 	From      string    `json:"from,omitempty"`
 	To        string    `json:"to,omitempty"`
 	Decision  string    `json:"decision"`
+	AppliedAt time.Time `json:"applied_at,omitzero"`
 	Security  *Security `json:"security,omitempty"`
 }
 
@@ -330,10 +345,11 @@ func (t *toolset) listPending(ctx context.Context, raw json.RawMessage) (any, er
 		Decision string `json:"decision"`
 		page
 	}
+	in.page = firstPage()
 	if err := decodeArgs(raw, &in); err != nil {
 		return nil, err
 	}
-	if err := errors.Join(in.normalize(),
+	if err := errors.Join(in.check(),
 		oneOf("risk", in.Risk, "safe", "review", "breaking"),
 		oneOf("decision", in.Decision, decisionPending, decisionApproved, decisionRejected)); err != nil {
 		return nil, asUserError(err)
@@ -346,6 +362,10 @@ func (t *toolset) listPending(ctx context.Context, raw json.RawMessage) (any, er
 	if err != nil {
 		return nil, err
 	}
+	audit, err := t.src.Audit(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var rows []pendingRow
 	for _, e := range scan.Entries {
 		if e.status() != statusUpdate {
@@ -355,7 +375,8 @@ func (t *toolset) listPending(ctx context.Context, raw json.RawMessage) (any, er
 		if (in.Project != "" && e.Project != in.Project) || (in.Risk != "" && e.Risk != in.Risk) || (in.Decision != "" && state != in.Decision) {
 			continue
 		}
-		r := pendingRow{Container: e.Container, Image: e.Image, Project: e.Project, Risk: e.Risk, Change: e.Change, From: e.From, To: e.To, Decision: state}
+		r := pendingRow{Container: e.Container, Image: e.Image, Project: e.Project, Risk: e.Risk, Change: e.Change, From: e.From, To: e.To, Decision: state,
+			AppliedAt: appliedAt(e, scan, audit)}
 		if e.Security != nil {
 			s := *e.Security
 			s.IDs = nil // in full from the explain tool
@@ -395,6 +416,7 @@ type verdict struct {
 	Deferred        string    `json:"deferred,omitempty"`
 	Decision        string    `json:"decision,omitempty"`
 	DecidedAt       time.Time `json:"decided_at,omitzero"`
+	AppliedAt       time.Time `json:"applied_at,omitzero"`
 	Holds           []Hold    `json:"holds,omitempty"`
 	EarlierFailure  *Failure  `json:"earlier_failure,omitempty"`
 	// Unknown lists records that could not be read. Bulwark holds an update
@@ -404,8 +426,9 @@ type verdict struct {
 }
 
 // explainEntry builds the verdict of e, with the human decision, holds and
-// failures that bear on it. onReadError receives the errors behind Unknown.
-func (t *toolset) explainEntry(ctx context.Context, e Entry) (verdict, error) {
+// failures that bear on it. scan is the recorded scan e is from, or nil for a
+// dry run. The error joins the causes behind Unknown.
+func (t *toolset) explainEntry(ctx context.Context, e Entry, scan *Scan) (verdict, error) {
 	row := rowOf(e)
 	v := verdict{
 		Container: e.Container, Image: e.Image, Project: e.Project, Status: row.Status, Reason: row.Reason,
@@ -435,14 +458,23 @@ func (t *toolset) explainEntry(ctx context.Context, e Entry) (verdict, error) {
 		} else {
 			v.EarlierFailure = f
 		}
+		if scan != nil {
+			if audit, err := t.src.Audit(ctx); err != nil {
+				readErrs = append(readErrs, err)
+				v.Unknown = append(v.Unknown, "applied_at")
+			} else {
+				v.AppliedAt = appliedAt(e, scan, audit)
+			}
+		}
 	}
 	v.NextStep = nextStep(v)
 	return v, errors.Join(readErrs...)
 }
 
-// nextStep says in plain words what has to happen next. It follows the order
-// of applyEligibility in cmd/bulwark/apply.go and never promises an apply:
-// the trust gate, holds and maintenance windows still decide at apply time.
+// nextStep says in plain words what has to happen next. It mirrors
+// applyEligibility in cmd/bulwark/apply.go (TestMCP_AdviceMatchesEligibility
+// compares the two) and never promises an apply: the server does not know the
+// daemon's flags, and the trust gate still decides at apply time.
 func nextStep(v verdict) string {
 	switch v.Status {
 	case statusCurrent:
@@ -454,13 +486,20 @@ func nextStep(v verdict) string {
 	case statusUnknown:
 		return "The running or the registry digest is not known, so bulwark cannot tell whether there is an update and applies nothing."
 	}
-	failedSince := v.EarlierFailure != nil && (v.Decision != decisionApproved || !v.DecidedAt.After(v.EarlierFailure.FailedAt))
+	approved := v.Decision == decisionApproved
+	// The apply phase judges a container again after a newer approval.
+	held := slices.ContainsFunc(v.Holds, func(h Hold) bool { return !approved || !v.DecidedAt.After(h.HeldAt) })
+	failedSince := v.EarlierFailure != nil && (!approved || !v.DecidedAt.After(v.EarlierFailure.FailedAt))
 	switch {
+	case !v.AppliedAt.IsZero():
+		return "Nothing to do: bulwark applied this update after the scan. The next scan shows the new state."
 	case len(v.Unknown) > 0:
 		return "Some of bulwark's records could not be read (see unknown). Bulwark holds an update when that happens; a person should check the daemon."
 	case v.MonitorOnly:
 		return "This container is monitor-only: bulwark reports updates and never applies them."
-	case v.Risk != "safe" && v.Risk != "review":
+	case v.Risk != "safe" && v.Risk != "review" && v.Risk != "breaking":
+		return "Bulwark could not rate the risk of this update and never applies it."
+	case v.Risk == "breaking":
 		return "Breaking updates are never applied by bulwark, even when approved. A person has to do this one by hand."
 	case v.Decision == decisionRejected:
 		return "A person rejected this exact image, so it is not applied."
@@ -468,12 +507,14 @@ func nextStep(v verdict) string {
 		return "This exact image failed or was rolled back before. It is held until a person approves it again."
 	case len(v.LabelProblems) > 0:
 		return "Held until a person fixes the container's bulwark labels or overrides."
-	case len(v.Holds) > 0:
+	case held:
 		return "Held for the recorded reasons. A person has to resolve them."
-	case v.Deferred != "":
+	case approved:
+		return "A person approved this exact image. Bulwark applies it at a coming cycle if automatic apply is on, a blocking vulnerability scan is configured, and the image passes the trust gate."
+	case v.Deferred != "" && v.Risk == "safe":
 		return "Deferred by the image cooldown unless a person approves it."
-	case v.Decision == decisionApproved:
-		return "A person approved this exact image. If automatic apply is on, bulwark applies it at a coming cycle, provided it passes the trust gate."
+	case v.Deferred != "":
+		return "Waiting for a person to approve or reject it. The image cooldown is still running; it does not replace the approval."
 	case v.Risk == "safe":
 		return "Bulwark applies this on its own only if automatic apply is on and the image passes the vulnerability scan and carries a trusted signature. Otherwise a person has to approve it."
 	}
@@ -508,7 +549,7 @@ func (t *toolset) explain(ctx context.Context, raw json.RawMessage) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	v, readErr := t.explainEntry(ctx, e)
+	v, readErr := t.explainEntry(ctx, e, scan)
 	return &struct {
 		Scan scanRef `json:"scan"`
 		verdict
@@ -517,32 +558,35 @@ func (t *toolset) explain(ctx context.Context, raw json.RawMessage) (any, error)
 
 type scanRow struct {
 	ID         string    `json:"id"`
-	FinishedAt time.Time `json:"finished_at"`
+	Unreadable bool      `json:"unreadable,omitempty"` // damaged record
+	FinishedAt time.Time `json:"finished_at,omitzero"`
 	Seconds    float64   `json:"seconds"`
 	Counts
 }
 
 func (t *toolset) listScans(ctx context.Context, raw json.RawMessage) (any, error) {
-	var in struct{ page }
+	in := struct{ page }{firstPage()}
 	if err := decodeArgs(raw, &in); err != nil {
 		return nil, err
 	}
-	if err := in.normalize(); err != nil {
+	if err := in.check(); err != nil {
 		return nil, err
 	}
-	scans, err := t.src.Scans(ctx, 0)
+	scans, total, err := t.src.Scans(ctx, in.Offset, in.Limit)
 	if err != nil {
 		return nil, err
 	}
 	rows := make([]scanRow, len(scans))
 	for i, s := range scans {
-		rows[i] = scanRow{ID: s.ID, FinishedAt: s.FinishedAt.UTC(), Seconds: s.FinishedAt.Sub(s.StartedAt).Round(time.Second / 10).Seconds(), Counts: s.Counts}
+		rows[i] = scanRow{ID: s.ID, Unreadable: s.Unreadable, FinishedAt: s.FinishedAt.UTC(), Seconds: s.FinishedAt.Sub(s.StartedAt).Round(time.Second / 10).Seconds(), Counts: s.Counts}
 	}
 	out := &struct {
 		Scans []scanRow `json:"scans"`
 		pageInfo
-	}{}
-	out.Scans, out.pageInfo = paginate(rows, in.page)
+	}{Scans: rows, pageInfo: pageInfo{Total: total}}
+	if in.Offset < total-in.Limit {
+		out.NextOffset = in.Offset + in.Limit
+	}
 	return out, nil
 }
 
@@ -552,18 +596,19 @@ func (t *toolset) listAudit(ctx context.Context, raw json.RawMessage) (any, erro
 		Action    string `json:"action"`
 		page
 	}
+	in.page = firstPage()
 	if err := decodeArgs(raw, &in); err != nil {
 		return nil, err
 	}
-	if err := in.normalize(); err != nil {
+	if err := in.check(); err != nil {
 		return nil, err
 	}
-	events, err := t.src.Audit(ctx)
+	log, err := t.src.Audit(ctx)
 	if err != nil {
 		return nil, err
 	}
-	rows := events[:0:0]
-	for _, e := range events {
+	var rows []AuditEvent
+	for _, e := range log.Events {
 		if in.Container != "" && e.Container != in.Container {
 			continue
 		}
@@ -575,7 +620,12 @@ func (t *toolset) listAudit(ctx context.Context, raw json.RawMessage) (any, erro
 	out := &struct {
 		Events []AuditEvent `json:"events"`
 		pageInfo
-	}{}
+		Damaged int    `json:"damaged_lines,omitempty"`
+		Note    string `json:"note,omitempty"`
+	}{Damaged: log.Damaged}
+	if log.Partial {
+		out.Note = "The log is long: only its newest part was read, and total counts that part. A person can read all of it with the bulwark CLI."
+	}
 	out.Events, out.pageInfo = paginate(rows, in.page)
 	return out, nil
 }
@@ -602,7 +652,7 @@ func (t *toolset) dryRun(ctx context.Context, raw json.RawMessage) (any, error) 
 		if err != nil {
 			return nil, err
 		}
-		v, readErr := t.explainEntry(ctx, e)
+		v, readErr := t.explainEntry(ctx, e, nil)
 		return &struct {
 			header
 			verdict

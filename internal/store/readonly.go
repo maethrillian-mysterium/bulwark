@@ -1,10 +1,15 @@
 package store
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -38,17 +43,80 @@ func OpenReadOnly(dataDir string) (*ReadOnly, error) {
 	return &ReadOnly{s: &Store{DataDir: abs}}, nil
 }
 
-// ListScans is Store.ListScans.
-func (r *ReadOnly) ListScans(limit int) ([]ScanRecord, error) { return r.s.ListScans(limit) }
+// ScanIDs returns the IDs of the retained scans, newest first. It reads no
+// record, so a damaged one does not hide the others.
+func (r *ReadOnly) ScanIDs() ([]string, error) {
+	files, err := r.s.listHistoryFiles()
+	if err != nil {
+		return nil, err
+	}
+	for i, f := range files {
+		files[i] = strings.TrimSuffix(strings.TrimPrefix(f, historyFilePrefix), historyFileSuffix)
+	}
+	return files, nil
+}
 
 // GetScan is Store.GetScan.
 func (r *ReadOnly) GetScan(id string) (*ScanRecord, error) { return r.s.GetScan(id) }
 
-// ListApprovals is Store.ListApprovals.
-func (r *ReadOnly) ListApprovals() ([]ApprovalRecord, error) { return r.s.ListApprovals() }
+// ListApprovals is Store.ListApprovals, except that an empty file is an
+// error: bulwark never writes one, so it is damage and not "no decisions".
+func (r *ReadOnly) ListApprovals() ([]ApprovalRecord, error) {
+	if fi, err := os.Stat(r.s.approvalsPath()); err == nil && fi.Size() == 0 {
+		return nil, errors.New("store: approvals file is empty")
+	}
+	return r.s.ListApprovals()
+}
 
-// ReadAudit is Store.ReadAudit.
-func (r *ReadOnly) ReadAudit(limit int) ([]AuditEvent, error) { return r.s.ReadAudit(limit) }
+// AuditTail is the newest part of the audit log.
+type AuditTail struct {
+	Events  []AuditEvent // newest first
+	Damaged int          // lines that could not be read
+	Partial bool         // older events exist and were not read
+}
+
+// TailAudit reads at most the last maxBytes of the audit log. The log is
+// never rotated by bulwark, so a reader that serves requests must not load
+// all of it as Store.ReadAudit does.
+func (r *ReadOnly) TailAudit(maxBytes int64) (AuditTail, error) {
+	var t AuditTail
+	f, err := os.Open(r.s.auditPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return t, nil
+	}
+	if err != nil {
+		return t, fmt.Errorf("store: open audit log: %w", err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return t, fmt.Errorf("store: stat audit log: %w", err)
+	}
+	start := max(fi.Size()-maxBytes, 0)
+	data, err := io.ReadAll(io.NewSectionReader(f, start, fi.Size()-start))
+	if err != nil {
+		return t, fmt.Errorf("store: read audit log: %w", err)
+	}
+	if start > 0 { // the first line is most likely cut
+		t.Partial = true
+		_, data, _ = bytes.Cut(data, []byte("\n"))
+	}
+	// Without its newline the last line may still be being written.
+	data = data[:bytes.LastIndexByte(data, '\n')+1]
+	for line := range bytes.Lines(data) {
+		if line = bytes.TrimSpace(line); len(line) == 0 {
+			continue
+		}
+		var e AuditEvent
+		if json.Unmarshal(line, &e) != nil {
+			t.Damaged++
+			continue
+		}
+		t.Events = append(t.Events, e)
+	}
+	slices.Reverse(t.Events)
+	return t, nil
+}
 
 // LookupFailedDigest is Store.LookupFailedDigest.
 func (r *ReadOnly) LookupFailedDigest(digest string) (*FailedApplyRecord, error) {

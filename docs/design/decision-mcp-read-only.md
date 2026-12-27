@@ -19,16 +19,18 @@ Adding a tool or widening what one returns changes what agents can do or see. Th
 ## What agents see
 
 - The audit log is an allow-list of update events. Settings, notifier and trust-label changes are left out, and so is any new action until someone lists it.
-- Who decided and the note they left are withheld. They are for people.
+- Who decided, the note they left and the reason given for a break-glass are withheld. They are for people.
 - Release-note text and vulnerability titles are withheld. They are publisher or third-party prose, the likeliest carrier of instructions aimed at an agent. The release URL and the vulnerability IDs are given instead.
-- Names, image references, rationales and errors can still contain such text. Control and invisible characters are removed, credential-shaped text is masked, each string is capped, and the server tells the client to treat them as data. This lowers the risk of prompt injection and does not remove it. The boundary above is what limits the damage.
-- Internal errors are logged and reported only as an internal error. A record that cannot be read is named in the answer, because bulwark holds an update in that case and silence would read as "clear".
+- Names, image references, rationales and errors can still contain such text. Control and invisible characters are removed, common forms of credentials and host file paths are masked, each string is capped, and the server tells the client to treat them as data. This lowers the risk of prompt injection and does not remove it. The boundary above is what limits the damage.
+- When the server itself cannot read something, the cause goes to its log and the agent is told only that it failed. Errors that are part of a record, such as a failed registry lookup, are shown, and can name registries and hosts.
+- Damage is reported, not skipped: a record that cannot be read is named in the answer, because bulwark holds an update in that case and silence would read as "clear".
+- `next_step` is advice in plain words, written apart from the code that decides. A test compares the two for every combination of risk, decision and earlier failure.
 
 ## Dry run
 
 The dry run is the daemon's scanner with read-only dependencies. It looks up first-seen times for the image cooldown without recording them. It does not run the signature and vulnerability gate, and says so, so an agent cannot report that an update would be applied.
 
-It spends the registry quota that the daemon needs. An agent in a loop could exhaust it and blind the real scans, so one result is served for a whole interval, failures included, and only one scan runs at a time. Release notes are off by default for a sharper reason: GitHub's anonymous quota is per address, and a daemon that cannot fetch notes can miss a breaking-change keyword and rate an update lower than it should.
+It spends the registry quota that the daemon needs. An agent in a loop could exhaust it and blind the real scans, so one result is served for a whole interval, failures included, and only one scan runs at a time. The interval lives in memory, because the server writes nothing, so a restart resets it. For that reason a client must not be able to crash the server: recorded data is decoded for one call at a time, and only the end of the audit log is read. Release notes are off by default for a sharper reason: GitHub's anonymous quota is per address, and a daemon that cannot fetch notes can miss a breaking-change keyword and rate an update lower than it should.
 
 ## Alternatives
 

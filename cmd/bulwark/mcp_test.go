@@ -24,6 +24,9 @@ import (
 	"time"
 
 	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
+	"github.com/maethrillian-mysterium/bulwark/internal/mcp"
+	"github.com/maethrillian-mysterium/bulwark/internal/mcpsource"
+	"github.com/maethrillian-mysterium/bulwark/internal/scanner"
 	"github.com/maethrillian-mysterium/bulwark/internal/store"
 	"github.com/maethrillian-mysterium/bulwark/pkg/types"
 )
@@ -387,6 +390,8 @@ func TestMCP_WiringUsesNoWritePath(t *testing.T) {
 		}
 	}
 	allowedFuncs := []string{"buildCVESource", "configureRegistryClient", "connectDocker", "flagPassed", "isLoopbackListen", "levelFor", "newLogger"}
+	var dcAllowed *ast.Ident
+	dcUses, connects := 0, 0
 	ast.Inspect(mcpFile, func(n ast.Node) bool {
 		if n == mcpFile.Name {
 			return true // the package clause
@@ -397,15 +402,85 @@ func TestMCP_WiringUsesNoWritePath(t *testing.T) {
 				if names := allowedNames[x.Name]; names != nil && !slices.Contains(names, n.Sel.Name) {
 					t.Errorf("mcp.go uses %s.%s", x.Name, n.Sel.Name)
 				}
-				if x.Name == "dc" && n.Sel.Name != "ReadOnly" {
-					t.Errorf("mcp.go uses the writable Docker client: dc.%s", n.Sel.Name)
+				if x.Name == "dc" && n.Sel.Name == "ReadOnly" {
+					dcAllowed = x
 				}
 			}
 		case *ast.Ident:
+			// "dc" is the writable client: declared once, then dc.ReadOnly().
+			if n.Name == "connectDocker" {
+				connects++
+			}
+			if n.Name == "dc" && n != dcAllowed {
+				dcUses++
+			}
 			if declared[n.Name] && !slices.Contains(allowedFuncs, n.Name) {
 				t.Errorf("mcp.go refers to %s", n.Name)
 			}
 		}
 		return true
 	})
+	if dcAllowed == nil || dcUses != 1 || connects != 1 {
+		t.Errorf("mcp.go must connect to Docker once, as dc, and use dc only for dc.ReadOnly(): %d other uses, %d connects", dcUses-1, connects)
+	}
+}
+
+// The advice agents get is written apart from the code that decides. For every
+// combination of risk, decision and earlier failure the two must agree.
+func TestMCP_AdviceMatchesEligibility(t *testing.T) {
+	t0 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	for _, level := range []types.RiskLevel{types.RiskSafe, types.RiskReview, types.RiskBreaking, types.RiskUnknown} {
+		for _, dec := range []store.ApprovalDecision{store.DecisionUnknown, store.DecisionApproved, store.DecisionRejected} {
+			for _, failed := range []string{"never", "before", "after"} { // relative to the decision
+				name := fmt.Sprintf("%s/%s/failed %s", level, dec, failed)
+				st, err := store.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := u10eResult(level)
+				if dec != store.DecisionUnknown {
+					err := st.RecordDecision(store.ApprovalRecord{ApprovalKey: store.ApprovalKey{ContainerID: r.Container.Name, RegistryDigest: r.RegistryDigest}, Decision: dec, DecidedAt: t0})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if failed != "never" {
+					at := t0.Add(-time.Hour)
+					if failed == "after" {
+						at = t0.Add(time.Hour)
+					}
+					if err := st.RecordFailedApply(store.FailedApplyRecord{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest, FailedAt: at}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := st.RecordScan(buildScanRecord([]scanner.Result{r}, nil, t0.Add(2*time.Hour), t0.Add(2*time.Hour))); err != nil {
+					t.Fatal(err)
+				}
+				tier, _ := applyEligibility(r, st, signingGate(true))
+				want := map[applyTier]string{tierPinned: "A person approved this exact image", tierSigned: "applies this on its own only if"}[tier]
+
+				ro, err := store.OpenReadOnly(st.DataDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h, err := mcp.New(mcpsource.Records{Store: ro}, mcp.Options{Token: mcpTestToken()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequest(http.MethodPost, mcp.Path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bulwark_explain_verdict","arguments":{"container":"sonarr"}}}`))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Authorization", "Bearer "+mcpTestToken())
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				body := w.Body.String()
+				if !strings.Contains(body, "next_step") {
+					t.Fatalf("%s: %s", name, body)
+				}
+				eligible := strings.Contains(body, "A person approved this exact image") || strings.Contains(body, "applies this on its own only if")
+				if eligible != (want != "") || !strings.Contains(body, want) {
+					t.Errorf("%s: applyEligibility says %v, the advice does not: %s", name, tier, body)
+				}
+			}
+		}
+	}
 }

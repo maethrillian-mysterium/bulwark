@@ -30,14 +30,14 @@ var _ mcp.Source = Records{}
 
 // Latest implements mcp.Source.
 func (r Records) Latest(ctx context.Context) (*mcp.Scan, error) {
-	scans, err := r.Store.ListScans(1)
+	ids, err := r.Store.ScanIDs()
 	if err != nil {
 		return nil, err
 	}
-	if len(scans) == 0 {
+	if len(ids) == 0 {
 		return nil, mcp.ErrNotFound
 	}
-	return r.Scan(ctx, scans[0].ID)
+	return r.Scan(ctx, ids[0])
 }
 
 // Scan implements mcp.Source.
@@ -62,16 +62,26 @@ func (r Records) Scan(_ context.Context, id string) (*mcp.Scan, error) {
 }
 
 // Scans implements mcp.Source.
-func (r Records) Scans(_ context.Context, limit int) ([]mcp.Scan, error) {
-	recs, err := r.Store.ListScans(limit)
+func (r Records) Scans(_ context.Context, offset, limit int) ([]mcp.Scan, int, error) {
+	ids, err := r.Store.ScanIDs()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	out := make([]mcp.Scan, len(recs))
-	for i, rec := range recs {
-		out[i] = scanOf(rec)
+	var out []mcp.Scan
+	start := min(offset, len(ids)) // before adding: offset can be huge
+	for _, id := range ids[start:min(start+limit, len(ids))] {
+		rec, err := r.Store.GetScan(id)
+		if errors.Is(err, store.ErrNotFound) {
+			continue // the daemon pruned it since the listing
+		}
+		s := mcp.Scan{Unreadable: true}
+		if err == nil {
+			s = scanOf(*rec)
+		}
+		s.ID = id
+		out = append(out, s)
 	}
-	return out, nil
+	return out, len(ids), nil
 }
 
 func scanOf(rec store.ScanRecord) mcp.Scan {
@@ -93,19 +103,25 @@ func entryOf(r store.ScanResultRecord) mcp.Entry {
 	if r.Skipped {
 		e.SkipReason = orDefault(r.SkipReason, "skipped")
 	}
-	// A scan record keeps the scanner's holds only as text in the rationale.
-	// Read them back, so the advice given for a held container is not
-	// "approve it". TestEntry_ScannerHoldsSurviveRecording pins the wording
-	// against the real scanner.
+	// A scan record keeps the scanner's holds only as text wrapped around the
+	// rationale. Read them back, so the advice given for a held container is
+	// not "approve it". Only the outermost wrappers count: the rationale
+	// inside them can quote a publisher's version label.
+	// TestEntry_ScannerHoldsSurviveRecording pins the wording against the
+	// real scanner.
 	const see = "see rationale"
-	if strings.Contains(r.Rationale, "HELD from auto-apply, fix container labels or overrides: ") {
-		e.LabelProblems = []string{see}
-	}
-	if strings.Contains(r.Rationale, "MONITOR-ONLY (bulwark.monitor-only)") {
-		e.MonitorOnly = true
-	}
-	if strings.HasPrefix(r.Rationale, "DEFERRED by cooldown: ") {
+	rest := r.Rationale
+	if after, ok := strings.CutPrefix(rest, "DEFERRED by cooldown: "); ok {
 		e.Deferred = see
+		_, rest, _ = strings.Cut(after, ". (")
+	}
+	switch {
+	case strings.HasPrefix(rest, "HELD from auto-apply, fix container labels or overrides: "):
+		// Its text can quote label values, so look no further: a container
+		// that is monitor-only as well reads as held for its labels.
+		e.LabelProblems = []string{see}
+	case strings.HasPrefix(rest, "MONITOR-ONLY (bulwark.monitor-only): "):
+		e.MonitorOnly = true
 	}
 	return e
 }
@@ -191,14 +207,17 @@ var auditActions = map[string]bool{
 	store.ActionScanRecorded:     true,
 }
 
+// auditWindow is how much of the audit log's end is read: some 15,000 events.
+const auditWindow = 4 << 20
+
 // Audit implements mcp.Source.
-func (r Records) Audit(context.Context) ([]mcp.AuditEvent, error) {
-	events, err := r.Store.ReadAudit(0)
+func (r Records) Audit(context.Context) (mcp.AuditLog, error) {
+	tail, err := r.Store.TailAudit(auditWindow)
 	if err != nil {
-		return nil, err
+		return mcp.AuditLog{}, err
 	}
-	var out []mcp.AuditEvent
-	for _, ev := range events {
+	out := mcp.AuditLog{Damaged: tail.Damaged, Partial: tail.Partial}
+	for _, ev := range tail.Events {
 		if !auditActions[ev.Action] {
 			continue
 		}
@@ -209,7 +228,10 @@ func (r Records) Audit(context.Context) ([]mcp.AuditEvent, error) {
 		if ev.Level != types.RiskUnknown {
 			a.Risk = ev.Level.String()
 		}
-		out = append(out, a)
+		if ev.Action == store.ActionApplyBreakGlass {
+			a.Detail = "" // quotes the reason a person wrote
+		}
+		out.Events = append(out.Events, a)
 	}
 	return out, nil
 }
@@ -222,7 +244,8 @@ type ScanFunc func(ctx context.Context) ([]scanner.Result, error)
 //
 // Every dry run spends the same registry quota the daemon scans with, so an
 // agent that loops on it could starve the real scans. One result is therefore
-// served for a whole Interval, and only one scan runs at a time.
+// served for a whole Interval, and only one scan runs at a time. The interval
+// is kept in memory: a restarted server may scan again at once.
 type Live struct {
 	Records
 	Run      ScanFunc

@@ -178,6 +178,7 @@ func TestArguments_Refused(t *testing.T) {
 	for _, c := range []struct{ tool, args, want string }{
 		{ToolListContainers, `{"limit":201}`, "limit"},
 		{ToolListContainers, `{"limit":-1}`, "limit"},
+		{ToolListContainers, `{"limit":0}`, "limit"},
 		{ToolListContainers, `{"offset":-1}`, "offset"},
 		{ToolListContainers, `{"status":"fine","limit":999}`, "status must be one of"},
 		{ToolListContainers, `{"nope":1}`, "unknown field"},
@@ -272,7 +273,8 @@ func TestNextStep(t *testing.T) {
 		{"unknown", verdict{Status: statusUnknown}, "cannot tell"},
 		{"monitor-only beats approval", up(func(v *verdict) { v.MonitorOnly, v.Decision = true, decisionApproved }), "monitor-only"},
 		{"breaking beats approval", up(func(v *verdict) { v.Risk, v.Decision = "breaking", decisionApproved }), "never applied"},
-		{"unrated risk is not safe", up(func(v *verdict) { v.Risk = "" }), "never applied"},
+		{"unrated risk is not safe", up(func(v *verdict) { v.Risk = "unknown" }), "could not rate"},
+		{"applied since the scan", up(func(v *verdict) { v.AppliedAt, v.Decision = t0, decisionApproved }), "applied this update"},
 		{"rejected", up(func(v *verdict) { v.Decision = decisionRejected }), "rejected"},
 		{"failed before", up(func(v *verdict) { v.EarlierFailure = failed }), "approves it again"},
 		{"approved before the failure", up(func(v *verdict) {
@@ -282,7 +284,15 @@ func TestNextStep(t *testing.T) {
 			v.EarlierFailure, v.Decision, v.DecidedAt = failed, decisionApproved, t0.Add(time.Hour)
 		}), "A person approved"},
 		{"labels", up(func(v *verdict) { v.LabelProblems = []string{"x"} }), "labels or overrides"},
-		{"holds", up(func(v *verdict) { v.Holds = []Hold{{}} }), "Held for the recorded"},
+		{"holds", up(func(v *verdict) { v.Holds = []Hold{{HeldAt: t0}} }), "Held for the recorded"},
+		{"held after approval", up(func(v *verdict) {
+			v.Holds, v.Decision, v.DecidedAt = []Hold{{HeldAt: t0}}, decisionApproved, t0.Add(-time.Hour)
+		}), "Held for the recorded"},
+		{"approved after the hold", up(func(v *verdict) {
+			v.Holds, v.Decision, v.DecidedAt = []Hold{{HeldAt: t0}}, decisionApproved, t0.Add(time.Hour)
+		}), "A person approved"},
+		{"approval beats cooldown", up(func(v *verdict) { v.Deferred, v.Decision = "x", decisionApproved }), "A person approved"},
+		{"cooldown on review", up(func(v *verdict) { v.Deferred, v.Risk = "x", "review" }), "does not replace the approval"},
 		{"cooldown", up(func(v *verdict) { v.Deferred = "x" }), "cooldown"},
 		{"safe", up(func(*verdict) {}), "only if automatic apply"},
 		{"review", up(func(v *verdict) { v.Risk = "review" }), "Waiting for a person"},
@@ -296,17 +306,23 @@ func TestNextStep(t *testing.T) {
 func TestListScansAndAudit(t *testing.T) {
 	h := newHandler(t, &fakeSource{
 		scans: []Scan{{ID: "s2", StartedAt: t0, FinishedAt: t0.Add(1500 * time.Millisecond), Counts: Counts{Total: 3, Safe: 1}}, {ID: "s1"}},
-		audit: []AuditEvent{
+		audit: AuditLog{Damaged: 2, Partial: true, Events: []AuditEvent{
 			{Time: t0, Action: "apply.rolled_back", Container: "web"},
 			{Time: t0, Action: "apply.success", Container: "db"},
 			{Time: t0, Action: "scan.recorded"},
-		}})
+		}}})
 	var l listing
 	text, _ := callTool(t, h, ToolListScans, `{"limit":1}`)
 	decode(t, text, &l)
 	if l.Total != 2 || l.NextOffset != 1 || l.Scans[0].ID != "s2" || l.Scans[0].Seconds != 1.5 || l.Scans[0].Total != 3 {
 		// scanRow embeds Counts, whose total must not be lost next to the page's.
 		t.Errorf("scans: %s", text)
+	}
+	if text, isErr := callTool(t, h, ToolListScans, `{"offset":9223372036854775807}`); isErr || !strings.Contains(text, `"scans":[]`) || strings.Contains(text, "next_offset") {
+		t.Errorf("huge offset: %s", text)
+	}
+	if text, _ := callTool(t, h, ToolListAudit, `{}`); !strings.Contains(text, `"damaged_lines":2`) || !strings.Contains(text, "newest part") {
+		t.Errorf("damage and the cut are not reported: %s", text)
 	}
 	for args, want := range map[string]int{`{}`: 3, `{"container":"web"}`: 1, `{"action":"apply."}`: 2, `{"action":"apply"}`: 0, `{"action":"scan.recorded"}`: 1} {
 		var l listing
@@ -334,5 +350,31 @@ func TestDryRun(t *testing.T) {
 	text, isErr = callTool(t, h, ToolDryRun, `{"container":"web"}`)
 	if isErr || !strings.Contains(text, `"next_step"`) || !strings.Contains(text, `"not_checked"`) {
 		t.Errorf("dry run of one container: %s", text)
+	}
+}
+
+// The daemon records a scan as it was before it applied anything.
+func TestAppliedSinceScan(t *testing.T) {
+	ev := AuditEvent{Time: t0, Action: ActionApplied, Container: "web", Digest: "b", Detail: "1.0 to 1.1"}
+	for _, c := range []struct {
+		name string
+		edit func(*AuditEvent)
+		want bool
+	}{
+		{"applied", func(*AuditEvent) {}, true},
+		{"before the scan", func(e *AuditEvent) { e.Time = t0.Add(-time.Hour) }, false},
+		{"another digest", func(e *AuditEvent) { e.Digest = "z" }, false},
+		{"another container", func(e *AuditEvent) { e.Container = "db" }, false},
+		{"rolled back", func(e *AuditEvent) { e.Action = "apply.rolled_back" }, false},
+		{"dry run of the daemon", func(e *AuditEvent) { e.Detail = "dry-run" }, false},
+	} {
+		e := ev
+		c.edit(&e)
+		h := newHandler(t, &fakeSource{scan: sampleScan(), audit: AuditLog{Events: []AuditEvent{e}}})
+		explain, _ := callTool(t, h, ToolExplain, `{"container":"web"}`)
+		pending, _ := callTool(t, h, ToolListPending, `{"risk":"review"}`)
+		if strings.Contains(explain, "applied_at") != c.want || strings.Contains(explain, "Nothing to do") != c.want || strings.Contains(pending, "applied_at") != c.want {
+			t.Errorf("%s: want applied %v\n%s\n%s", c.name, c.want, explain, pending)
+		}
 	}
 }

@@ -15,16 +15,17 @@ type Source interface {
 	Latest(ctx context.Context) (*Scan, error)
 	// Scan returns the recorded scan with the given ID, or ErrNotFound.
 	Scan(ctx context.Context, id string) (*Scan, error)
-	// Scans returns the newest limit scans without their entries.
-	Scans(ctx context.Context, limit int) ([]Scan, error)
+	// Scans returns one page of the recorded scans, newest first and without
+	// their entries, and how many there are in all.
+	Scans(ctx context.Context, offset, limit int) ([]Scan, int, error)
 	// Decisions returns every recorded human decision.
 	Decisions(ctx context.Context) ([]Decision, error)
 	// Holds returns the recorded apply holds of one container.
 	Holds(ctx context.Context, e Entry) ([]Hold, error)
 	// Failure returns the newest failed apply of a digest, or nil.
 	Failure(ctx context.Context, digest string) (*Failure, error)
-	// Audit returns the update-related audit events, newest first.
-	Audit(ctx context.Context) ([]AuditEvent, error)
+	// Audit returns the newest update-related audit events.
+	Audit(ctx context.Context) (AuditLog, error)
 }
 
 // DryRunner is the optional half of a Source: a scan that records nothing and
@@ -50,6 +51,7 @@ type Scan struct {
 	FinishedAt time.Time
 	Counts     Counts
 	Entries    []Entry
+	Unreadable bool // the record is damaged; only ID is set
 }
 
 // Counts is a scan's summary.
@@ -83,7 +85,7 @@ type Entry struct {
 	ReleaseURL      string
 	Security        *Security
 
-	// Set by a dry run only: a recorded scan carries them in Rationale.
+	// Holds the scanner put on the container.
 	LabelProblems []string
 	MonitorOnly   bool
 	Deferred      string
@@ -123,6 +125,16 @@ type Failure struct {
 	FailedAt   time.Time `json:"failed_at"`
 	Attempts   int       `json:"attempts"`
 }
+
+// AuditLog is the part of the audit log that was read.
+type AuditLog struct {
+	Events  []AuditEvent // newest first
+	Damaged int          // lines that could not be read
+	Partial bool         // older events exist and were not read
+}
+
+// ActionApplied is the audit action of an update that bulwark applied.
+const ActionApplied = "apply.success"
 
 // AuditEvent is one entry of the audit log as agents see it. Who decided and
 // the note they left are for people and are not carried.
