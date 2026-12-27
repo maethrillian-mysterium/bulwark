@@ -97,6 +97,9 @@ Try a public image (e.g. `nginx:1.25` against `nginx:1.26`).
 - Lists every running container, sorted by risk severity.
 - For containers Bulwark can map (most of `lscr.io/linuxserver/*` and
   `ghcr.io/*`), the column shows level + version delta.
+- `UNKNOWN` means bulwark could not learn the running image's registry digest
+  (for example an image loaded from a file), so it cannot tell whether an
+  update exists. It is not the same as `no update`.
 - A summary line at the bottom: `N update(s) pending: …`.
 
 If you see "docker: socket not found", you're running outside of a host
@@ -136,7 +139,10 @@ Run a scan with `--data-dir` to record history:
 - The scan finishes and the listing shows one row.
 - `show latest` displays per-container detail.
 - A second run within the dedup TTL (default 24h) does not re-notify (the
-  output's "Notifications" section reports silenced events).
+  output's "Notifications" section reports silenced events). An alert that a
+  channel failed to deliver is sent again on that channel.
+- With more than five updates waiting, a channel gets one list of them instead
+  of one message each. The generic webhooks still get one request per update.
 
 ---
 

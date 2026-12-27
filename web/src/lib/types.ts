@@ -12,6 +12,7 @@ export interface ScanSummary {
   safe: number;
   skipped: number;
   errored: number;
+  unknown?: number;
 }
 
 export interface ScanResult {
@@ -266,6 +267,8 @@ export interface ContainerEntry {
   skipped?: boolean;
   skip_reason?: string;
   update_available: boolean;
+  update_unknown?: boolean;
+  error?: string;
   level?: RiskLevel;
   from?: string;
   to?: string;

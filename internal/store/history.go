@@ -33,6 +33,9 @@ type ScanSummary struct {
 	Safe     int `json:"safe"`
 	Skipped  int `json:"skipped"`
 	Errored  int `json:"errored"`
+	// Unknown counts containers whose running digest could not be learned
+	// (ScanResultRecord.DigestUnknown): neither pending nor up to date.
+	Unknown int `json:"unknown,omitempty"`
 }
 
 // ScanResultRecord is the persisted form of a single per-container scan
@@ -59,6 +62,14 @@ type ScanResultRecord struct {
 	ReleaseURL      string                    `json:"release_url,omitempty"`
 	Security        *types.SecurityAssessment `json:"security,omitempty"`
 	Error           string                    `json:"error,omitempty"`
+}
+
+// DigestUnknown reports whether the scan could not tell if an update exists,
+// because the running or registry digest is missing. Such a row must not be
+// shown as up to date. Derived, so it also holds for rows written by a
+// version that recorded these as "no update".
+func (r ScanResultRecord) DigestUnknown() bool {
+	return !r.UpdateAvailable && !r.Skipped && r.Error == "" && (r.LocalDigest == "" || r.RegistryDigest == "")
 }
 
 const (

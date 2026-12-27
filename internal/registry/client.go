@@ -96,6 +96,27 @@ func (c *Client) Resolve(ctx context.Context, ref Reference) (string, error) {
 	return digest, nil
 }
 
+// HasManifest reports whether the registry serves digest in ref's repository.
+// Only a 404 means no; any other failure is an error.
+func (c *Client) HasManifest(ctx context.Context, ref Reference, digest string) (bool, error) {
+	if !IsSHA256Digest(digest) {
+		return false, fmt.Errorf("registry: malformed digest %q", digest)
+	}
+	endpoint := c.endpoint(ref.Registry, "/v2/"+ref.Repository+"/manifests/"+digest)
+	resp, err := c.doManifest(ctx, "HEAD", endpoint, ref.Registry, ref.Repository)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusNotFound:
+		return false, nil
+	}
+	return false, fmt.Errorf("registry: HEAD %s: %s", endpoint, resp.Status)
+}
+
 // Ping verifies that the registry's /v2/ root is reachable and responds in a
 // way consistent with the OCI distribution spec. Useful as a smoke test from
 // CLI / health checks.

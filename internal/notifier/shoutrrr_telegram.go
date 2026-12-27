@@ -88,6 +88,9 @@ func parseTelegram(u *url.URL) (*ShoutrrrChannel, error) {
 				errs = append(errs, c.fail("server returned HTTP %d: %s", code, snip))
 			}
 		}
+		if len(errs) > 0 && len(errs) < len(chats) {
+			return partlyDelivered(joinErrs(errs))
+		}
 		return joinErrs(errs)
 	}
 	return ch, nil

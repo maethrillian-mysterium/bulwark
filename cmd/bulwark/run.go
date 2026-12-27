@@ -469,8 +469,15 @@ Flags:`)
 				securityUrgent++
 			}
 		}
+		unknown := 0
+		for _, r := range cycle.Results {
+			if r.DigestUnknown() {
+				unknown++
+			}
+		}
 		logger.Info("run: scan cycle complete",
 			"results", len(cycle.Results),
+			"unknown", unknown,
 			"pending", pending,
 			"breaking", breaking,
 			"review", review,

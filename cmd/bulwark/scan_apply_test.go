@@ -916,6 +916,9 @@ func TestScanApply_DigestBuffer_BuffersNonUrgentDispatchesUrgent(t *testing.T) {
 	if rec.got[1].Container != "safe-svc" {
 		t.Errorf("flushed event = %s, want safe-svc", rec.got[1].Container)
 	}
+	if recs, err := st.ListNotifications(); err != nil || len(recs) != 2 {
+		t.Errorf("the flushed event must be recorded as sent: %+v (%v)", recs, err)
+	}
 	// Buffer is now empty.
 	if got := digestBuf.Len(); got != 0 {
 		t.Errorf("buffer after flush = %d, want 0", got)

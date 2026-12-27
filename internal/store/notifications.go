@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -27,6 +28,10 @@ type NotificationRecord struct {
 	FirstNotified time.Time       `json:"first_notified"`
 	LastNotified  time.Time       `json:"last_notified"`
 	Count         int             `json:"count"`
+	// Undelivered names the channels that failed to deliver this alert while
+	// another one succeeded. They are retried alone on the next scan. Older
+	// versions ignore the field.
+	Undelivered []string `json:"undelivered,omitempty"`
 }
 
 // notificationsFile is the on-disk wire shape. Versioned so future schema
@@ -130,6 +135,44 @@ func (s *Store) ShouldNotify(key NotificationKey, level types.RiskLevel, now tim
 	return true, nil
 }
 
+// UndeliveredChannels returns the channels that still miss the alert recorded
+// under any of keys.
+func (s *Store) UndeliveredChannels(keys ...NotificationKey) ([]string, error) {
+	if s == nil {
+		return nil, nil
+	}
+	entries, err := s.loadNotifications()
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		if slices.Contains(keys, e.NotificationKey) {
+			out = append(out, e.Undelivered...)
+		}
+	}
+	return out, nil
+}
+
+// SetUndelivered replaces the undelivered channels of the records under keys
+// after a retry. LastNotified stays as it was: a channel that did get the
+// alert keeps its own reminder interval however often another one is retried.
+func (s *Store) SetUndelivered(channels []string, keys ...NotificationKey) error {
+	if s == nil {
+		return nil
+	}
+	entries, err := s.loadNotifications()
+	if err != nil {
+		return err
+	}
+	for i := range entries {
+		if slices.Contains(keys, entries[i].NotificationKey) {
+			entries[i].Undelivered = channels
+		}
+	}
+	return s.saveNotifications(entries)
+}
+
 // MarkNotified records that a notification was sent for key. If a record
 // exists, LastNotified and Count are updated; the level is ratcheted upward
 // (matching the rest of Bulwark's "never silently downgrade" invariant).
@@ -157,6 +200,7 @@ func (s *Store) MarkNotified(key NotificationKey, meta NotificationRecord, when 
 			entries[i].Image = meta.Image
 		}
 		entries[i].LastNotified = when
+		entries[i].Undelivered = meta.Undelivered
 		entries[i].Count++
 		break
 	}

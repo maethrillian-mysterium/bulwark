@@ -586,3 +586,234 @@ func TestDIUN_DigestOnlyRunningRefIsNewTag(t *testing.T) {
 		t.Fatalf("reconcile must see NewTag=true, got %+v", fr.got)
 	}
 }
+
+// Docker records Docker Hub images without the host and "library/" prefix, and
+// may record several digests of one repository.
+func TestDIUN_DockerHubRunningDigestFound(t *testing.T) {
+	for _, tc := range []struct{ announced, wantLocal, wantKind string }{
+		{"sha256:new", "sha256:aaa", "digest"},
+		{"sha256:bbb", "sha256:bbb", "none"},
+	} {
+		rec := &recordingNotifier{name: "test", min: types.RiskSafe}
+		h := minimalHandler(t, func(h *DIUNHandler) {
+			h.Docker = &fakeDocker{
+				containers: []docker.Container{{ID: "c1", Name: "web", Image: "nginx:1.27.0", ImageID: "sha256:l1"}},
+				images: map[string]*docker.ImageInspect{
+					"sha256:l1": {RepoDigests: []string{"nginx@sha256:aaa", "nginx@sha256:bbb"}},
+				},
+			}
+			h.Notifier = notifier.NewDispatcher([]notifier.Notifier{rec}, nil, time.Second)
+		})
+		resp := postJSON(h, map[string]any{"image": "docker.io/library/nginx:1.27.0", "digest": tc.announced})
+		var body diunResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Kind != tc.wantKind || len(rec.got) != 1 || rec.got[0].LocalDigest != tc.wantLocal {
+			t.Errorf("announced %s: kind=%q events=%+v, want kind %q local %s", tc.announced, body.Kind, rec.got, tc.wantKind, tc.wantLocal)
+		}
+	}
+}
+
+type inspectingDocker struct {
+	fakeDocker
+	refs map[string]string // container ID -> configured reference; absent = inspect fails
+}
+
+func (f *inspectingDocker) InspectContainer(_ context.Context, id string) (*docker.ContainerInspect, error) {
+	ref, ok := f.refs[id]
+	if !ok {
+		return nil, errors.New("inspect refused")
+	}
+	return &docker.ContainerInspect{ImageRef: ref}, nil
+}
+
+// A container whose tag moved is listed by bare image ID; the webhook must
+// still match it by the reference it was created from.
+func TestDIUN_MatchesContainerListedByImageID(t *testing.T) {
+	id := "sha256:" + strings.Repeat("ab", 32)
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = &inspectingDocker{refs: map[string]string{"c2": "python:3.12-alpine", "c3": id}, fakeDocker: fakeDocker{
+			containers: []docker.Container{
+				{ID: "c1", Name: "unreadable", Image: id, ImageID: id},
+				{ID: "c3", Name: "from-id", Image: id, ImageID: id},
+				{ID: "c2", Name: "monitor", Image: id, ImageID: id},
+			},
+			images: map[string]*docker.ImageInspect{id: {RepoDigests: []string{"python@sha256:old"}}},
+		}}
+	})
+	resp := postJSON(h, map[string]any{"image": "docker.io/library/python:3.12-alpine", "digest": "sha256:new"})
+	var body diunResponse
+	if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.ContainerName != "monitor" || body.Kind != "digest" {
+		t.Errorf("matched %q kind %q, want monitor with a digest change", body.ContainerName, body.Kind)
+	}
+}
+
+// "Already current" needs both digests.
+func TestDIUN_UnknownDigestIsNotCurrent(t *testing.T) {
+	for name, insp := range map[string]*docker.ImageInspect{"no digest": {}, "not inspectable": nil} {
+		rec := &recordingNotifier{name: "test", min: types.RiskSafe}
+		h := minimalHandler(t, func(h *DIUNHandler) {
+			h.Docker = &fakeDocker{
+				containers: []docker.Container{{ID: "c1", Name: "web", Image: "nginx:1.27.0", ImageID: "sha256:l1"}},
+				images:     map[string]*docker.ImageInspect{"sha256:l1": insp},
+			}
+			h.Notifier = notifier.NewDispatcher([]notifier.Notifier{rec}, nil, time.Second)
+		})
+		resp := postJSON(h, map[string]any{"image": "nginx:1.27.0", "digest": "sha256:new"})
+		var body diunResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Level != "review" || body.Confidence != "low" || !strings.Contains(body.Rationale, "unknown") {
+			t.Errorf("%s: level=%q confidence=%q rationale=%q", name, body.Level, body.Confidence, body.Rationale)
+		}
+	}
+}
+
+// A container that cannot be read may run the announced repository too, so a
+// new tag has no unambiguous match. An exact tag match still counts.
+func TestDIUN_UnreadableContainerMakesNewTagAmbiguous(t *testing.T) {
+	id := "sha256:" + strings.Repeat("cd", 32)
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = &inspectingDocker{fakeDocker: fakeDocker{containers: []docker.Container{
+			{ID: "x", Name: "unreadable", Image: id, ImageID: id},
+			{ID: "y", Name: "app", Image: "ghcr.io/acme/app:1.2.3"},
+		}}}
+	})
+	for tag, want := range map[string]bool{"1.2.4": false, "1.2.3": true} {
+		resp := postJSON(h, map[string]any{"image": "ghcr.io/acme/app:" + tag, "digest": "sha256:new"})
+		var body diunResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.ContainerMatched != want {
+			t.Errorf("tag %s: matched=%v, want %v", tag, body.ContainerMatched, want)
+		}
+	}
+}
+
+type originRegistry struct {
+	fakeRegistry
+	known bool
+}
+
+func (r *originRegistry) HasManifest(context.Context, registry.Reference, string) (bool, error) {
+	return r.known, nil
+}
+
+// A running digest that the registry does not have (a local build) is not
+// proof that the announced image is a rebuild of it.
+func TestDIUN_UnprovenOriginIsNotSafe(t *testing.T) {
+	for known, want := range map[bool]string{true: "safe", false: "review"} {
+		h := minimalHandler(t, func(h *DIUNHandler) {
+			h.Docker = &fakeDocker{
+				containers: []docker.Container{{ID: "c1", Name: "cache", Image: "redis:7.2.1", ImageID: "sha256:l1"}},
+				images:     map[string]*docker.ImageInspect{"sha256:l1": {RepoDigests: []string{"redis@sha256:running"}}},
+			}
+			h.Registry = &originRegistry{known: known}
+		})
+		resp := postJSON(h, map[string]any{"image": "redis:7.2.1", "digest": "sha256:new"})
+		var body diunResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Level != want {
+			t.Errorf("known=%v: level=%q rationale=%q, want %s", known, body.Level, body.Rationale, want)
+		}
+	}
+}
+
+// An image that no container here runs is not worth an alert at review level.
+func TestDIUN_ImageNobodyRunsIsNotRaisedToReview(t *testing.T) {
+	rec := &recordingNotifier{name: "test", min: types.RiskReview}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = &fakeDocker{}
+		h.Notifier = notifier.NewDispatcher([]notifier.Notifier{rec}, nil, time.Second)
+	})
+	resp := postJSON(h, map[string]any{"image": "nginx:1.27.0", "digest": "sha256:new"})
+	if len(rec.got) != 0 || !strings.Contains(resp.Body.String(), "No container on this host runs") {
+		t.Errorf("sent %+v, response %s", rec.got, resp.Body.String())
+	}
+}
+
+type failingNotifier struct{ recordingNotifier }
+
+func (f *failingNotifier) Notify(context.Context, []notifier.Event) error { return errors.New("down") }
+
+func TestDIUN_RecordsTheChannelThatMissedTheAlert(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = &fakeDocker{containers: []docker.Container{{ID: "c1", Name: "web", Image: "nginx:1.27.0"}}}
+		h.Store = st
+		h.Notifier = notifier.NewDispatcher([]notifier.Notifier{
+			&recordingNotifier{name: "push"}, &failingNotifier{recordingNotifier{name: "email"}},
+		}, nil, time.Second)
+	})
+	postJSON(h, map[string]any{"image": "nginx:1.27.0", "digest": "sha256:new"})
+	missed, err := st.UndeliveredChannels(store.NotificationKey{ContainerID: "web", RegistryDigest: "sha256:new"})
+	if err != nil || len(missed) != 1 || missed[0] != "email" {
+		t.Errorf("missed = %v (%v), want email", missed, err)
+	}
+}
+
+type brokenDocker struct{ fakeDocker }
+
+func (b *brokenDocker) ListContainers(context.Context, bool) ([]docker.Container, error) {
+	return nil, errors.New("timeout")
+}
+
+// A new tag is announced once and no scan finds it later, so when bulwark
+// cannot tell which container it concerns, the alert must still go out.
+func TestDIUN_UnsureMatchStillAlerts(t *testing.T) {
+	id := "sha256:" + strings.Repeat("cd", 32)
+	app := docker.Container{ID: "a", Name: "app", Image: "ghcr.io/acme/app:1.2.3"}
+	other := docker.Container{ID: "b", Name: "app-two", Image: "ghcr.io/acme/app:1.2.3"}
+	unreadable := docker.Container{ID: "x", Name: "gone", Image: id, ImageID: id}
+	for name, tc := range map[string]struct {
+		docker DockerInspector
+		names  []string
+	}{
+		"another container unreadable": {&inspectingDocker{fakeDocker: fakeDocker{containers: []docker.Container{app, unreadable}}}, []string{"app", "gone"}},
+		"only an unreadable container": {&inspectingDocker{fakeDocker: fakeDocker{containers: []docker.Container{unreadable}}}, []string{"gone"}},
+		"two containers":               {&fakeDocker{containers: []docker.Container{app, other}}, []string{"app", "app-two"}},
+		"list fails":                   {&brokenDocker{}, []string{"could not be listed"}},
+	} {
+		rec := &recordingNotifier{name: "test", min: types.RiskReview}
+		h := minimalHandler(t, func(h *DIUNHandler) {
+			h.Docker = tc.docker
+			h.Notifier = notifier.NewDispatcher([]notifier.Notifier{rec}, nil, time.Second)
+		})
+		postJSON(h, map[string]any{"status": "new", "image": "ghcr.io/acme/app:2.0.0", "digest": "sha256:new"})
+		if len(rec.got) != 1 {
+			t.Errorf("%s: %d alerts, want 1", name, len(rec.got))
+			continue
+		}
+		for _, want := range tc.names {
+			if !strings.Contains(rec.got[0].Rationale, want) {
+				t.Errorf("%s: rationale %q lacks %q", name, rec.got[0].Rationale, want)
+			}
+		}
+	}
+}
+
+// A new tag is REVIEW anyway, so it must not wait for the registry's proof.
+func TestDIUN_NewTagSkipsTheOriginCheck(t *testing.T) {
+	h := minimalHandler(t, func(h *DIUNHandler) {
+		h.Docker = &fakeDocker{
+			containers: []docker.Container{{ID: "c1", Name: "app", Image: "ghcr.io/acme/app:1.2.3", ImageID: "sha256:l1"}},
+			images:     map[string]*docker.ImageInspect{"sha256:l1": {RepoDigests: []string{"ghcr.io/acme/app@sha256:running"}}},
+		}
+		h.Registry = &originRegistry{known: false}
+	})
+	resp := postJSON(h, map[string]any{"status": "new", "image": "ghcr.io/acme/app:1.2.4", "digest": "sha256:new"})
+	if body := resp.Body.String(); !strings.Contains(body, "review until pinned") {
+		t.Errorf("response %s", body)
+	}
+}

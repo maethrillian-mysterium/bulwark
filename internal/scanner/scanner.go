@@ -49,6 +49,14 @@ type VersionReader interface {
 	ImageVersion(ctx context.Context, ref registry.Reference, digest string) (string, error)
 }
 
+// ManifestChecker is implemented by the production *registry.Client. It
+// reports whether the registry still serves digest in ref's repository.
+type ManifestChecker interface {
+	HasManifest(ctx context.Context, ref registry.Reference, digest string) (bool, error)
+}
+
+var _ ManifestChecker = (*registry.Client)(nil)
+
 // NotesFetcher is the subset of the releasenotes package the scanner depends on.
 // Optional — pass nil to skip the release-notes step.
 type NotesFetcher interface {
@@ -140,6 +148,13 @@ func (r Result) HasUpdate() bool {
 	return r.LocalDigest != "" && r.RegistryDigest != "" && r.LocalDigest != r.RegistryDigest
 }
 
+// DigestUnknown reports whether the scan ran without an error but could not
+// learn the running (or registry) digest, so it cannot tell whether an update
+// exists. HasUpdate is false then, and must not be shown as "no update".
+func (r Result) DigestUnknown() bool {
+	return !r.Skipped && r.Err == nil && (r.LocalDigest == "" || r.RegistryDigest == "")
+}
+
 // Scan iterates the host's containers in parallel and returns per-container
 // results. The slice order is stable (sorted by container name) so output is
 // deterministic across runs.
@@ -205,9 +220,18 @@ func (r Result) SkippedRestarting() bool {
 	return r.Skipped && r.SkipReason == restartingSkipReason
 }
 
+// UnknownDigestReason explains a DigestUnknown result to the operator.
+const UnknownDigestReason = "The running image has no recorded registry digest for this repository (for example it was built locally, " +
+	"loaded from a file, retagged from another repository, or could not be inspected), so bulwark cannot tell whether an update exists. " +
+	"Pull the image and recreate the container to fix this."
+
 // scanOne is the per-container pipeline. Pre-network filtering happens first
 // so excluded containers don't burn network budget.
 func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
+	// A container whose tag has moved to a newer image is listed by bare
+	// image ID. Recover the reference first: the exclusion lists below match
+	// on it, and it names the tag to check.
+	c, refErr := docker.ResolveImageRef(ctx, s.Docker, c)
 	// Label trust boundary: inspect the running image first so bulwark.*
 	// labels its publisher baked in are dropped before anything reads them.
 	// Every downstream consumer (opt-out, risk, hooks, snapshot, the verify
@@ -355,6 +379,18 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			"container", c.Name, "problems", strings.Join(overrides.Problems, "; "))
 	}
 
+	if refErr != nil {
+		r.Err = refErr
+		return r
+	}
+	if docker.IsBareImageID(c.Image, c.ImageID) {
+		// Never look an ID up as if it were a Docker Hub repository. This is
+		// an error, not a skip: a skipped container releases its compose
+		// stack, and one recreated by ID (an emergency rollback, say) must
+		// keep holding it from memory.
+		r.Err = errors.New("container was created from an image ID, so there is no tag to check; recreate it from repository:tag")
+		return r
+	}
 	ref, err := registry.Parse(c.Image)
 	if err != nil || ref.Repository == "" {
 		r.Skipped = true
@@ -368,15 +404,9 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	}
 	r.Reference = ref
 
-	// Discover the digest of what's currently running. Two sources, in order:
-	//   1. RepoDigests on the local image (the digest the daemon recorded when it
-	//      pulled this tag). Most accurate.
-	//   2. The container's local ImageID as a fallback. Not the registry digest,
-	//      but lets us at least detect a *change* relative to a freshly-resolved
-	//      registry digest if RepoDigests is missing.
-	if insp != nil {
-		r.LocalDigest = insp.DigestFor(ref.FullName())
-	}
+	// Discover the digest of what's currently running, as the daemon recorded
+	// it. A digest the container itself is pinned to wins over the others.
+	r.LocalDigest = insp.DigestFor(ref.FullName(), ref.Digest)
 
 	regDigest, err := s.Registry.Resolve(ctx, ref)
 	if err != nil {
@@ -384,6 +414,9 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		return r
 	}
 	r.RegistryDigest = regDigest
+	// The running image may record several digests of this repository; if the
+	// registry's current one is among them, that is what runs (see DigestFor).
+	r.LocalDigest = insp.DigestFor(ref.FullName(), regDigest, ref.Digest)
 
 	// Build the inputs to the classifier. The current ImageInfo carries the
 	// digest the local daemon has; the available ImageInfo carries the digest
@@ -412,6 +445,25 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	if err != nil {
 		r.Err = fmt.Errorf("classify: %w", err)
 		return r
+	}
+
+	if assessment.Level < types.RiskReview {
+		if why := s.unprovenOrigin(ctx, r); why != "" {
+			assessment.Level = types.RiskReview
+			assessment.Confidence = types.ConfidenceLow
+			assessment.Rationale = why
+		}
+	}
+
+	if r.DigestUnknown() {
+		// Without the running digest the classifier compares tags only and
+		// finds nothing to report. That is not a verdict: say so.
+		if assessment.Level < types.RiskReview {
+			assessment.Level = types.RiskReview
+		}
+		assessment.Confidence = types.ConfidenceLow
+		assessment.Rationale = UnknownDigestReason
+		s.logger().Warn("scan: cannot tell whether an update exists", "container", c.Name, "image", c.Image, "reason", UnknownDigestReason)
 	}
 
 	// Stack-level YAML override applies first, then the per-container YAML
@@ -459,6 +511,38 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	s.applyCooldown(&r, assessment)
 	r.Assessment = assessment
 	return r
+}
+
+// unprovenOrigin returns why an update must not be called SAFE when the
+// registry does not know the running digest, or "" when it does (or there is
+// no update). The containerd image store records a repository digest for every
+// image, including one built locally or retagged under a public name, so a
+// recorded digest does not prove the image came from that repository. "The
+// same tag was rebuilt" is only a safe verdict for an image that did.
+// Publishers also delete old untagged manifests, so this asks for a review
+// rather than hiding the update.
+func (s *Scanner) unprovenOrigin(ctx context.Context, r Result) string {
+	if !r.HasUpdate() {
+		return ""
+	}
+	return UnprovenOrigin(ctx, s.Registry, r.Reference, r.LocalDigest)
+}
+
+// UnprovenOrigin is that check for one running digest. A resolver that is not
+// a ManifestChecker cannot tell, and gives "".
+func UnprovenOrigin(ctx context.Context, resolver any, ref registry.Reference, digest string) string {
+	mc, ok := resolver.(ManifestChecker)
+	if !ok {
+		return ""
+	}
+	known, err := mc.HasManifest(ctx, ref, digest)
+	switch {
+	case err != nil:
+		return "The registry could not confirm that the running image came from this repository, so the update is not proven to be a rebuild of it."
+	case !known:
+		return "The registry does not have the running image's digest: it was built or retagged locally, or the publisher has deleted it. The update may replace a different image."
+	}
+	return ""
 }
 
 // versionEvidence reads the image version of the running and the candidate
