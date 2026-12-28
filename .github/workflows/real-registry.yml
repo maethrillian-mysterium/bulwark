@@ -1,0 +1,43 @@
+name: real-registry
+
+# A bulwark scan with a real Docker Engine against the real Docker Hub, ghcr.io
+# and lscr.io (scripts/real-registry-check.sh). It finds what tests against our
+# own fake registry cannot: a registry or an engine that behaves differently.
+#
+# Weekly, on demand (run it before a tag, docs/release/README.md), and on pull
+# requests that change the check itself. Not a required check: it depends on
+# services that are not ours. About two minutes and eight small pulls a run.
+on:
+  schedule:
+    - cron: "40 5 * * 3"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/real-registry.yml
+      - scripts/real-registry-check.sh
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scan:
+    name: scan real registries
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build bulwark
+        run: go build -o "$RUNNER_TEMP/bulwark" ./cmd/bulwark
+      - name: Scan images from the real registries
+        run: bash scripts/real-registry-check.sh "$RUNNER_TEMP/bulwark"
