@@ -269,3 +269,30 @@ func TestClassifyFloating_UnknownSuffixWithoutEvidenceIsReview(t *testing.T) {
 		t.Errorf("1.2.3-rc1: Level = %v, want SAFE (precise pre-release rebuild)", got.Level)
 	}
 }
+
+// A candidate may be left unread only where no candidate could prove the
+// change.
+func TestEvidenceCanMatter_NeverHidesAProof(t *testing.T) {
+	labels := []string{"", "stable", "4", "4.0", "4.1", "4.0.10", "4.0.11", "v4.0.10", "version-4.0.10", "4.0.10-ls45", "4.0.10-ls46", "4.0.11-ls1", "4.0.10-rc1", "16.3", "16.4", "5.0.0"}
+	proofs := 0
+	for _, tag := range []string{"stable", "4", "4.0", "4.0.10-alpine", "16", "16-alpine", "v4"} {
+		for _, cur := range labels {
+			for _, avl := range labels {
+				outcome, _ := judgeFloating(tag, &VersionEvidence{Current: cur, Available: avl})
+				if outcome == floatingUnproven {
+					continue
+				}
+				proofs++
+				if !EvidenceCanMatter(tag, cur) {
+					t.Errorf("tag %q %q -> %q is provable but would not be read", tag, cur, avl)
+				}
+			}
+		}
+	}
+	if proofs == 0 {
+		t.Fatal("no provable case tried")
+	}
+	if !EvidenceCanMatter("4", "4.0.10-ls45") || EvidenceCanMatter("stable", "4.0.10") || EvidenceCanMatter("4", "5.0.0") {
+		t.Error("wrong answer for a LinuxServer, named or mismatching tag")
+	}
+}

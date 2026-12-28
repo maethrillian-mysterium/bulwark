@@ -94,6 +94,9 @@ type Scanner struct {
 	// nil means the age cannot be measured: with a cooldown configured the
 	// update is deferred (fail closed). Used only by the image cooldown.
 	FirstSeen func(repository, digest string, now time.Time) (time.Time, error)
+	// Versions remembers version labels between scans (store.Store); nil means
+	// every scan reads them again.
+	Versions VersionStore
 	// Now overrides the clock for the cooldown; nil means time.Now.
 	Now func() time.Time
 }
@@ -175,30 +178,39 @@ func (s *Scanner) Scan(ctx context.Context, all bool) ([]Result, error) {
 		return nil, fmt.Errorf("scanner: list containers: %w", err)
 	}
 
+	// Three passes. A registry with a request limit refuses everything once it
+	// is used up, so the checks that find updates come first and the reads that
+	// only refine a verdict come last.
+	checks := make([]check, len(containers))
+	s.each(len(containers), func(i int) { checks[i] = s.checkOne(ctx, containers[i]) })
+	versions := s.readVersions(ctx, checks)
 	results := make([]Result, len(containers))
+	s.each(len(containers), func(i int) { results[i] = s.judgeOne(ctx, checks[i], versions) })
+
+	sort.SliceStable(results, func(i, j int) bool {
+		return results[i].Container.Name < results[j].Container.Name
+	})
+	return results, nil
+}
+
+// each runs fn for 0..n-1 on the scan's workers and waits for all of them.
+func (s *Scanner) each(n int, fn func(int)) {
 	conc := s.Concurrency
 	if conc <= 0 {
 		conc = 4
 	}
 	sem := make(chan struct{}, conc)
 	var wg sync.WaitGroup
-
-	for i := range containers {
-		i, c := i, containers[i]
+	for i := 0; i < n; i++ {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			results[i] = s.scanOne(ctx, c)
+			fn(i)
 		}()
 	}
 	wg.Wait()
-
-	sort.SliceStable(results, func(i, j int) bool {
-		return results[i].Container.Name < results[j].Container.Name
-	})
-	return results, nil
 }
 
 func (s *Scanner) logger() *slog.Logger {
@@ -225,9 +237,18 @@ const UnknownDigestReason = "The running image has no recorded registry digest f
 	"loaded from a file, retagged from another repository, or could not be inspected), so bulwark cannot tell whether an update exists. " +
 	"Pull the image and recreate the container to fix this."
 
-// scanOne is the per-container pipeline. Pre-network filtering happens first
-// so excluded containers don't burn network budget.
-func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
+// check is what the first pass learned about one container.
+type check struct {
+	Result
+	done           bool // skipped or failed: there is nothing to judge
+	overrides      docker.LabelOverrides
+	runningVersion string // version label of the running image
+}
+
+// checkOne applies the filters and compares the running digest with the
+// registry's. Pre-network filtering happens first so excluded containers don't
+// burn network budget.
+func (s *Scanner) checkOne(ctx context.Context, c docker.Container) check {
 	// A container whose tag has moved to a newer image is listed by bare
 	// image ID. Recover the reference first: the exclusion lists below match
 	// on it, and it names the tag to check.
@@ -305,7 +326,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	if !overrides.Enabled {
 		r.Skipped = true
 		r.SkipReason = "bulwark.enable=false on container"
-		return r
+		return check{Result: r, done: true}
 	}
 	// Opt-in mode: only an operator-set bulwark.enable=true manages a
 	// container. Image-baked labels were already dropped above, so a publisher
@@ -338,14 +359,14 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 				// image must not manage the container (U10l).
 				r.SkipReason += " (bulwark.enable is set but not recorded as operator-set; if you set it, record it with \"bulwark labels trust --data-dir <dir> <container> bulwark.enable=<value>\")"
 			}
-			return r
+			return check{Result: r, done: true}
 		}
 		// Invariant: in opt-in mode a container that did not opt in is
 		// either skipped above or held here; it is never managed.
 		if len(overrides.Problems) == 0 {
 			r.Skipped = true
 			r.SkipReason = "opt-in mode: container lacks an operator-set bulwark.enable=true"
-			return r
+			return check{Result: r, done: true}
 		}
 	}
 	r.MonitorOnly = overrides.MonitorOnly
@@ -361,7 +382,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		// Excluded containers never warn: nothing will be applied to them.
 		r.Skipped = true
 		r.SkipReason = reason
-		return r
+		return check{Result: r, done: true}
 	}
 	// Crash-looping containers: Docker's default list (all=false) includes
 	// them because the daemon counts a restarting container as running. Skip
@@ -372,7 +393,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	if c.State == StateRestarting && (s.Config == nil || !s.Config.Docker.IncludeRestarting) {
 		r.Skipped = true
 		r.SkipReason = restartingSkipReason
-		return r
+		return check{Result: r, done: true}
 	}
 	if len(overrides.Problems) > 0 {
 		s.logger().Warn("scan: unusable bulwark label(s) or container override; container held from auto-apply until fixed",
@@ -381,7 +402,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 
 	if refErr != nil {
 		r.Err = refErr
-		return r
+		return check{Result: r, done: true}
 	}
 	if docker.IsBareImageID(c.Image, c.ImageID) {
 		// Never look an ID up as if it were a Docker Hub repository. This is
@@ -389,18 +410,18 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		// stack, and one recreated by ID (an emergency rollback, say) must
 		// keep holding it from memory.
 		r.Err = errors.New("container was created from an image ID, so there is no tag to check; recreate it from repository:tag")
-		return r
+		return check{Result: r, done: true}
 	}
 	ref, err := registry.Parse(c.Image)
 	if err != nil || ref.Repository == "" {
 		r.Skipped = true
 		r.SkipReason = fmt.Sprintf("image reference %q could not be parsed", c.Image)
-		return r
+		return check{Result: r, done: true}
 	}
 	if ref.Tag == "" {
 		r.Skipped = true
 		r.SkipReason = "container is digest-pinned; updates can't be detected without a tag"
-		return r
+		return check{Result: r, done: true}
 	}
 	r.Reference = ref
 
@@ -411,12 +432,31 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	regDigest, err := s.Registry.Resolve(ctx, ref)
 	if err != nil {
 		r.Err = fmt.Errorf("registry resolve: %w", err)
-		return r
+		var refused *registry.RateLimitError
+		if errors.As(err, &refused) {
+			r.Err = fmt.Errorf("cannot tell whether an update exists: %w", err)
+		}
+		return check{Result: r, done: true}
 	}
 	r.RegistryDigest = regDigest
 	// The running image may record several digests of this repository; if the
 	// registry's current one is among them, that is what runs (see DigestFor).
 	r.LocalDigest = insp.DigestFor(ref.FullName(), regDigest, ref.Digest)
+
+	out := check{Result: r, overrides: overrides}
+	if insp != nil {
+		out.runningVersion = strings.TrimSpace(insp.Labels[classifier.OCIVersionLabel])
+	}
+	return out
+}
+
+// judgeOne classifies the outcome of a check.
+func (s *Scanner) judgeOne(ctx context.Context, chk check, versions versionReads) Result {
+	r := chk.Result
+	if chk.done {
+		return r
+	}
+	c, ref, overrides := r.Container, r.Reference, chk.overrides
 
 	// Build the inputs to the classifier. The current ImageInfo carries the
 	// digest the local daemon has; the available ImageInfo carries the digest
@@ -441,10 +481,14 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		// Note fetch failures are intentionally non-fatal — we want the verdict.
 	}
 
-	assessment, err := s.Classifier.ClassifyWithEvidence(ctx, current, available, notes, s.versionEvidence(ctx, r))
+	evidence, unread := versions.evidence(chk)
+	assessment, err := s.Classifier.ClassifyWithEvidence(ctx, current, available, notes, evidence)
 	if err != nil {
 		r.Err = fmt.Errorf("classify: %w", err)
 		return r
+	}
+	if unread != nil {
+		assessment.Rationale += " The new image's version was not read this time (" + unread.Error() + "); a later scan tries again."
 	}
 
 	if assessment.Level < types.RiskReview {
@@ -538,33 +582,11 @@ func UnprovenOrigin(ctx context.Context, resolver any, ref registry.Reference, d
 	known, err := mc.HasManifest(ctx, ref, digest)
 	switch {
 	case err != nil:
-		return "The registry could not confirm that the running image came from this repository, so the update is not proven to be a rebuild of it."
+		return "The registry could not confirm that the running image came from this repository (" + err.Error() + "), so the update is not proven to be a rebuild of it."
 	case !known:
 		return "The registry does not have the running image's digest: it was built or retagged locally, or the publisher has deleted it. The update may replace a different image."
 	}
 	return ""
-}
-
-// versionEvidence reads the image version of the running and the candidate
-// digest when the tag floats and there is an update to judge. It returns nil
-// when no evidence is needed or the resolver cannot read versions; a failed
-// read leaves that side empty. Either way the classifier fails closed.
-func (s *Scanner) versionEvidence(ctx context.Context, r Result) *classifier.VersionEvidence {
-	if !r.HasUpdate() || !classifier.IsFloatingTag(r.Reference.Tag) {
-		return nil
-	}
-	vr, ok := s.Registry.(VersionReader)
-	if !ok {
-		return nil
-	}
-	ev := &classifier.VersionEvidence{}
-	if v, err := vr.ImageVersion(ctx, r.Reference, r.LocalDigest); err == nil {
-		ev.Current = v
-	}
-	if v, err := vr.ImageVersion(ctx, r.Reference, r.RegistryDigest); err == nil {
-		ev.Available = v
-	}
-	return ev
 }
 
 func hasEnableProblem(problems []string) bool {

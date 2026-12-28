@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
+import { UncheckedNote, uncheckedCount } from "@/components/UncheckedNote";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from "@/components/ui/Card";
@@ -61,6 +62,7 @@ export default function Dashboard() {
       </div>
 
       <SummaryCards latest={latest} loading={scans.loading} />
+      <UncheckedNote summary={latest?.summary} />
 
       <Card>
         <CardHeader>
@@ -83,6 +85,7 @@ export default function Dashboard() {
                   <TH>Breaking</TH>
                   <TH>Review</TH>
                   <TH>Safe</TH>
+                  <TH>Not checked</TH>
                   <TH>Total</TH>
                   <TH />
                 </TR>
@@ -105,6 +108,7 @@ export default function Dashboard() {
                     <TD>{s.summary.breaking}</TD>
                     <TD>{s.summary.review}</TD>
                     <TD>{s.summary.safe}</TD>
+                    <TD>{uncheckedCount(s.summary)}</TD>
                     <TD>{s.summary.total}</TD>
                     <TD>
                       <Link

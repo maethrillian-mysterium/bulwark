@@ -5,6 +5,29 @@ All notable changes to Bulwark are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Release candidates are tagged
 `vX.Y.Z-rc.N`.
 
+## [1.0.0-rc.5] - Unreleased
+
+### Changed
+
+- The version of the running image is read from the local Docker engine instead
+  of the registry. The version of a new image is read once per digest, only
+  when it can change the verdict, and remembered in
+  `<data-dir>/image-versions.json`.
+
+### Fixed
+
+- A scan of a large host no longer uses up Docker Hub's pull limit. rc.4 could
+  spend all 100 anonymous pulls in one scan, after which Docker Hub refused
+  further checks and updates were missed. All update checks, which Docker Hub
+  does not count, now come first, and optional reads stop at half of the limit
+  a registry reports, or of Docker Hub's limit where a registry reports none.
+- A check that a registry refused for its request limit says that bulwark
+  cannot tell whether an update exists. The scan summary, the log line of a
+  scan, `bulwark queue list`, the dashboard and the queue page say how many
+  containers could not be checked, instead of reading as all clear.
+- Signed storage links no longer appear in registry error texts, which are part
+  of alerts and the history.
+
 ## [1.0.0-rc.4] - Unreleased
 
 ### Changed
