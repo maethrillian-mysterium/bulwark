@@ -157,6 +157,10 @@ export default function Containers() {
                     <TD>
                       {c.skipped ? (
                         <Badge tone="neutral">SKIPPED</Badge>
+                      ) : c.error ? (
+                        <Badge tone="neutral">ERROR</Badge>
+                      ) : c.update_unknown ? (
+                        <Badge tone="neutral">UNKNOWN</Badge>
                       ) : (
                         <Badge tone={riskTone(c.level)}>{riskLabel(c.level)}</Badge>
                       )}
@@ -164,6 +168,12 @@ export default function Containers() {
                     <TD className="text-xs">
                       {c.skipped ? (
                         <span className="text-muted-foreground">{c.skip_reason ?? "—"}</span>
+                      ) : c.error ? (
+                        <span className="text-red-600">{c.error}</span>
+                      ) : c.update_unknown ? (
+                        <span className="text-amber-700 dark:text-amber-400">
+                          cannot tell: running digest unknown
+                        </span>
                       ) : c.update_available ? (
                         <span className="text-amber-700 dark:text-amber-400">
                           {c.from && c.to ? `${c.from} → ${c.to}` : "update available"}

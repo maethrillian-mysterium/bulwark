@@ -91,38 +91,43 @@ func (c *ShoutrrrChannel) RenderEvent(e Event) (title, body string, err error) {
 	return title, body, c.scrubErr(err)
 }
 
-// Notify renders and sends each event, failure-class events first so alarms
-// are never queued behind routine notices. A template failure never drops an
-// event: the default text is sent and the problem is logged. ctx is checked
-// before every send; events left unsent are counted in the returned error.
+// Notify sends the batch, failure-class events first so alarms are never
+// queued behind routine notices (see planMessages for the order and for how
+// many waiting updates are listed in one message). A grouped message uses the
+// built-in text: a user template describes a single event. A template failure
+// never drops an event: the default text is sent and the problem is logged.
+// ctx is checked before every send; what was not sent is in the DeliveryError.
 func (c *ShoutrrrChannel) Notify(ctx context.Context, events []Event) error {
-	ordered := make([]Event, 0, len(events))
-	for _, e := range events {
-		if e.IsFailure() {
-			ordered = append(ordered, e)
-		}
+	var failed deliveryErrors
+	groupBody := c.limits.Body
+	if strings.HasPrefix(c.service, "generic") {
+		groupBody = 0 // read by programs, which expect one event per request
 	}
-	for _, e := range events {
-		if !e.IsFailure() {
-			ordered = append(ordered, e)
-		}
-	}
-	var errs []error
-	for i, e := range ordered {
+	plan := planMessages(events, groupBody)
+	for i, p := range plan {
 		if cerr := ctx.Err(); cerr != nil {
-			errs = append(errs, fmt.Errorf("%s: %d events not sent: %w", c.name, len(ordered)-i, cerr))
+			var rest []int
+			for _, q := range plan[i:] {
+				rest = append(rest, q.Events...)
+			}
+			failed.add(rest, fmt.Errorf("%s: %d events not sent: %w", c.name, len(rest), cerr))
 			break
 		}
-		title, body, rerr := c.tmpl.render(e, c.limits)
-		if rerr != nil {
-			slog.Warn("shoutrrr template failed; sent default text", "channel", c.name, "err", c.scrubErr(rerr))
+		m := shoutrrrOut{Title: p.Title, Body: p.Body, Event: p.Event, Urgent: p.Event.IsFailure()}
+		if p.grouped() {
+			m.Title = truncUnits(m.Title, c.limits.Title, c.limits.UTF16)
+		} else {
+			var rerr error
+			m.Title, m.Body, rerr = c.tmpl.render(p.Event, c.limits)
+			if rerr != nil {
+				slog.Warn("shoutrrr template failed; sent default text", "channel", c.name, "err", c.scrubErr(rerr))
+			}
 		}
-		m := shoutrrrOut{Title: title, Body: body, Event: e, Urgent: e.IsFailure()}
 		if err := c.send(ctx, c, m); err != nil {
-			errs = append(errs, err)
+			failed.add(p.Events, err)
 		}
 	}
-	return errors.Join(errs...)
+	return failed.err()
 }
 
 // lowerPercent lower-cases the hex digits of every %XX escape in s.

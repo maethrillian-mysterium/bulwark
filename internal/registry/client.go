@@ -50,7 +50,9 @@ type Client struct {
 	insecureClient *http.Client // lazily built by httpFor; guarded by tokensMu
 
 	tokensMu sync.Mutex
-	tokens   map[string]string // key: host|scope
+	tokens   map[string]string    // key: host|scope
+	limits   map[string]pullLimit // key: host; guarded by tokensMu
+	versions map[string]string    // ImageVersion results by repository@digest; guarded by tokensMu
 }
 
 // New returns a Client with sensible defaults: 30s HTTP timeout and a
@@ -96,6 +98,27 @@ func (c *Client) Resolve(ctx context.Context, ref Reference) (string, error) {
 	return digest, nil
 }
 
+// HasManifest reports whether the registry serves digest in ref's repository.
+// Only a 404 means no; any other failure is an error.
+func (c *Client) HasManifest(ctx context.Context, ref Reference, digest string) (bool, error) {
+	if !IsSHA256Digest(digest) {
+		return false, fmt.Errorf("registry: malformed digest %q", digest)
+	}
+	endpoint := c.endpoint(ref.Registry, "/v2/"+ref.Repository+"/manifests/"+digest)
+	resp, err := c.doManifest(ctx, "HEAD", endpoint, ref.Registry, ref.Repository)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusNotFound:
+		return false, nil
+	}
+	return false, fmt.Errorf("registry: HEAD %s: %s", endpoint, resp.Status)
+}
+
 // Ping verifies that the registry's /v2/ root is reachable and responds in a
 // way consistent with the OCI distribution spec. Useful as a smoke test from
 // CLI / health checks.
@@ -135,7 +158,50 @@ func (c *Client) endpoint(registry, path string) string {
 // sent to the realm, so anything else is refused before any request.
 var repositoryName = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*$`)
 
+// doManifest sends a request for a manifest or blob, answering an auth
+// challenge once. A 429 is a *RateLimitError.
 func (c *Client) doManifest(ctx context.Context, method, endpoint, registry, repository string) (*http.Response, error) {
+	resp, err := c.doAuthenticated(ctx, method, endpoint, registry, repository)
+	if err != nil {
+		var refused *RateLimitError
+		if errors.As(err, &refused) {
+			c.noteRefusal(registry)
+		}
+		return nil, hideURLSecrets(err)
+	}
+	c.noteLimit(registry, method, resp.Header)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		_ = resp.Body.Close()
+		c.noteRefusal(registry)
+		return nil, &RateLimitError{Registry: registry}
+	}
+	return resp, nil
+}
+
+// urlQuery matches the query or fragment of a URL inside an error text.
+var urlQuery = regexp.MustCompile(`[?#][^\s"']+`)
+
+// hideURLSecrets removes queries and passwords from the URLs in err. A blob
+// request is redirected to storage by a signed URL, and errors end up in
+// alerts and in the history.
+func hideURLSecrets(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	if u, perr := url.Parse(ue.URL); perr == nil {
+		u.User, u.RawQuery, u.Fragment = nil, "", ""
+		ue.URL = u.String()
+	} else {
+		ue.URL = "(unreadable URL)"
+	}
+	if ue.Err != nil && urlQuery.MatchString(ue.Err.Error()) {
+		ue.Err = errors.New(urlQuery.ReplaceAllString(ue.Err.Error(), ""))
+	}
+	return err
+}
+
+func (c *Client) doAuthenticated(ctx context.Context, method, endpoint, registry, repository string) (*http.Response, error) {
 	if !repositoryName.MatchString(repository) {
 		return nil, fmt.Errorf("registry: invalid repository name %q", repository)
 	}
@@ -289,6 +355,9 @@ func (c *Client) fetchBearerToken(ctx context.Context, host string, params map[s
 		return "", fmt.Errorf("registry: token request: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return "", &RateLimitError{Registry: host}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("registry: token request: %s", resp.Status)
 	}

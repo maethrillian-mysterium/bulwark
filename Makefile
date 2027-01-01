@@ -1,5 +1,5 @@
 # Bulwark developer targets.
-.PHONY: build test vet fmt gate smoke tools lint vuln sec cover gate-full fuzz integration check-commit-identity check-release-environment print-golangci-lint-version print-govulncheck-version print-gosec-version
+.PHONY: build test vet fmt gate smoke tools lint vuln sec cover gate-full fuzz integration check-commit-identity check-release-environment check-pull-limit print-golangci-lint-version print-govulncheck-version print-gosec-version
 
 build:
 	go build ./...
@@ -22,10 +22,19 @@ gate: fmt vet build test check-commit-identity check-release-environment
 check-commit-identity:
 	bash scripts/test-commit-identity.sh
 
-# Negative tests for the release-environment check the tag preflight runs.
+# Tests for the checks the tag preflight runs.
 check-release-environment:
 	bash scripts/test-check-release-environment.sh
+	bash scripts/test-check-trial-record.sh
 	bash scripts/test-newest-stable-tag.sh
+
+# One scan of 300 containers against a registry that enforces Docker Hub's pull
+# limit. `go test -run` passes when no test matches, so this also checks that
+# the test really ran.
+check-pull-limit:
+	@out="$$(go test -count=1 -v -run '^TestScan_LargeHostStaysInsidePullLimit$$' ./internal/scanner/)" \
+	  && echo "$$out" | grep '^--- PASS: TestScan_LargeHostStaysInsidePullLimit ' \
+	  || { echo "$$out"; echo "the pull limit test failed or did not run" >&2; exit 1; }
 
 # End-to-end smoke suite: builds the real binary and drives capture / pin /
 # canary against hermetic fixtures (no network, no Docker). See smoke/run.sh.

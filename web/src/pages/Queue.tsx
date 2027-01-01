@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { UncheckedNote, uncheckedCount } from "@/components/UncheckedNote";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from "@/components/ui/Card";
@@ -12,11 +13,12 @@ import {
   urgencyLabel,
   urgencyTone,
 } from "@/lib/format";
-import { useDecide, useQueue } from "@/lib/hooks";
+import { useDecide, useQueue, useScansList } from "@/lib/hooks";
 import type { QueueRow } from "@/lib/types";
 
 export default function Queue() {
   const queue = useQueue();
+  const scans = useScansList(1);
   const { decide, submitting } = useDecide();
   const [pendingRow, setPendingRow] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -29,8 +31,16 @@ export default function Queue() {
       EventTypes.DecisionForgot,
       EventTypes.ScanCompleted,
     ],
-    queue.refresh,
+    () => {
+      void queue.refresh();
+      void scans.refresh();
+    },
   );
+
+  // Containers the latest scan could not check may have an update that is
+  // not listed here.
+  const latest = scans.data?.[0]?.summary;
+  const unchecked = uncheckedCount(latest);
 
   const rows = useMemo(() => queue.data ?? [], [queue.data]);
   const pending = rows.filter((r) => r.decision === "pending");
@@ -66,6 +76,8 @@ export default function Queue() {
         </p>
       ) : null}
 
+      <UncheckedNote summary={latest} />
+
       <Card>
         <CardHeader>
           <CardTitle>Pending decisions</CardTitle>
@@ -78,7 +90,9 @@ export default function Queue() {
             <p className="text-sm text-red-600">{queue.error}</p>
           ) : pending.length === 0 ? (
             <p className="text-sm text-muted-foreground">
-              Nothing pending — every REVIEW-tier update has been decided.
+              {unchecked > 0
+                ? "Nothing pending among the containers that could be checked."
+                : "Nothing pending — every REVIEW-tier update has been decided."}
             </p>
           ) : (
             <Table>

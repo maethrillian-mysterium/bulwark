@@ -3,6 +3,7 @@ package classifier
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -133,6 +134,20 @@ const (
 	floatingPatch
 )
 
+// EvidenceCanMatter reports whether the version of a candidate image can show
+// that a digest change on a floating tag is safe, given the version label of
+// the running image. When it is false judgeFloating says "unproven" whatever
+// the candidate's label is, so callers can leave it unread.
+func EvidenceCanMatter(tag, current string) bool {
+	pre := tagPrefix(tag)
+	cur, ok := parseLabelVersion(current)
+	return pre != nil && ok && hasPrefix(cur, pre)
+}
+
+func hasPrefix(v labelVersion, pre []int) bool {
+	return len(v.parts) >= len(pre) && slices.Equal(v.parts[:len(pre)], pre)
+}
+
 // judgeFloating decides what a digest change on floating tag actually is,
 // from the version labels of the two digests. It returns the outcome and a
 // sentence for the rationale. It fails closed: every case it does not
@@ -151,6 +166,9 @@ const (
 // trade-off is recorded in the rationale note and why operators can ratchet
 // a container up with an override.
 func judgeFloating(tag string, ev *VersionEvidence) (floatingOutcome, string) {
+	if ev != nil && !EvidenceCanMatter(tag, ev.Current) && strings.TrimSpace(ev.Available) == "" {
+		return floatingUnproven, whyEvidenceCannotMatter(tag, ev.Current)
+	}
 	if ev == nil || strings.TrimSpace(ev.Current) == "" || strings.TrimSpace(ev.Available) == "" {
 		return floatingUnproven, fmt.Sprintf("Floating tag %q moved to a new digest and the image version (%s) could not be read from both digests, so a patch-only change cannot be shown.", tag, OCIVersionLabel)
 	}
@@ -172,13 +190,8 @@ func judgeFloating(tag string, ev *VersionEvidence) (floatingOutcome, string) {
 	// means the labels describe something other than what the tag pins.
 	{
 		for _, v := range []labelVersion{cur, avl} {
-			if len(v.parts) < len(pre) {
+			if !hasPrefix(v, pre) {
 				return floatingUnproven, fmt.Sprintf("Floating tag %q does not match image versions %q and %q.", tag, ev.Current, ev.Available)
-			}
-			for i := range pre {
-				if v.parts[i] != pre[i] {
-					return floatingUnproven, fmt.Sprintf("Floating tag %q does not match image versions %q and %q.", tag, ev.Current, ev.Available)
-				}
 			}
 		}
 	}
@@ -227,6 +240,19 @@ func judgeFloating(tag string, ev *VersionEvidence) (floatingOutcome, string) {
 		return floatingUnproven, fmt.Sprintf("Floating tag %q moved from version %q to %q, which is not a forward patch bump.", tag, ev.Current, ev.Available)
 	}
 	return floatingPatch, fmt.Sprintf("Floating tag %q: image version moved %s → %s, a patch-only change.", tag, ev.Current, ev.Available)
+}
+
+// whyEvidenceCannotMatter explains a change whose candidate was not read
+// because the tag or the running image already rules out a proof.
+func whyEvidenceCannotMatter(tag, current string) string {
+	switch {
+	case tagPrefix(tag) == nil:
+		return fmt.Sprintf("Floating tag %q moved to a new digest. It pins no version number, so a patch-only change cannot be shown.", tag)
+	case strings.TrimSpace(current) == "":
+		return fmt.Sprintf("Floating tag %q moved to a new digest and the running image has no version label (%s), so a patch-only change cannot be shown.", tag, OCIVersionLabel)
+	default:
+		return fmt.Sprintf("Floating tag %q moved to a new digest and does not match the running image's version label %q, so a patch-only change cannot be shown.", tag, current)
+	}
 }
 
 // applyFloating rewrites a digest-kind delta on a floating tag according to

@@ -105,7 +105,8 @@ func (s *Store) approvalsPath() string {
 }
 
 // loadApprovals reads the approvals file. A missing file is an empty store
-// (not an error).
+// (not an error); an unreadable, damaged or empty one is an error, so callers
+// hold.
 func (s *Store) loadApprovals() ([]ApprovalRecord, error) {
 	data, err := os.ReadFile(s.approvalsPath())
 	if err != nil {
@@ -115,7 +116,10 @@ func (s *Store) loadApprovals() ([]ApprovalRecord, error) {
 		return nil, fmt.Errorf("store: read approvals: %w", err)
 	}
 	if len(data) == 0 {
-		return nil, nil
+		// saveApprovals always writes a complete JSON document, so an existing
+		// empty file is damage. Read as "no decisions" it would drop every
+		// rejection and make the rejected updates eligible again.
+		return nil, errors.New("store: approvals file is empty (damaged); restore it or delete it after review")
 	}
 	var f approvalsFile
 	if err := json.Unmarshal(data, &f); err != nil {

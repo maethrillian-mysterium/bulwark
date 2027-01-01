@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -321,6 +322,21 @@ func TestU10e_RejectHoldsSignedSafe(t *testing.T) {
 	}
 	if tier, why := applyEligibility(u10eResult(types.RiskSafe), st, signingGate(true)); tier != tierHold || !strings.Contains(why, "rejected") {
 		t.Fatalf("a rejected digest must hold, got %v %q", tier, why)
+	}
+}
+
+// An approvals file that lost its contents must hold a rejected update, not
+// forget the rejection.
+func TestApplyEligibility_EmptyApprovalsFileHolds(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	if err := st.RecordDecision(store.ApprovalRecord{ApprovalKey: store.ApprovalKey{ContainerID: "sonarr", RegistryDigest: u10eDigest}, Decision: store.DecisionRejected}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(st.DataDir, "approvals.json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if tier, why := applyEligibility(u10eResult(types.RiskSafe), st, signingGate(true)); tier != tierHold || !strings.Contains(why, "empty (damaged)") {
+		t.Fatalf("an empty approvals file must hold, got %v %q", tier, why)
 	}
 }
 

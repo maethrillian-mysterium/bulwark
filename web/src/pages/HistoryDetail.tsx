@@ -81,7 +81,7 @@ export default function HistoryDetail() {
   );
 }
 
-function SummaryStrip({ scan }: { scan: { summary: { total: number; pending: number; breaking: number; review: number; safe: number; skipped: number; errored: number } } }) {
+function SummaryStrip({ scan }: { scan: { summary: { total: number; pending: number; breaking: number; review: number; safe: number; skipped: number; errored: number; unknown?: number; } } }) {
   const cells: { label: string; value: number }[] = [
     { label: "Total", value: scan.summary.total },
     { label: "Pending", value: scan.summary.pending },
@@ -90,9 +90,10 @@ function SummaryStrip({ scan }: { scan: { summary: { total: number; pending: num
     { label: "Safe", value: scan.summary.safe },
     { label: "Skipped", value: scan.summary.skipped },
     { label: "Errored", value: scan.summary.errored },
+    { label: "Unknown", value: scan.summary.unknown ?? 0 },
   ];
   return (
-    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8">
       {cells.map((c) => (
         <Card key={c.label}>
           <CardBody>
@@ -154,6 +155,10 @@ function ResultRow({
             <span className="text-amber-700 dark:text-amber-400">update available</span>
           ) : result.skipped ? (
             <span className="text-muted-foreground">{result.skip_reason ?? "skipped"}</span>
+          ) : !result.local_digest || !result.registry_digest ? (
+            <span className="text-amber-700 dark:text-amber-400">
+              cannot tell: running digest unknown
+            </span>
           ) : (
             <span className="text-emerald-700 dark:text-emerald-400">up to date</span>
           )}

@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -180,5 +181,27 @@ func TestApprovals_NilReceiverIsNoop(t *testing.T) {
 	got, err := s.LookupDecision(ApprovalKey{ContainerID: "x", RegistryDigest: "y"})
 	if err != nil || got != nil {
 		t.Errorf("nil store LookupDecision = (%v, %v), want (nil, nil)", got, err)
+	}
+}
+
+// saveApprovals never writes an empty file, so one is damage: reading it as
+// "no decisions" would forget every rejection.
+func TestApprovals_EmptyFileIsDamage(t *testing.T) {
+	st, _ := Open(t.TempDir())
+	key := ApprovalKey{ContainerID: "x", RegistryDigest: "y"}
+	if got, err := st.LookupDecision(key); got != nil || err != nil {
+		t.Fatalf("a missing file is an empty store, got (%v, %v)", got, err)
+	}
+	if err := os.WriteFile(st.approvalsPath(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.LookupDecision(key); err == nil {
+		t.Error("LookupDecision must fail on an empty file")
+	}
+	if _, err := st.ListApprovals(); err == nil {
+		t.Error("ListApprovals must fail on an empty file")
+	}
+	if err := st.RecordDecision(ApprovalRecord{ApprovalKey: key, Decision: DecisionApproved}); err == nil {
+		t.Error("recording over a damaged file must not silently reset it")
 	}
 }

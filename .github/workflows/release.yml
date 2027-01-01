@@ -62,7 +62,8 @@ env:
 
 jobs:
   # Tag pushes only. Refuses a malformed tag, a tag whose commit is on neither
-  # main nor its own release/X.Y branch, or a tag with no committed release notes, before anything is built.
+  # main nor its own release/X.Y branch, or a tag with no committed release notes
+  # or no passed trial scan of the same code, before anything is built.
   preflight:
     name: tag preflight
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -108,6 +109,11 @@ jobs:
             exit 1
           fi
           echo "preflight ok: $TAG at $SHA (from $from)"
+      - name: Check the trial scan of this code
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: bash scripts/check-trial-record.sh "$TAG" "$SHA"
       # Checked here because this job names no environment: a publish job that
       # named a missing one would make GitHub create it unprotected. Any API
       # error stops the release. actions: read is what this GET needs.
