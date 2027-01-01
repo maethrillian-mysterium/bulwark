@@ -356,6 +356,7 @@ volume mount; rootless Docker and Podman remap container uids and may need no
 | `init`            | Generate a starter config + fresh bearer token (mode 0600).             |
 | `run`             | Run the daemon: periodic scan loop + HTTP server in one always-on process. |
 | `serve`           | Run the HTTP server only (DIUN webhook receiver) — no scan loop.        |
+| `mcp`             | Serve scan results, verdicts, history and dry runs to AI agents, read-only. See [docs/mcp.md](docs/mcp.md). |
 | `scan`            | Scan local Docker containers for pending updates.                       |
 | `check`           | Resolve registry digests, fetch release notes, and classify one update. |
 | `classify`        | Classify a hypothetical update offline (semver only, no network).       |
@@ -764,8 +765,8 @@ It deliberately does not do these:
 - **Kubernetes.** Not an admission controller or webhook, and no Swarm, Nomad
   or containerd providers.
 - **Agent or MCP write actions.** Approve, pin and break-glass stay on
-  channels only the operator controls. A read-only MCP server (list, explain,
-  dry-run) is planned for v1.1, not v1.
+  channels only the operator controls. The MCP server
+  ([docs/mcp.md](docs/mcp.md)) can list, explain and dry-run, nothing else.
 - **Building images** (git monitoring and rebuild), and platform overrides.
 - **Removing anonymous volumes, skipping the pull, skipping the restart, and
   reviving stopped containers.** These Watchtower options conflict with the
@@ -789,7 +790,7 @@ own hosts for 28 days, including at least one exercised rollback.
 
 After v1:
 
-- a read-only MCP server (v1.1);
+- a read-only MCP server (v1.1, see [docs/mcp.md](docs/mcp.md));
 - native new-tag discovery;
 - scope, so that two instances can manage disjoint sets of containers on one
   host;

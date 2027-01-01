@@ -5,6 +5,15 @@ All notable changes to Bulwark are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). Release candidates are tagged
 `vX.Y.Z-rc.N`.
 
+## [1.1.0] - Unreleased
+
+### Added
+
+- `bulwark mcp`, a read-only MCP server for AI agents. It lists containers and
+  pending updates, explains verdicts, shows scan history and the audit log,
+  and dry-runs a scan. It cannot approve, pin, apply or use break-glass. Off
+  unless you start it, with its own token. See [docs/mcp.md](docs/mcp.md).
+
 ## [1.0.0-rc.5] - Unreleased
 
 ### Changed
