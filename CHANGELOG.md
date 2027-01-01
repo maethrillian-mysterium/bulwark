@@ -14,6 +14,56 @@ All notable changes to Bulwark are recorded here. The format follows
   and dry-runs a scan. It cannot approve, pin, apply or use break-glass. Off
   unless you start it, with its own token. See [docs/mcp.md](docs/mcp.md).
 
+## [1.0.0-rc.5] - Unreleased
+
+### Changed
+
+- The version of the running image is read from the local Docker engine instead
+  of the registry. The version of a new image is read once per digest, only
+  when it can change the verdict, and remembered in
+  `<data-dir>/image-versions.json`.
+
+### Fixed
+
+- A scan of a large host no longer uses up Docker Hub's pull limit. rc.4 could
+  spend all 100 anonymous pulls in one scan, after which Docker Hub refused
+  further checks and updates were missed. All update checks, which Docker Hub
+  does not count, now come first, and optional reads stop at half of the limit
+  a registry reports, or of Docker Hub's limit where a registry reports none.
+- A check that a registry refused for its request limit says that bulwark
+  cannot tell whether an update exists. The scan summary, the log line of a
+  scan, `bulwark queue list`, the dashboard and the queue page say how many
+  containers could not be checked, instead of reading as all clear.
+- Signed storage links no longer appear in registry error texts, which are part
+  of alerts and the history.
+
+## [1.0.0-rc.4] - Unreleased
+
+### Changed
+
+- More than five waiting updates in one scan arrive as one list per channel
+  instead of one message each. Failures, holds and applied updates are never
+  part of that list, and failures are sent first. The generic webhooks are not grouped.
+- An update whose running image the registry does not know, such as a local
+  build, is REVIEW and never SAFE.
+
+### Fixed
+
+- Updates of Docker Hub images are detected. Every earlier build reported "no
+  update" for most of them.
+- When Docker does not record which registry version a container runs, the
+  result is `UNKNOWN` instead of "no update": in the scan output, the history,
+  the dashboard, the API (`update_unknown`) and the log.
+- A container whose tag has moved to another image, which Docker then lists by
+  image ID, is checked under its original name instead of failing with a
+  registry error.
+- An alert that a channel failed to deliver is no longer recorded as sent. The
+  next scan that finds the same update retries it on that channel only.
+- A new tag announced through the DIUN webhook is reported for review when
+  bulwark cannot tell which container it is for. Before, it was dropped.
+- An empty `approvals.json` is treated as damage and holds every update.
+  Before, it was read as "no decisions", which dropped earlier rejections.
+
 ## [1.0.0-rc.3] - Unreleased
 
 ### Changed

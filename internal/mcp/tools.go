@@ -484,7 +484,7 @@ func nextStep(v verdict) string {
 	case statusError:
 		return "The image could not be checked, so nothing is applied. Bulwark tries again at the next scan."
 	case statusUnknown:
-		return "The running or the registry digest is not known, so bulwark cannot tell whether there is an update and applies nothing."
+		return "The running or the registry digest is not known, so bulwark cannot tell whether there is an update and applies nothing. This is usual for an image that was built locally or loaded from a file; a person can pull the image and recreate the container."
 	}
 	approved := v.Decision == decisionApproved
 	// The apply phase judges a container again after a newer approval.

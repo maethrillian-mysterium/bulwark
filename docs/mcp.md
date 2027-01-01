@@ -30,12 +30,17 @@ The audit log is read from its end, about the newest 15,000 events.
 
 **The dry run** compares running images with their registries and classifies
 the difference. It does not run the signature and vulnerability gate, and each
-answer lists what it did not check. It reads the same registries as the daemon
-and spends the same rate limit, so it runs at most once per
-`--dry-run-interval` (default `1h`); calls in between get the last result. The
-interval starts again when the server restarts. The dry run
-does not read release notes unless you pass `--fetch-notes`, so the daemon may
-rate an update riskier than the dry run does.
+answer lists what it did not check. It asks the same registries as the daemon, so
+it runs at most once per `--dry-run-interval` (default `1h`); calls in between
+get the last result. The interval starts again when the server restarts.
+
+Two things can make its verdict differ from the daemon's:
+
+- To save the registry's pull limit for the daemon, it never reads a new
+  image's version label itself. It uses the ones the daemon has read. Until
+  then, an update to a floating tag such as `:16` shows as review.
+- It does not read release notes unless you pass `--fetch-notes`, so the
+  daemon may rate an update riskier than the dry run does.
 
 ## Start it
 

@@ -82,18 +82,25 @@ func NewNtfy(serverURL, topic, token string, min types.RiskLevel, name string) (
 func (n *NtfyNotifier) Name() string              { return n.channelName }
 func (n *NtfyNotifier) MinLevel() types.RiskLevel { return n.Min }
 
-// Notify POSTs each event as a JSON message to ntfy's publish endpoint
-// at <serverURL>/. The JSON API takes one message per call; we
-// iterate over the batch so each notification keeps its own title,
-// priority, and click action. A single failing event aborts the
-// batch — the dispatcher logs the partial outcome.
+// ntfyMaxBody keeps a message under ntfy's 4096-byte limit, above which the
+// server turns it into an attachment.
+const ntfyMaxBody = 3900
+
+// Notify POSTs to ntfy's publish endpoint at <serverURL>/, which takes one
+// message per call: one per event, with its own title, priority and click
+// action, or a list when many updates wait (see planMessages). One failed
+// message does not stop the others.
 func (n *NtfyNotifier) Notify(ctx context.Context, events []Event) error {
-	for _, e := range events {
-		if err := n.sendOne(ctx, e); err != nil {
-			return err
+	var failed deliveryErrors
+	for _, m := range planMessages(events, ntfyMaxBody) {
+		if !m.grouped() {
+			m.Title, m.Body = titleFor(m.Event), ntfyBodyFor(m.Event)
+		}
+		if err := n.sendOne(ctx, m); err != nil {
+			failed.add(m.Events, err)
 		}
 	}
-	return nil
+	return failed.err()
 }
 
 // ntfyMessage is the JSON payload shape documented at
@@ -108,11 +115,12 @@ type ntfyMessage struct {
 	Click    string   `json:"click,omitempty"`
 }
 
-func (n *NtfyNotifier) sendOne(ctx context.Context, e Event) error {
+func (n *NtfyNotifier) sendOne(ctx context.Context, m message) error {
+	e := m.Event
 	payload := ntfyMessage{
 		Topic:    n.Topic,
-		Title:    titleFor(e),
-		Message:  ntfyBodyFor(e),
+		Title:    m.Title,
+		Message:  m.Body,
 		Priority: ntfyPriorityFor(e),
 		Tags:     ntfyTagsFor(e),
 		Click:    e.ReleaseURL,

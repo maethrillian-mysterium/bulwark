@@ -2,8 +2,11 @@ package docker
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
 )
 
 // Container is the normalized form of a Docker container as Bulwark consumes it.
@@ -39,6 +42,11 @@ type ImageInspect struct {
 	ID          string
 	RepoTags    []string
 	RepoDigests []string
+	// DescriptorDigest is the digest of the image's own manifest or index, as
+	// reported by the containerd image store (API 1.48+); empty with the
+	// classic store. That store drops RepoDigests once the tag moves to a
+	// newer pull, and then this is the only record of what still runs.
+	DescriptorDigest string
 	// Labels are the image's own LABELs (Config.Labels), as baked in by the
 	// image publisher. Never nil after normalize. Docker merges these into
 	// every container created from the image, so they are what separates a
@@ -178,23 +186,44 @@ func (c *ContainerInspect) HealthcheckFirstProbe() (time.Duration, bool) {
 	return start + interval + timeout, true
 }
 
-// DigestFor returns the registry-side digest from RepoDigests for the given
-// repository, if present. Docker records each pull as
-// "<repository>@sha256:<hex>" — so when the user pulled
-// "lscr.io/linuxserver/sonarr:4.0.10-ls45" the inspect output contains
-// "lscr.io/linuxserver/sonarr@sha256:abc...".
+// DigestFor returns the registry-side digest the image records for the given
+// repository. Both sides are compared in canonical form, because Docker drops
+// Docker Hub's host and "library/" prefix: an image pulled as
+// "docker.io/library/busybox:1.36" is recorded as "busybox@sha256:...", while
+// "lscr.io/linuxserver/sonarr" is recorded in full.
 //
-// Returns "" when no matching digest is recorded — the caller should treat
-// that as "running digest unknown" rather than as an error.
-func (i *ImageInspect) DigestFor(repository string) string {
+// An image can record several digests of one repository (its index was
+// republished while this platform's image stayed the same), in no meaningful
+// order. The first digest in prefer that is recorded wins, so a caller that
+// passes the registry's current digest gets it back whenever the running image
+// already has it; otherwise the first recorded digest is returned.
+//
+// Returns "" when no matching digest is recorded: the running digest is
+// unknown, which is neither an error nor "no update".
+func (i *ImageInspect) DigestFor(repository string, prefer ...string) string {
 	if i == nil {
 		return ""
 	}
-	prefix := repository + "@"
+	if len(i.RepoDigests) == 0 {
+		return i.DescriptorDigest
+	}
+	want, err := registry.Parse(repository)
+	if err != nil {
+		return ""
+	}
+	var recorded []string
 	for _, d := range i.RepoDigests {
-		if strings.HasPrefix(d, prefix) {
-			return strings.TrimPrefix(d, prefix)
+		if ref, err := registry.Parse(d); err == nil && ref.Digest != "" && ref.FullName() == want.FullName() {
+			recorded = append(recorded, ref.Digest)
 		}
 	}
-	return ""
+	for _, p := range prefer {
+		if slices.Contains(recorded, p) {
+			return p
+		}
+	}
+	if len(recorded) == 0 {
+		return ""
+	}
+	return recorded[0]
 }

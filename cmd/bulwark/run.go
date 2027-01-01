@@ -419,6 +419,7 @@ Flags:`)
 		}
 		if st != nil {
 			scn.FirstSeen = st.FirstSeen
+			scn.Versions = st
 		}
 		// snapshotOverrides lets the apply pipeline read per-container
 		// UI overrides from the configstore. A nil configstore yields
@@ -469,8 +470,19 @@ Flags:`)
 				securityUrgent++
 			}
 		}
+		unknown, failed := 0, 0
+		for _, r := range cycle.Results {
+			if r.Err != nil && !r.Skipped {
+				failed++
+			}
+			if r.DigestUnknown() {
+				unknown++
+			}
+		}
 		logger.Info("run: scan cycle complete",
 			"results", len(cycle.Results),
+			"unknown", unknown,
+			"failed", failed,
 			"pending", pending,
 			"breaking", breaking,
 			"review", review,

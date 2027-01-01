@@ -148,35 +148,34 @@ func cycleHealthError(res scanCycleResult, err error) error {
 	return nil
 }
 
-// undeliveredNotifications reports an error when the cycle dispatched events
-// and no channel delivered any of them.
+// undeliveredNotifications reports an error when an alarm, or everything the
+// cycle dispatched, arrived on no channel. Retries (Event.OnlyChannels) do not
+// count: another channel already delivered those alerts, so one dead channel
+// does not make every later cycle unhealthy.
 func undeliveredNotifications(res scanCycleResult) error {
-	if len(res.Dispatched) == 0 || len(res.Dispatch) == 0 {
-		return nil
-	}
-	attempted, delivered := 0, 0
-	for _, d := range res.Dispatch {
-		if d.Sent == 0 {
-			continue // the channel filtered everything out; it attempted nothing
+	delivered, lost, alarms := 0, 0, 0
+	for i, e := range res.Dispatched {
+		if len(e.OnlyChannels) > 0 {
+			continue
 		}
-		attempted++
-		if d.Ok() {
+		ok, failed := deliveryOf(i, res.Dispatch)
+		switch {
+		case ok:
 			delivered++
+		case len(failed) > 0:
+			lost++
+			if e.IsFailure() {
+				alarms++
+			}
 		}
 	}
-	if attempted == 0 || delivered > 0 {
-		return nil
+	if alarms > 0 {
+		return fmt.Errorf("%d failure/rollback notification(s) were delivered on no channel", alarms)
 	}
-	failures := 0
-	for _, e := range res.Dispatched {
-		if e.IsFailure() {
-			failures++
-		}
+	if lost > 0 && delivered == 0 {
+		return fmt.Errorf("%d notification(s) were delivered on no channel", lost)
 	}
-	if failures > 0 {
-		return fmt.Errorf("%d failure/rollback notification(s) were delivered on no channel (%d channel(s) errored)", failures, attempted)
-	}
-	return fmt.Errorf("notifications were delivered on no channel (%d channel(s) errored)", attempted)
+	return nil
 }
 
 // runScanCycle executes one full pipeline iteration: scan → events → dedup
@@ -325,7 +324,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 				dctx, cancel := outcomeDispatchContext(ctx, res.Applies)
 				res.Dispatch = cfg.Dispatcher.Dispatch(dctx, toDispatch)
 				cancel()
-				markSentEvents(cfg.Store, withoutInterrupted(toDispatch, res.Applies), res.Dispatch, res.FinishedAt, logger)
+				markSentEvents(cfg.Store, toDispatch, res.Dispatch, res.FinishedAt, logger, interrupted(res.Applies))
 				countDispatch(cfg.Metrics, cfg.Dispatcher, res.Dispatch)
 			}
 		}
@@ -366,7 +365,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 // classification, per-container scan errors, notification failures and the
 // duration. Counts only, never registry error text or channel names.
 func scanAuditDetail(res scanCycleResult) string {
-	var scanned, skipped, errored, pending, breaking, review, safe int
+	var scanned, skipped, errored, unknown, pending, breaking, review, safe int
 	for _, r := range res.Results {
 		switch {
 		case r.Skipped:
@@ -377,6 +376,9 @@ func scanAuditDetail(res scanCycleResult) string {
 			continue
 		}
 		scanned++
+		if r.DigestUnknown() {
+			unknown++
+		}
 		if !r.HasUpdate() || r.Assessment == nil {
 			continue
 		}
@@ -396,8 +398,8 @@ func scanAuditDetail(res scanCycleResult) string {
 			dispatchErrs++
 		}
 	}
-	return fmt.Sprintf("errored=%t containers=%d scanned=%d skipped=%d scan_errors=%d pending=%d breaking=%d review=%d safe=%d dispatch_errors=%d duration_ms=%d",
-		errored > 0 || res.RecordErr != nil, len(res.Results), scanned, skipped, errored, pending, breaking, review, safe, dispatchErrs,
+	return fmt.Sprintf("errored=%t containers=%d scanned=%d skipped=%d scan_errors=%d unknown=%d pending=%d breaking=%d review=%d safe=%d dispatch_errors=%d duration_ms=%d",
+		errored > 0 || res.RecordErr != nil, len(res.Results), scanned, skipped, errored, unknown, pending, breaking, review, safe, dispatchErrs,
 		res.FinishedAt.Sub(res.StartedAt).Milliseconds())
 }
 
@@ -450,10 +452,16 @@ func notifierKind(n notifier.Notifier) string {
 
 // scanCompletionDetail summarises the cycle's outcome as a one-line
 // SSE toast: e.g. "3 pending (1 breaking, 2 review)" or
-// "no pending updates".
+// "no pending updates". Failed checks are named: they may hide an update.
 func scanCompletionDetail(res scanCycleResult) string {
-	pending, breaking, review, safe := 0, 0, 0, 0
+	pending, breaking, review, safe, unknown, failed := 0, 0, 0, 0, 0, 0
 	for _, r := range res.Results {
+		if r.Err != nil && !r.Skipped {
+			failed++
+		}
+		if r.DigestUnknown() {
+			unknown++
+		}
 		if r.Skipped || r.Err != nil || !r.HasUpdate() || r.Assessment == nil {
 			continue
 		}
@@ -467,7 +475,17 @@ func scanCompletionDetail(res scanCycleResult) string {
 			safe++
 		}
 	}
+	open := ""
+	if unknown > 0 {
+		open += fmt.Sprintf(", %d unknown", unknown)
+	}
+	if failed > 0 {
+		open += fmt.Sprintf(", %d could not be checked", failed)
+	}
 	if pending == 0 {
+		if open != "" {
+			return "no pending updates found" + open
+		}
 		return "no pending updates"
 	}
 	parts := []string{}
@@ -481,9 +499,9 @@ func scanCompletionDetail(res scanCycleResult) string {
 		parts = append(parts, fmt.Sprintf("%d safe", safe))
 	}
 	if len(parts) == 0 {
-		return fmt.Sprintf("%d pending", pending)
+		return fmt.Sprintf("%d pending", pending) + open
 	}
-	return fmt.Sprintf("%d pending (%s)", pending, strings.Join(parts, ", "))
+	return fmt.Sprintf("%d pending (%s)", pending, strings.Join(parts, ", ")) + open
 }
 
 // filterUrgentSafe returns the subset of results that are SAFE-classified and
@@ -563,17 +581,10 @@ func dropNotStarted(events []notifier.Event, applies map[string]applyOutcome) []
 	return kept
 }
 
-// withoutInterrupted leaves out the events of interrupted updates (see
-// applyOutcome.Interrupted) from those marked sent: marked, the alarm's
-// dedup key would silence the "Auto-updated" notice of the next cycle,
-// which retries the update.
-func withoutInterrupted(events []notifier.Event, applies map[string]applyOutcome) []notifier.Event {
-	kept := make([]notifier.Event, 0, len(events))
-	for _, e := range events {
-		if oc, ok := applies[e.Container]; ok && oc.Interrupted {
-			continue
-		}
-		kept = append(kept, e)
-	}
-	return kept
+// interrupted reports the events of interrupted updates (see
+// applyOutcome.Interrupted), which must not be marked sent: marked, the
+// alarm's dedup key would silence the "Auto-updated" notice of the next
+// cycle, which retries the update.
+func interrupted(applies map[string]applyOutcome) func(notifier.Event) bool {
+	return func(e notifier.Event) bool { return applies[e.Container].Interrupted }
 }

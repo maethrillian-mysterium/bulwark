@@ -3,6 +3,7 @@ package notifier
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/maethrillian-mysterium/bulwark/internal/config"
 	"github.com/maethrillian-mysterium/bulwark/pkg/types"
@@ -84,6 +85,10 @@ func FromConfig(c *config.Config) ([]Notifier, error) {
 		name := gc.Name
 		if name == "" {
 			name = fmt.Sprintf("generic[%d]", i)
+		}
+		// Delivery is tracked by channel name, so two must not share one.
+		if slices.ContainsFunc(out, func(n Notifier) bool { return n.Name() == name }) {
+			name = fmt.Sprintf("%s (generic[%d])", name, i)
 		}
 		n, err := NewGeneric(gc.URL, gc.Method, gc.Headers, parseMin(gc.MinLevel), name)
 		if err != nil {

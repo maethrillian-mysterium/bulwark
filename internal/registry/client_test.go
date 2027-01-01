@@ -201,3 +201,27 @@ func TestResolve_RefusesInvalidRepositoryName(t *testing.T) {
 		t.Fatalf("%d requests reached the registry, want 0", hits)
 	}
 }
+
+func TestHasManifest(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	for status, want := range map[int]struct{ known, fails bool }{
+		http.StatusOK: {known: true}, http.StatusNotFound: {}, http.StatusTooManyRequests: {fails: true},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodHead || r.URL.Path != "/v2/acme/app/manifests/"+digest {
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			w.WriteHeader(status)
+		}))
+		c := New()
+		c.BaseURL = srv.URL
+		known, err := c.HasManifest(context.Background(), Reference{Registry: "r.example.com", Repository: "acme/app", Tag: "1"}, digest)
+		srv.Close()
+		if known != want.known || (err != nil) != want.fails {
+			t.Errorf("status %d: known=%v err=%v", status, known, err)
+		}
+	}
+	if _, err := New().HasManifest(context.Background(), Reference{}, "latest"); err == nil {
+		t.Error("a malformed digest must be refused before any request")
+	}
+}

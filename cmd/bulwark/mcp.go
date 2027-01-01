@@ -122,6 +122,7 @@ Flags:`)
 			return fmt.Errorf("mcp: %w (use --no-docker to run without the dry-run tool)", err)
 		}
 		limits := []string{"signature and provenance gate", "blocking vulnerability scan", "snapshots, maintenance windows and whether automatic apply is on"}
+		limits = append(limits, "version labels the daemon has not read yet (such an update shows as review until the daemon's next scan)")
 		if !*fetchNotes {
 			limits = append(limits, "release notes (the daemon reads them and may rate the update riskier)")
 		}
@@ -222,7 +223,7 @@ func mcpScan(c mcpScanConfig) (mcpsource.ScanFunc, error) {
 		if err := configureRegistryClient(rc, c.loaded, c.logger); err != nil {
 			return nil, fmt.Errorf("registries: %w", err)
 		}
-		reg = rc
+		reg = noVersionReads{rc}
 	}
 	cveSource, cveThreshold, err := buildCVESource(c.loaded)
 	if err != nil {
@@ -252,10 +253,27 @@ func mcpScan(c mcpScanConfig) (mcpsource.ScanFunc, error) {
 			Classifier: classifier.New(policy), Config: effective,
 			CVE: cveSource, CVEThreshold: cveThreshold,
 			TrustedLabels: trusted, FirstSeen: c.store.LookupFirstSeen,
+			Versions: rememberedVersions{c.store},
 		}
 		return s.Scan(ctx, false)
 	}, nil
 }
+
+// noVersionReads is a registry client that only sends the checks that find
+// updates. Reading a new image's version label counts as a pull on Docker Hub,
+// and this process cannot see what the daemon has spent: where no limit is
+// reported, the two together could use all of it and stop the daemon's scans.
+// A version the daemon has not read yet leaves the update at REVIEW.
+type noVersionReads struct{ *registry.Client }
+
+func (noVersionReads) ImageVersion(context.Context, registry.Reference, string) (string, error) {
+	return "", errors.New("a dry run leaves that to the daemon, to save the registry's pull limit")
+}
+
+// rememberedVersions is the daemon's cache of version labels, never added to.
+type rememberedVersions struct{ *store.ReadOnly }
+
+func (rememberedVersions) SaveImageVersions(map[string]string, time.Time) error { return nil }
 
 // mcpEffectiveConfig layers the dashboard's settings on loaded, like
 // withDashboardSettings, through a config store view that cannot write.

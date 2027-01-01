@@ -60,7 +60,12 @@ jobs:
       - name: Test
         run: go test -race -count=1 ./...
 
-      - name: Release environment check (script tests)
+      # Part of the run above too. On its own here so that a renamed, skipped or
+      # deleted test fails this required job instead of going unnoticed.
+      - name: Pull limit with 300 containers
+        run: make check-pull-limit
+
+      - name: Release checks (script tests)
         run: make check-release-environment
 
   lint:

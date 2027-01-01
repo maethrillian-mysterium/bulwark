@@ -63,6 +63,9 @@ type Counts struct {
 	Breaking int `json:"breaking"`
 	Skipped  int `json:"skipped"`
 	Errored  int `json:"errored"`
+	// Unknown counts containers whose digest was not known: neither pending
+	// nor up to date.
+	Unknown int `json:"unknown"`
 }
 
 // Entry is one container's result in a scan.

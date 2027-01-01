@@ -51,27 +51,35 @@ func NewDiscord(webhookURL string, min types.RiskLevel, name string) (*DiscordNo
 func (d *DiscordNotifier) Name() string              { return d.channelName }
 func (d *DiscordNotifier) MinLevel() types.RiskLevel { return d.Min }
 
-// Notify sends events as Discord embeds. Up to 10 embeds per message; we
-// chunk if a batch exceeds that.
+// Discord allows 10 embeds in a message, 6000 characters over all of them and
+// 4096 in one description.
+const (
+	discordMaxEmbeds = 10
+	discordMaxTotal  = 5500
+	discordMaxText   = 3900
+)
+
+// Notify sends events as Discord embeds, up to discordMaxEmbeds per message.
+// Many waiting updates are sent as a list instead (see planMessages).
 func (d *DiscordNotifier) Notify(ctx context.Context, events []Event) error {
-	const maxEmbedsPerMessage = 10
-	for i := 0; i < len(events); i += maxEmbedsPerMessage {
-		end := i + maxEmbedsPerMessage
-		if end > len(events) {
-			end = len(events)
-		}
-		if err := d.send(ctx, events[i:end]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return sendCards(events, cardLimits{Cards: discordMaxEmbeds, Text: discordMaxText, Total: discordMaxTotal, Size: embedSize},
+		func(batch []Event) error {
+			embeds := make([]map[string]any, 0, len(batch))
+			for _, e := range batch {
+				embeds = append(embeds, embedFor(e))
+			}
+			return d.send(ctx, embeds)
+		},
+		func(m message) error {
+			return d.send(ctx, []map[string]any{{
+				"title":       m.Title,
+				"description": m.Body,
+				"color":       colorFor(m.Event.Risk),
+			}})
+		})
 }
 
-func (d *DiscordNotifier) send(ctx context.Context, events []Event) error {
-	embeds := make([]map[string]any, 0, len(events))
-	for _, e := range events {
-		embeds = append(embeds, embedFor(e))
-	}
+func (d *DiscordNotifier) send(ctx context.Context, embeds []map[string]any) error {
 	payload := map[string]any{"embeds": embeds}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -94,6 +102,20 @@ func (d *DiscordNotifier) send(ctx context.Context, events []Event) error {
 	return nil
 }
 
+// embedSize is the text Discord counts towards the total, in bytes (never less
+// than its characters).
+func embedSize(e Event) int {
+	embed := embedFor(e)
+	n := len(embed["title"].(string))
+	if d, ok := embed["description"].(string); ok {
+		n += len(d)
+	}
+	for _, f := range embed["fields"].([]map[string]any) {
+		n += len(f["name"].(string)) + len(f["value"].(string))
+	}
+	return n
+}
+
 func embedFor(e Event) map[string]any {
 	embed := map[string]any{
 		"title": titleFor(e),
@@ -103,7 +125,7 @@ func embedFor(e Event) map[string]any {
 		embed["url"] = e.ReleaseURL
 	}
 	if e.Rationale != "" {
-		embed["description"] = e.Rationale
+		embed["description"] = cardRationale(e)
 	}
 	fields := []map[string]any{
 		{"name": "Image", "value": "`" + nonempty(e.Image, "(unknown)") + "`", "inline": true},

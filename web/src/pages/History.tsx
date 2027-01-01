@@ -76,6 +76,7 @@ export default function History() {
                   <TH>Review</TH>
                   <TH>Safe</TH>
                   <TH>Errored</TH>
+                  <TH>Unknown</TH>
                   <TH>Total</TH>
                   <TH />
                 </TR>
@@ -99,6 +100,7 @@ export default function History() {
                     <TD>{s.summary.review}</TD>
                     <TD>{s.summary.safe}</TD>
                     <TD>{s.summary.errored}</TD>
+                    <TD>{s.summary.unknown ?? 0}</TD>
                     <TD>{s.summary.total}</TD>
                     <TD>
                       <Link

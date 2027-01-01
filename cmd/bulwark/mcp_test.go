@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maethrillian-mysterium/bulwark/internal/config"
 	"github.com/maethrillian-mysterium/bulwark/internal/configstore"
 	"github.com/maethrillian-mysterium/bulwark/internal/mcp"
 	"github.com/maethrillian-mysterium/bulwark/internal/mcpsource"
@@ -276,6 +278,84 @@ func TestMCP_EveryToolLeavesNoTrace(t *testing.T) {
 	}
 	if strings.Contains(log.String(), mcpTestToken()) {
 		t.Error("the token reached the log")
+	}
+}
+
+// A dry run must not spend the pull limit the daemon scans with: it may ask a
+// registry for digests (HEAD), and takes version labels only from what the
+// daemon has read.
+func TestMCP_DryRunSpendsNoPulls(t *testing.T) {
+	var mu sync.Mutex
+	var gets, heads int
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method != http.MethodHead {
+			gets++
+			http.Error(w, "no", http.StatusNotFound)
+			return
+		}
+		heads++
+		w.Header().Set("Docker-Content-Digest", mcpNewDigest)
+	}))
+	t.Cleanup(reg.Close)
+	host := strings.TrimPrefix(reg.URL, "http://")
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch p := r.URL.Path; {
+		case strings.HasSuffix(p, "/version"):
+			_, _ = io.WriteString(w, `{"Components":[{"Name":"Engine","Version":"29.0.4"}],"Version":"29.0.4","ApiVersion":"1.52","MinAPIVersion":"1.44"}`)
+		case strings.HasSuffix(p, "/containers/json"):
+			_, _ = io.WriteString(w, `[{"Id":"c1","Names":["/web"],"Image":"`+host+`/app:1","ImageID":"sha256:img","State":"running","Labels":{}}]`)
+		case strings.Contains(p, "/images/"):
+			_, _ = io.WriteString(w, `{"Id":"sha256:img","RepoDigests":["`+host+`/app@`+mcpOldDigest+`"],"Config":{"Labels":{"org.opencontainers.image.version":"1.2.3"}}}`)
+		default:
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	t.Cleanup(engine.Close)
+
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ro, err := store.OpenReadOnly(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Defaults()
+	cfg.Registries.PlainHTTP = []string{host}
+	run, err := mcpScan(mcpScanConfig{dataDir: dir, dockerHost: engine.URL, loaded: cfg, store: ro, logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan := func() scanner.Result {
+		t.Helper()
+		before := fingerprint(t, dir)
+		res, err := run(t.Context())
+		if err != nil || len(res) != 1 || res[0].Err != nil || res[0].Assessment == nil {
+			t.Fatalf("scan = %+v, %v", res, err)
+		}
+		if after := fingerprint(t, dir); !reflect.DeepEqual(before, after) {
+			t.Errorf("the data directory changed:\n%v\n%v", before, after)
+		}
+		return res[0]
+	}
+
+	if r := scan(); r.Assessment.Level != types.RiskReview || !strings.Contains(r.Assessment.Rationale, "leaves that to the daemon") {
+		t.Errorf("version not read yet: %s, %s", r.Assessment.Level, r.Assessment.Rationale)
+	}
+	if err := st.SaveImageVersions(map[string]string{host + "/app@" + mcpNewDigest: "1.2.4"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if r := scan(); r.Assessment.Level != types.RiskSafe {
+		t.Errorf("version read by the daemon: %s, %s", r.Assessment.Level, r.Assessment.Rationale)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// Per scan: the tag, and in the second the origin check of the running digest.
+	if gets != 0 || heads != 3 {
+		t.Errorf("the registry saw %d GET and %d HEAD, want 0 and 3", gets, heads)
 	}
 }
 

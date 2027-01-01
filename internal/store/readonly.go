@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/maethrillian-mysterium/bulwark/internal/registry"
 )
 
 // ReadOnly is a view of a data directory that cannot change it. It exists for
@@ -59,13 +61,12 @@ func (r *ReadOnly) ScanIDs() ([]string, error) {
 // GetScan is Store.GetScan.
 func (r *ReadOnly) GetScan(id string) (*ScanRecord, error) { return r.s.GetScan(id) }
 
-// ListApprovals is Store.ListApprovals, except that an empty file is an
-// error: bulwark never writes one, so it is damage and not "no decisions".
-func (r *ReadOnly) ListApprovals() ([]ApprovalRecord, error) {
-	if fi, err := os.Stat(r.s.approvalsPath()); err == nil && fi.Size() == 0 {
-		return nil, errors.New("store: approvals file is empty")
-	}
-	return r.s.ListApprovals()
+// ListApprovals is Store.ListApprovals.
+func (r *ReadOnly) ListApprovals() ([]ApprovalRecord, error) { return r.s.ListApprovals() }
+
+// ImageVersions is Store.ImageVersions.
+func (r *ReadOnly) ImageVersions() (map[string]registry.VersionRead, error) {
+	return r.s.ImageVersions()
 }
 
 // AuditTail is the newest part of the audit log.

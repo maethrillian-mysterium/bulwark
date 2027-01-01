@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,10 @@ type Event struct {
 	// knows it isn't a real alert.
 	Synthetic bool
 
+	// OnlyChannels, when non-empty, names the channels (Notifier.Name) that
+	// still miss this alert: it is a retry, and the others already have it.
+	OnlyChannels []string
+
 	// Security, when non-nil, is the security-urgency verdict for this
 	// update (which CVEs it closes + how urgent). Surfaced in alerts.
 	Security *types.SecurityAssessment
@@ -90,6 +95,11 @@ type DispatchResult struct {
 	Sent     int   // number of events forwarded after filtering
 	Skipped  int   // number filtered out by MinLevel
 	Err      error // non-nil if the channel returned a transport error
+
+	// Delivered and Undelivered are indexes into the dispatched events. An
+	// event the channel filtered out is in neither.
+	Delivered   []int
+	Undelivered []int
 }
 
 // Ok reports whether this channel's dispatch succeeded.
@@ -141,10 +151,15 @@ func (d *Dispatcher) Dispatch(ctx context.Context, events []Event) []DispatchRes
 func (d *Dispatcher) dispatchOne(ctx context.Context, n Notifier, events []Event) DispatchResult {
 	r := DispatchResult{Notifier: n.Name()}
 	min := n.MinLevel()
-	filtered := make([]Event, 0, len(events))
-	for _, e := range events {
+	// Alarms go in their own call ahead of the rest, so that a channel that
+	// sends one message per call (email) does not bury a rollback in a list.
+	var alarms, routine []int
+	for i, e := range events {
+		if len(e.OnlyChannels) > 0 && !slices.Contains(e.OnlyChannels, n.Name()) {
+			continue
+		}
 		if e.Synthetic {
-			filtered = append(filtered, e)
+			routine = append(routine, i)
 			continue
 		}
 		// Failure-class events (rollback, failed apply, trust-gate block)
@@ -154,10 +169,14 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, n Notifier, events []Event
 			r.Skipped++
 			continue
 		}
-		filtered = append(filtered, e)
+		if e.IsFailure() {
+			alarms = append(alarms, i)
+		} else {
+			routine = append(routine, i)
+		}
 	}
-	r.Sent = len(filtered)
-	if len(filtered) == 0 {
+	r.Sent = len(alarms) + len(routine)
+	if r.Sent == 0 {
 		return r
 	}
 
@@ -168,7 +187,30 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, n Notifier, events []Event
 		defer cancel()
 	}
 
-	if err := n.Notify(callCtx, filtered); err != nil {
+	var errs []error
+	for _, idx := range [][]int{alarms, routine} {
+		if len(idx) == 0 {
+			continue
+		}
+		batch := make([]Event, len(idx))
+		for j, i := range idx {
+			batch[j] = events[i]
+		}
+		err := n.Notify(callCtx, batch)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		var partial *DeliveryError
+		isPartial := errors.As(err, &partial)
+		for j, i := range idx {
+			if err != nil && (!isPartial || slices.Contains(partial.Failed, j)) {
+				r.Undelivered = append(r.Undelivered, i)
+			} else {
+				r.Delivered = append(r.Delivered, i)
+			}
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
 		r.Err = err
 		if d.logger != nil {
 			// We log the error message but never any URL the channel might
@@ -179,7 +221,7 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, n Notifier, events []Event
 		return r
 	}
 	if d.logger != nil {
-		d.logger.Info("notifier dispatched", "channel", n.Name(), "events", len(filtered))
+		d.logger.Info("notifier dispatched", "channel", n.Name(), "events", r.Sent)
 	}
 	return r
 }

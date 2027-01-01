@@ -13,7 +13,7 @@ import (
 
 // Whoever adds a method here widens what the MCP server can do. It must read.
 func TestReadOnly_MethodSet(t *testing.T) {
-	want := []string{"GetScan", "ListApprovals", "LookupFailedDigest", "LookupFirstSeen", "ScanIDs", "StackHoldsForContainer", "TailAudit"}
+	want := []string{"GetScan", "ImageVersions", "ListApprovals", "LookupFailedDigest", "LookupFirstSeen", "ScanIDs", "StackHoldsForContainer", "TailAudit"}
 	typ := reflect.TypeFor[*ReadOnly]()
 	var got []string
 	for i := range typ.NumMethod() {

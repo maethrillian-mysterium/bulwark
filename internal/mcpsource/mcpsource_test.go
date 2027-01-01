@@ -108,11 +108,12 @@ func TestRecords_Scans(t *testing.T) {
 		closed = append(closed, types.ClosedVuln{ID: "CVE-2026-0001"})
 	}
 	rec, err := w.RecordScan(store.ScanRecord{
-		StartedAt: time.Now(), FinishedAt: time.Now(), Summary: store.ScanSummary{Total: 2, Review: 1},
+		StartedAt: time.Now(), FinishedAt: time.Now(), Summary: store.ScanSummary{Total: 3, Review: 1},
 		Results: []store.ScanResultRecord{
 			{ContainerID: "1", ContainerName: "web", ComposeProject: "shop", UpdateAvailable: true, Level: types.RiskReview, Rationale: "why",
 				Security: &types.SecurityAssessment{ClosedCount: len(closed), Closed: closed}},
 			{ContainerID: "2", ContainerName: "off", Skipped: true},
+			{ContainerID: "3", ContainerName: "local", RegistryDigest: "sha256:b"}, // digest unknown, as rc.3 recorded it
 		},
 	})
 	if err != nil {
@@ -122,7 +123,7 @@ func TestRecords_Scans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.ID != rec.ID || s.Counts.Total != 2 || s.Counts.Review != 1 || len(s.Entries) != 2 {
+	if s.ID != rec.ID || s.Counts.Total != 3 || s.Counts.Review != 1 || s.Counts.Unknown != 1 || len(s.Entries) != 3 {
 		t.Errorf("scan = %+v", s)
 	}
 	web, off := s.Entries[0], s.Entries[1]

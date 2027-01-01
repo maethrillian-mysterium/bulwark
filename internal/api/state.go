@@ -444,6 +444,10 @@ func (h *StateHandler) postDecision(w http.ResponseWriter, r *http.Request) {
 	var match *store.ScanResultRecord
 	for i := range full.Results {
 		rr := full.Results[i]
+		if rr.ContainerName == req.Container && (rr.Error != "" || rr.DigestUnknown()) {
+			writeJSON(w, http.StatusNotFound, errEnvelope(fmt.Errorf("the latest scan could not check container %q, so its update cannot be decided now; scan again first", req.Container)))
+			return
+		}
 		if rr.ContainerName == req.Container && rr.UpdateAvailable {
 			match = &full.Results[i]
 			break
@@ -664,11 +668,15 @@ type containerView struct {
 	Skipped         bool   `json:"skipped,omitempty"`
 	SkipReason      string `json:"skip_reason,omitempty"`
 	UpdateAvailable bool   `json:"update_available"`
-	Level           string `json:"level,omitempty"`
-	From            string `json:"from,omitempty"`
-	To              string `json:"to,omitempty"`
-	LastScanID      string `json:"last_scan_id,omitempty"`
-	LastScanAt      string `json:"last_scan_at,omitempty"`
+	// UpdateUnknown and Error mark a container the last scan could not judge;
+	// update_available=false does not mean "up to date" then.
+	UpdateUnknown bool   `json:"update_unknown,omitempty"`
+	Error         string `json:"error,omitempty"`
+	Level         string `json:"level,omitempty"`
+	From          string `json:"from,omitempty"`
+	To            string `json:"to,omitempty"`
+	LastScanID    string `json:"last_scan_id,omitempty"`
+	LastScanAt    string `json:"last_scan_at,omitempty"`
 }
 
 func (h *StateHandler) listContainers(w http.ResponseWriter, _ *http.Request) {
@@ -697,6 +705,8 @@ func (h *StateHandler) listContainers(w http.ResponseWriter, _ *http.Request) {
 			Skipped:         r.Skipped,
 			SkipReason:      r.SkipReason,
 			UpdateAvailable: r.UpdateAvailable,
+			UpdateUnknown:   r.DigestUnknown(),
+			Error:           r.Error,
 			Level:           r.Level.String(),
 			From:            r.From,
 			To:              r.To,

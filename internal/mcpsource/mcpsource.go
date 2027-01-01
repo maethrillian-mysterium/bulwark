@@ -85,10 +85,15 @@ func (r Records) Scans(_ context.Context, offset, limit int) ([]mcp.Scan, int, e
 }
 
 func scanOf(rec store.ScanRecord) mcp.Scan {
-	s := rec.Summary
+	s, unknown := rec.Summary, 0
+	for _, r := range rec.Results { // not in summaries written before rc.4
+		if r.DigestUnknown() {
+			unknown++
+		}
+	}
 	return mcp.Scan{
 		ID: rec.ID, StartedAt: rec.StartedAt, FinishedAt: rec.FinishedAt,
-		Counts: mcp.Counts{Total: s.Total, Pending: s.Pending, Safe: s.Safe, Review: s.Review, Breaking: s.Breaking, Skipped: s.Skipped, Errored: s.Errored},
+		Counts: mcp.Counts{Total: s.Total, Pending: s.Pending, Safe: s.Safe, Review: s.Review, Breaking: s.Breaking, Skipped: s.Skipped, Errored: s.Errored, Unknown: unknown},
 	}
 }
 

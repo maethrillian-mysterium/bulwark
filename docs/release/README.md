@@ -58,7 +58,8 @@ sha256 hard-coded in the action.
 
 `preflight` refuses a tag that is not `vMAJOR.MINOR.PATCH` or
 `vMAJOR.MINOR.PATCH-rc.N`, whose commit is on neither `main` nor the tag's own
-`release/MAJOR.MINOR` branch, or that has no `docs/release/notes/<tag>.md`. It also refuses every tag while
+`release/MAJOR.MINOR` branch, or that has no `docs/release/notes/<tag>.md` or no
+passed [trial scan](#trial-scan) of the same code. It also refuses every tag while
 the `release` environment is missing or unprotected
 (`scripts/check-release-environment.sh`). This guards against maintainer
 mistakes only: whoever can push a tag controls the `release.yml` at that tag, so
@@ -113,6 +114,58 @@ dispatch it ends in `@refs/heads/<branch>`. Dry-run signatures are real
 Sigstore signatures but belong to a throwaway ref, and nothing from a dry run
 is a release.
 
+## Scale and registry checks
+
+rc.3 missed Docker Hub updates because a real engine names those images
+differently than our tests did, and rc.4 used up Docker Hub's pull limit in one
+scan of a large host. Three checks cover those two kinds of fault:
+
+| Check | Finds | When |
+|---|---|---|
+| 300 containers against a registry that enforces Docker Hub's pull limit (`make check-pull-limit`) | a scan that uses more than half the limit, is refused, or misses an update | every pull request, in the required check `build & test` |
+| `real-registry` workflow (`scripts/real-registry-check.sh`) | an engine or a registry that behaves differently than our tests | weekly, and by hand before a tag |
+| [Trial scan](#trial-scan) | what only a large real host shows | before every tag; `preflight` refuses a tag without it |
+
+### Trial scan
+
+Before a tag, scan the maintainer's host with a build of the exact commit. The
+scan only reads: no `--apply` and no `--notify`, and a copy of the data folder.
+
+1. Build the commit and check that `bulwark version` prints its full SHA.
+2. Read what is left of Docker Hub's limit, scan, and read it again:
+   `bulwark scan --config <config> --data-dir <copy> --json`.
+3. Compare the digests with the registries without bulwark, and count the
+   updates there should be.
+4. Commit the result as `docs/release/trials/<tag>.json`. The pull request that
+   was tried is the best place, because the record is not code:
+
+   ```json
+   {
+     "commit": "<full SHA that was tried>",
+     "date": "2026-12-27",
+     "result": "pass",
+     "updates_expected": 62,
+     "updates_found": 62,
+     "refused_checks": 0,
+     "docker_hub_pulls": 2
+   }
+   ```
+
+`updates_expected` is the independent count. `refused_checks` counts the checks a
+registry refused for its request limit (429), and `docker_hub_pulls` is how far
+Docker Hub's remaining number fell. Put no host names, addresses or container
+names in the file.
+
+`scripts/check-trial-record.sh <tag> <commit>` accepts the record only if the
+trial passed and nothing that ships differs between the tried commit and the
+tagged one. Documents, tests, workflows, scripts, linter settings and the example
+files may differ; anything else needs a new trial. The workflows include the
+build recipe of the release, which the [dry run](#the-dry-run) tests, not the trial. A stable tag on the code of its release
+candidate can therefore name the same tried commit. The trial does not cover the
+Alpine packages in the image, which `image-scan` checks. The record is a
+statement that is reviewed like code: the script cannot know that the scan was
+really made.
+
 ## Cutting a release (maintainer)
 
 Only the maintainer pushes release tags. For `v1.0.0-rc.1`:
@@ -120,7 +173,11 @@ Only the maintainer pushes release tags. For `v1.0.0-rc.1`:
 1. **Preconditions.** Every pull request the release depends on is merged,
    `main` is green (CI, integration, workflow-lint, gitleaks) and a dry run on
    the current `main` content has passed (`gh workflow run release.yml --ref
-   main`). `CHANGELOG.md` has the version's section and
+   main`). The [trial scan](#trial-scan) of this code passed and its record is on
+   `main`; `bash scripts/check-trial-record.sh v1.0.0-rc.1 <main-sha>` says so.
+   The newest `real-registry` run is green and not older than the last change to
+   the code (`gh workflow run real-registry.yml --ref main` starts one).
+   `CHANGELOG.md` has the version's section and
    `docs/release/notes/v1.0.0-rc.1.md` exists on `main`. The latest `image-scan`
    run passed, and every entry in `.grype.yaml` still has a valid reason. A tag ruleset and the `release` environment (both below)
    must exist before the first tag.
@@ -184,6 +241,7 @@ gh workflow run release.yml --ref release/1.0      # dry run
 gh workflow run integration.yml --ref release/1.0
 gh workflow run expanded.yml --ref release/1.0     # govulncheck, fuzzing
 gh workflow run image-scan.yml --ref release/1.0   # also weekly during a soak
+gh workflow run real-registry.yml --ref release/1.0
 ```
 
 ### Tag ruleset (maintainer, one-time)
