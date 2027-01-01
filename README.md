@@ -787,10 +787,19 @@ startup error) and crash-safe recovery of interrupted updates. Before the
 1.0 release, a release candidate has to run unattended on the maintainer's
 own hosts for 28 days, including at least one exercised rollback.
 
-After v1:
+After v1, these improvements come first, in this order:
+
+1. smarter vulnerability blocking: block an update only when it is worse than
+   the version you run, or when a fixed version exists;
+2. clearer warnings when some of a scan's checks fail, which today still counts
+   as a healthy scan for an uptime monitor;
+3. native new-tag discovery: offer `1.2.4` when you run `1.2.3`, without DIUN;
+4. better version detection for images without a version label, such as
+   `postgres`, so fewer updates wait for review.
+
+Also after v1:
 
 - a read-only MCP server (v1.1);
-- native new-tag discovery;
 - scope, so that two instances can manage disjoint sets of containers on one
   host;
 - editing recorded trust labels in the dashboard;
