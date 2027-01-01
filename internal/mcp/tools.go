@@ -61,7 +61,7 @@ func buildTools(src Source) []tool {
 		{
 			name:        ToolListPending,
 			title:       "List pending updates",
-			description: "List updates found by the latest recorded scan, with risk, version change, and whether a person has approved or rejected each one. Approving is not possible here: a person does that in bulwark's dashboard or CLI.",
+			description: "List updates found by the latest recorded scan, with risk, version change, and whether a person has approved or rejected each one. Containers that could not be checked are counted in unchecked. Approving is not possible here: a person does that in bulwark's dashboard or CLI.",
 			schema: `{"type":"object","additionalProperties":false,"properties":{
 "project":{"type":"string","description":"Only this Compose project."},
 "risk":{"type":"string","enum":["safe","review","breaking"],"description":"Only updates with this risk."},
@@ -367,8 +367,12 @@ func (t *toolset) listPending(ctx context.Context, raw json.RawMessage) (any, er
 		return nil, err
 	}
 	var rows []pendingRow
+	unchecked := 0
 	for _, e := range scan.Entries {
-		if e.status() != statusUpdate {
+		if s := e.status(); s != statusUpdate {
+			if (s == statusError || s == statusUnknown) && (in.Project == "" || e.Project == in.Project) {
+				unchecked++
+			}
 			continue
 		}
 		state, _ := decisionFor(e, decisions)
@@ -388,7 +392,12 @@ func (t *toolset) listPending(ctx context.Context, raw json.RawMessage) (any, er
 		Scan    scanRef      `json:"scan"`
 		Updates []pendingRow `json:"updates"`
 		pageInfo
-	}{Scan: refOf(scan)}
+		Unchecked int    `json:"unchecked,omitempty"`
+		Note      string `json:"note,omitempty"`
+	}{Scan: refOf(scan), Unchecked: unchecked}
+	if unchecked > 0 {
+		out.Note = fmt.Sprintf("%d container(s) could not be checked and may have updates that are not listed here. See %s with status error or unknown.", unchecked, ToolListContainers)
+	}
 	out.Updates, out.pageInfo = paginate(rows, in.page)
 	return out, nil
 }
@@ -482,7 +491,7 @@ func nextStep(v verdict) string {
 	case statusSkipped:
 		return "Bulwark does not manage this container, for the reason given."
 	case statusError:
-		return "The image could not be checked, so nothing is applied. Bulwark tries again at the next scan."
+		return "The image could not be checked, so nothing is applied. Bulwark tries again at the next scan; if the reason names something to fix, a person has to do that first."
 	case statusUnknown:
 		return "The running or the registry digest is not known, so bulwark cannot tell whether there is an update and applies nothing. This is usual for an image that was built locally or loaded from a file; a person can pull the image and recreate the container."
 	}

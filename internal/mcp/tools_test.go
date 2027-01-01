@@ -222,6 +222,18 @@ func TestListPending(t *testing.T) {
 	if s := l.Updates[0].Security; s == nil || s.Closed != 2 || s.IDs != nil {
 		t.Errorf("security = %+v, want counts without ids", s)
 	}
+	// Containers that could not be checked must not read as "all clear".
+	for args, want := range map[string]int{`{}`: 2, `{"risk":"safe"}`: 2, `{"project":"shop"}`: 0} {
+		var l struct {
+			Unchecked int
+			Note      string
+		}
+		text, _ := callTool(t, h, ToolListPending, args)
+		decode(t, text, &l)
+		if l.Unchecked != want || (l.Note != "") != (want > 0) {
+			t.Errorf("%s: unchecked = %d, note %q, want %d", args, l.Unchecked, l.Note, want)
+		}
+	}
 	for args, want := range map[string]int{`{"risk":"breaking"}`: 1, `{"decision":"rejected"}`: 1, `{"decision":"approved"}`: 0, `{"project":"other"}`: 0} {
 		var l listing
 		text, _ := callTool(t, h, ToolListPending, args)

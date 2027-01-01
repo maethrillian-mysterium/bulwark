@@ -14,7 +14,7 @@ so it can have less access than the daemon has.
 | Tool | What it returns |
 |---|---|
 | `bulwark_list_containers` | Containers in the latest recorded scan (or an older one), with update status and risk |
-| `bulwark_list_pending_updates` | Updates found by the latest scan, with risk, version change and whether a person approved or rejected each |
+| `bulwark_list_pending_updates` | Updates found by the latest scan, with risk, version change and whether a person approved or rejected each, and how many containers could not be checked |
 | `bulwark_explain_verdict` | Everything about one container: risk and why, digests, vulnerabilities closed, decision, holds, earlier failures, and what has to happen next |
 | `bulwark_list_scans` | Scan history with counts |
 | `bulwark_list_audit_events` | Applies, failures, rollbacks, holds, decisions, canary steps and scans |
@@ -38,7 +38,8 @@ Two things can make its verdict differ from the daemon's:
 
 - To save the registry's pull limit for the daemon, it never reads a new
   image's version label itself. It uses the ones the daemon has read. Until
-  then, an update to a floating tag such as `:16` shows as review.
+  then, an update to a floating tag such as `:16` shows as
+  review. The daemon may rate it lower or, with a stricter patch policy, higher.
 - It does not read release notes unless you pass `--fetch-notes`, so the
   daemon may rate an update riskier than the dry run does.
 

@@ -72,7 +72,7 @@ Flags:`)
 	dataDir := fs.String("data-dir", os.Getenv("BULWARK_DATA_DIR"), "the daemon's data directory (may be mounted read-only)")
 	dockerHost := fs.String("docker-host", "", dockerHostFlagHelp)
 	noDocker := fs.Bool("no-docker", false, "do not connect to Docker; the dry-run tool is not offered")
-	interval := fs.Duration("dry-run-interval", time.Hour, "minimum time between dry-run scans (at least 5m); they spend the same registry quota as the daemon's scans")
+	interval := fs.Duration("dry-run-interval", time.Hour, "minimum time between dry-run scans (at least 5m); they ask the same registries as the daemon's scans")
 	fetchNotes := fs.Bool("fetch-notes", false, "read GitHub release notes in a dry run; without a token this spends the hourly GitHub quota the daemon shares")
 	verbose := fs.Bool("v", false, "verbose progress logging on stderr")
 	if err := fs.Parse(args); err != nil {
@@ -122,7 +122,7 @@ Flags:`)
 			return fmt.Errorf("mcp: %w (use --no-docker to run without the dry-run tool)", err)
 		}
 		limits := []string{"signature and provenance gate", "blocking vulnerability scan", "snapshots, maintenance windows and whether automatic apply is on"}
-		limits = append(limits, "version labels the daemon has not read yet (such an update shows as review until the daemon's next scan)")
+		limits = append(limits, "version labels the daemon has not read yet (such an update shows as review; the daemon may rate it lower or, with a stricter patch policy, higher)")
 		if !*fetchNotes {
 			limits = append(limits, "release notes (the daemon reads them and may rate the update riskier)")
 		}

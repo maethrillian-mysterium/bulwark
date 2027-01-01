@@ -247,7 +247,7 @@ type ScanFunc func(ctx context.Context) ([]scanner.Result, error)
 
 // Live is Records plus the dry run.
 //
-// Every dry run spends the same registry quota the daemon scans with, so an
+// Every dry run asks the same registries the daemon scans, so an
 // agent that loops on it could starve the real scans. One result is therefore
 // served for a whole Interval, and only one scan runs at a time. The interval
 // is kept in memory: a restarted server may scan again at once.
